@@ -1,2 +1,200 @@
-# research-note-capture
-Local research notes for coding agents. Capture questions, discussions and next steps with a Python helper and offline tests.
+# Research Note Capture
+
+Capture the questions a researcher asked, ideas they discussed, unresolved issues and next steps, even before there is a result. Each project has private local notes. One optional sender serves the projects registered under a computer login. Installation starts no timers or transfers.
+
+**Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
+
+## Research computer
+
+This is a public software repository. No GitHub account or token is needed for download. **Never put notes, credentials, private repository details or research data in this repository, its issues or pull requests.**
+
+Clone **only this repository** once per local login. Keep it outside all research repositories. Run its installer from each research project root. No nested clone, submodule or change to the research remote is needed. The project gets its own ignored helper directory.
+
+```text
+~/
+  research-note-capture/    shared checkout and sender
+  .project-monitor-sender/    private registry after registration
+  Research/
+    StudyA/
+      .git/                   existing research repo
+      .project-monitor/       local helper, notes and private history
+      AGENTS.md               project instructions plus capture rule
+    StudyB/
+      .git/
+      .project-monitor/
+```
+
+Open **one research project** in your local coding agent. For capture with registration and discussion sharing enabled for future deliveries, give the following prompt once per project. Replace `StudyA` with a distinct, non-sensitive ID. Use the [local-only prompt](#install-from-git) if you do not want to register a sender.
+
+> Read README.md and AGENTS.md in xrguin/research-note-capture using public HTTPS. Check existing Python environments. Clone or reuse one shared checkout outside my research repos. Preview a new install, then install here, or update the existing unmodified helper. Register this project as StudyA with --include-discussion for new investigations. Check whether my agent loads the capture rule and tell me if it needs an additional instruction. Preserve existing instructions, Git remotes and staged work. Verify local status and Git isolation. Report this project's three enrollment IDs. Stop before sending notes, configuring credentials, changing access or scheduling anything.
+
+The helper will not read older chats. Register **before** starting new investigations. Start a fresh conversation after setup. The helper never needs a clone of any private data repository.
+
+## Which agents can capture notes?
+
+The same Python command works wherever the agent can read the project rule and run the local helper. The script name `codex_note.py` is historical. It does not invoke Codex. A README in another checkout is not automatically loaded into a research conversation.
+
+| Agent | What to check in the research project |
+| --- | --- |
+| Codex | Open the research root. The installer uses an existing `AGENTS.override.md` or adds the rule to `AGENTS.md`. |
+| [Claude Code](https://code.claude.com/docs/en/memory) | Check `/context all`. Claude may skip `AGENTS.md` when Claude-specific instructions exist, depending on version and settings. If needed, review the file first and import it with `@AGENTS.md` on its own line in the adjacent `CLAUDE.md`, or use the narrow rule below. |
+| [Google Antigravity](https://antigravity.google/docs/rules/) | Open the individual research folder as the workspace. Check the loaded rules in Customizations. Antigravity supports `AGENTS.md` and `GEMINI.md` at the workspace root. |
+
+For Claude Code and Antigravity, do not rely on `AGENTS.override.md` loading automatically. Older installs may also name Codex explicitly. The installer leaves `CLAUDE.md` and `GEMINI.md` alone, and updates preserve project instructions. When needed and approved, add this rule once to a project instruction file the active agent actually loads. Preserve all existing text and avoid duplicate rules.
+
+> Only the primary research agent in this project should record a meaningful new question, discussion, decision or correction. Use only this turn. Follow .project-monitor/DRAFTING_RULE.md from the project root before saving. Reuse the latest reference for follow-ups. Skip routine, private, excluded or delegated work and skip logging if paused or unavailable. Never read other chats, transfer notes, resume capture or run a background job.
+
+**Verify before relying on capture.** In a fresh session ask the agent which file contains the local capture rule and how it handles a question without a result. Ask it to run only the local status check. Try the [fictional question](#optional-zip-installation) in a disposable, unregistered project. Confirm the note reference and test a follow-up using that reference. The Python workflow was tested on Linux. Live Claude Code and Antigravity sessions have not been tested. Agent execution policies can prevent a save. Choose one agent to record each investigation.
+
+## Host computer
+
+For deployments with the companion receiver, use the separate **Project Monitor** folder containing `github_receiver.py` and `HOST_RECEIVER.md`. Do not install capture in the host software folder. No inbox or digest checkout is needed. The following tests use temporary projects, fictional data and mocked HTTP in that host folder.
+
+```sh
+python3 -I -B tests/test_github_receiver.py -v
+python3 -I -B tests/test_github_receiver.py --example
+```
+
+For an approved setup, verify each sender ID, project ID and workspace ID from the [research computer](#enrollment-ids). From the host folder, initialize a new private directory once, then enroll each project. Replace the example nickname and ID values with the verified ones. Reuse a nickname for the same sender. For an existing host skip `init`.
+
+```sh
+STATE="$HOME/.project-monitor-receiver"
+python3 -I -B github_receiver.py --state "$STATE" init
+python3 -I -B github_receiver.py --state "$STATE" enroll Ari SENDER_ID StudyA WORKSPACE_ID
+python3 -I -B github_receiver.py --state "$STATE" status
+```
+
+**Stop here for offline setup.** A later authorized pilot needs separate protected providers for sender and host, scoped only to the approved private inbox. Both need Metadata read. The sender needs Contents read/write, the host Contents read. The Python scripts cannot use an agent's connector session directly. Everyone with repo read access can read all projects. Verify that this is acceptable before sharing. Routing IDs do not authenticate authors.
+
+Only after approval, rehearse a fictional transfer first. The research computer runs `--send` once across all registered projects. The host runs `fetch-github` once, then `summary YYYY-MM-DD` with the original research date. Follow the host's `HOST_RECEIVER.md` for details. There is no automatic hourly job or delivery to Slack or ChatGPT.
+
+## Enrollment IDs
+
+After registration, run this offline on the research computer from the shared helper checkout. Replace `StudyA` with the registered ID. It prints only this project's sender ID, project ID and workspace ID in the order the host needs. Verify them with the host operator. Never send the registry or note files.
+
+```sh
+python3 -I -B - StudyA <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3, sys
+path = Path.home() / ".project-monitor-sender/registry.sqlite"
+with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    row, = db.execute("SELECT sender.id, projects.alias, projects.origin FROM sender CROSS JOIN projects WHERE projects.alias=?", (sys.argv[1],)).fetchall()
+    print(*row)
+PY
+```
+
+## Install from Git
+
+For local capture only, open the research folder in your coding agent and give it this prompt.
+
+> Read AGENTS.md in the public GitHub repository xrguin/research-note-capture. Check my existing Python environments first. Install the helper from source in the current research project, preserve my instructions and verify that note capture is ready. Keep research data local.
+
+The [agent setup guide](AGENTS.md) covers environment selection, installation, checks and updates. With a working Python 3.9+ and Git, you can also run these commands from your research project. Clone once into a separate folder.
+
+```sh
+git clone https://github.com/xrguin/research-note-capture.git "$HOME/research-note-capture"
+python3 -I -B "$HOME/research-note-capture/install_capture.py"
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --install --project Study1
+python3 -I -B .project-monitor/codex_note.py status
+```
+
+After **Ready for offline notes**, start a new conversation in the research folder. Each project has its own local installation and notes.
+
+## Optional ZIP installation
+
+1. Open [capture-helper.zip](capture-helper.zip). Use **Download raw file** to save it in Downloads. Leave it zipped. GitHub's green **Code** menu downloads a different archive.
+2. Open a terminal in the root of the research project you want to enroll. Choose a private folder outside automatic cloud sync. Keep the project at this path after setup.
+3. Preview the destination, install, then verify.
+
+```sh
+python3 -I -B "$HOME/Downloads/capture-helper.zip"
+python3 -I -B "$HOME/Downloads/capture-helper.zip" --install --project Study1
+python3 -I -B .project-monitor/codex_note.py status
+```
+
+Use a short local project label in place of `Study1` if desired. Start with a letter or number and use at most 40 letters, numbers, hyphens or underscores. The local author is `Researcher`. A successful check prints **Ready for offline notes**.
+
+4. For a fictional test, use a disposable project with no sender registration. Start a fresh conversation there and try the following prompt.
+
+> Record this fictional research question as a local note. Does folding a paper strip help it support more coins? Compare two strips. No measurements yet. Next, collect the first pair of observations. Tell me the note reference. Keep the note local.
+
+Capture depends on the agent following the project instructions. Check the returned reference when a result matters.
+
+## What changes
+
+The installer creates a Git-ignored `.project-monitor/` directory and appends a marked instruction block to `AGENTS.md` or an existing `AGENTS.override.md`. Existing instruction text is preserved. The instruction file itself may appear in your project's Git changes. Inspect that diff before you commit anything.
+
+Notes, SQLite state and local Git history live under `.project-monitor/.research-notes/` in plaintext. Git ignore rules do not prevent backups, cloud synchronization, forced commits or deletion by `git clean -x`. Never upload this folder or move a live installation. Capture, installation, registration and status are offline. Regular agent conversations still use the configured model service.
+
+## One sender for several projects
+
+Each local login uses one shared installer and one private registry at `~/.project-monitor-sender/registry.sqlite`. It stores folder paths, project IDs, settings and baseline hashes. Notes stay in the original projects. No project discovery or central copy is needed.
+
+Run **one** of these commands from each project you want to register. Use a different short ID for each project under the same login. The first command installs and registers a new project. The second registers an existing installation.
+
+```sh
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --install --register-sender StudyA
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --register-sender StudyB
+```
+
+With specific approval, append `--include-discussion` to either command to include the research question and a concise account of ideas, follow-ups and alternatives. This uses the structured `question` and `idea` fields of **new investigations only**. The helper never searches chats. Keep transcripts, sensitive material and identifiers out of all fields. The checks cannot guarantee redaction.
+
+Review all projects offline from any directory with the first command. Use the second command only from the project you want to remove. To change sharing mode, unregister and register again. This resets the baseline and skips outstanding changes. Prior GitHub files remain in place.
+
+```sh
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --sender-status
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --unregister-sender
+```
+
+**Delivery requires separate approval.** Only `--send` contacts GitHub. It makes one pass across all registered projects. It sends the latest changed version of each eligible note, including the project ID, reference, operation, method, evidence, limits, finding, next step and outstanding decision, plus discussion if enabled. Enrollment skips existing notes. Subsequent substantive edits to older notes can send the current six standard fields. Titles, source metadata, link fields, code and directories are excluded. A withdrawal after dispatch sends a marker without text. Earlier revisions remain in Git history.
+
+The first delivery creates the corresponding path in the approved private inbox on `main` under `incoming/v1/<sender-id>/<project-id>/<workspace-id>/<date>/<note-id>/rN.json`. The sender ID is randomly generated once per registry. Separate users need separate local logins and private home directories. Do not copy a registry between computers. These paths organize records. They provide no access isolation or proof of identity. Anyone with repository read access can see all projects. Use only for a shared trust group.
+
+The sender checks repository identity, privacy, branch, local readiness and current contents. It refuses conflicting files and verifies the stored bytes before marking delivery complete. Run status again after failures. A later authorized send rechecks eligibility and can reconcile a lost response. Verification means GitHub stored the file. Host import is separate.
+
+## Private destination
+
+This distribution contains **no delivery destination**. Registration and local capture work without one. Only a separately approved deployment should provision a private settings file at `~/.project-monitor-sender/inbox.json` on POSIX systems. Keep the directory and file accessible only to the local user. Do not store credentials there. The only fields are `repository` (the verified owner and repository name separated by a slash), `repository_id` and `owner_id` (positive integers). Confirm the values independently with the host operator before the first send. The first send binds the registry to that destination. A changed destination is rejected. Never point the sender at this public software repository.
+
+Live delivery requires a trusted external provider to pipe a short-lived token into the shared installer's `--send` process on standard input. Scope access only to that private inbox, with Metadata read and Contents read/write. Do not pass secrets in project files, arguments, environment variables, chat or logs. No provider or hourly job is installed. No live delivery has been tested with this kit.
+
+## Pause and resume
+
+```sh
+python3 -I -B .project-monitor/single_user.py --state .project-monitor/.research-notes pause
+python3 -I -B .project-monitor/single_user.py --state .project-monitor/.research-notes resume
+```
+
+Run only the command you need. For a private local log, run `python3 -I -B .project-monitor/single_user.py --state .project-monitor/.research-notes log YYYY-MM-DD` with the original Indianapolis work date.
+
+## Update
+
+Finish any in-progress capture. For a Git checkout, pull once and apply the update from each enrolled research folder.
+
+```sh
+git -C "$HOME/research-note-capture" pull --ff-only origin main
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --update
+```
+
+For a ZIP installation, download the latest **capture-helper.zip** to replace your earlier download. From the same research folder, run
+
+```sh
+python3 -I -B "$HOME/Downloads/capture-helper.zip" --update
+```
+
+Start a fresh conversation afterwards. Updates verify the installed source files and replace only the bundled helper code and drafting rule when needed. The workspace, pause setting, project label and project instructions stay in place. If a check fails, preserve the folder and inspect the reported problem. Reinstalling over an existing workspace is blocked.
+
+## Requirements and maintenance
+
+Tested on Linux with Python 3.12 and Git 2.56. Requires Python 3.9+ with SQLite, Indianapolis time zone data and Git 2.28+. No additional Python packages are needed on the tested system.
+
+To maintain the helper, edit the source files here in a **separate checkout**. Rebuild the ZIP and run the offline tests before committing the source and matching archive together.
+
+```sh
+python3 -I -B build.py
+python3 -I -B test_capture_install.py -v
+python3 -I -B test_sender.py -v
+```
+
+The builder includes only the files listed in `install_capture.py` and the installer itself. The tests use temporary folders and fictional records. Keep real project data out of this repository.

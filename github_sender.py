@@ -1,0 +1,280 @@
+"""One explicitly invoked sender for all enrolled projects under a local user account."""
+from contextlib import closing, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import sys
+import subprocess
+
+import codex_note
+from labpilot import notes
+from labpilot.engine import encode, identity
+from labpilot.note_transport import Inbox, DeliveryError, blob_id
+from single_user import workspace
+
+ORIGIN = "github-inbox-v1"
+FIELDS = ("method", "evidence", "limits", "finding", "next", "decision")
+DISCUSSION = ("question", "idea")
+STATE = Path(".project-monitor/.research-notes")
+ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
+
+
+@contextmanager
+def registry(create=False):
+    """Serialize registrations, removals and sends, including across processes."""
+    folder = Path.home() / ".project-monitor-sender"
+    path = folder / "registry.sqlite"
+    if folder.resolve() != folder or path.is_symlink():
+        raise ValueError("Unsafe registry path")
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    if not folder.exists():
+        yield None
+        return
+    info = folder.stat()
+    if not folder.is_dir() or (os.name == "posix" and
+                              (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError("Insecure sender registry")
+    if not path.exists():
+        if not create:
+            yield None
+            return
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Unsafe registry file")
+    with closing(sqlite3.connect(path, timeout=0)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if create:
+            db.execute("CREATE TABLE IF NOT EXISTS sender(id TEXT PRIMARY KEY)")
+            if db.execute("SELECT COUNT(*) FROM sender").fetchone() == (0,):
+                db.execute("INSERT INTO sender VALUES (?)", (secrets.token_hex(12),))
+            db.execute("""CREATE TABLE IF NOT EXISTS projects(
+                alias TEXT PRIMARY KEY COLLATE NOCASE, root TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL, origin TEXT UNIQUE NOT NULL, baseline TEXT NOT NULL,
+                discussion INTEGER NOT NULL CHECK(discussion IN (0,1)))""")
+        yield db
+
+
+def sender_id(db):
+    (value,), = db.execute("SELECT id FROM sender").fetchall()
+    if not re.fullmatch("[0-9a-f]{24}", value):
+        raise ValueError("Invalid sender ID")
+    return value
+
+
+def available(db, alias, root):
+    notes.slug(alias)
+    if notes.CREDENTIAL.search(alias) or notes.UNSAFE.search(alias):
+        raise ValueError("Unsafe project ID")
+    rows = db.execute("SELECT alias,root FROM projects WHERE alias=? OR root=?",
+                      (alias, str(root))).fetchall()
+    if rows and rows != [(alias, str(root))]:
+        raise ValueError("Project ID or folder already registered elsewhere")
+    return bool(rows)
+
+
+def ready(pub, host, label, origin):
+    codex_note._ready(pub, host)
+    host.require(pub.author)
+    if (pub.project != label or pub.control(ORIGIN) != origin or
+            not re.fullmatch("[0-9a-f]{24}", origin)):
+        raise ValueError("Registration changed")
+
+
+def slots(pub):
+    for key, rev in pub.db.execute("SELECT key,value FROM controls WHERE key GLOB 'codex/*' ORDER BY key"):
+        slot = key.removeprefix("codex/")
+        if not codex_note.REF.fullmatch(f"{slot}/r{rev}"):
+            raise ValueError("Invalid note reference")
+        yield slot, int(rev)
+
+
+def current(pub, host, slot, revision, discussion=False):
+    day, entry = slot.split("/")
+    key = pub.author, pub.project, notes.day_key(day), entry
+    row = host._record(key)
+    if (pub.control(slot) == "excluded" and row and row[0] is None
+            and row[2] and row[1] == revision + 1):
+        return row[1], None
+    draft, _ = codex_note._previous(pub, host, day, entry, revision)
+    data = notes.parse_draft(draft)
+    saved = json.loads(row[0])
+    if (identity(saved) != key or saved["revision"] != revision
+            or any(saved[k] != value for k, value in data.items())):
+        raise ValueError("Draft differs from accepted record")
+    keys = DISCUSSION + FIELDS if discussion else FIELDS
+    return revision, {k: data[k] for k in keys}
+
+
+def fingerprint(fields):
+    return hashlib.sha256(encode(fields).encode()).hexdigest()
+
+
+def register(db, alias, root, discussion=False):
+    existing = available(db, alias, root)
+    with workspace(root / STATE) as (pub, host):
+        codex_note._ready(pub, host)
+        if existing:
+            label, origin, mode = db.execute("SELECT label,origin,discussion FROM projects WHERE alias=?",
+                                             (alias,)).fetchone()
+            if mode != discussion:
+                raise ValueError("Unregister before changing the sharing mode")
+            ready(pub, host, label, origin)
+            return
+        # Enrollment never backfills existing research. Re-enrolling is forward-only too.
+        baseline = {slot: [rev, fingerprint(current(pub, host, slot, rev)[1])] for slot, rev in slots(pub)}
+        origin = pub.control(ORIGIN)
+        if origin is None:
+            origin = secrets.token_hex(12)  # A public namespace, never a credential.
+            pub.set_control(ORIGIN, origin)
+        ready(pub, host, pub.project, origin)
+        pub.set_control(ORIGIN + "/registration", encode([sender_id(db), alias, int(discussion)]))
+        db.execute("INSERT INTO projects VALUES (?,?,?,?,?,?)",
+                   (alias, str(root), pub.project, origin, encode(baseline), int(discussion)))
+
+
+def unregister(root):
+    with registry() as db:
+        if db is None or db.execute("DELETE FROM projects WHERE root=?", (str(root),)).rowcount != 1:
+            raise ValueError("This folder is not registered")
+
+
+def change(pub, host, prefix, baseline, slot, rev, discussion):
+    # Even a later correction must not expose a pre-enrollment question or discussion.
+    number, fields = current(pub, host, slot, rev, discussion and slot not in baseline)
+    account, alias, origin = prefix
+    key = f"{ORIGIN}/{account}/{alias}/{slot}"
+    mark = pub.control(key)
+    signature = fingerprint(fields)
+    first, initial = baseline.get(slot, (0, None))
+    if mark is None:
+        if fields is None or initial == signature:
+            return None
+    else:
+        receipt = json.loads(mark)
+        if (not isinstance(receipt, list) or len(receipt) != 4 or type(receipt[0]) is not int
+                or not 1 <= receipt[0] <= number or receipt[3] not in ("pending", "verified")
+                or not re.fullmatch("[a-f0-9]{64}", receipt[1])
+                or not re.fullmatch("[a-f0-9]{40}", receipt[2])):
+            raise ValueError("Invalid sender receipt")
+        if receipt[0] <= first and initial == signature:
+            return None
+        if receipt[0] == number and receipt[1] != signature:
+            raise ValueError("Conflicting local revision")
+        if receipt[3] == "verified" and receipt[1] == signature:
+            return None
+    ref = f"{slot}/r{number}"
+    obj = dict(project=alias, reference=ref, operation="withdraw" if fields is None else "note")
+    if fields is not None:
+        obj["fields"] = fields
+    raw = (encode(obj) + "\n").encode()
+    return key, f"incoming/v1/{account}/{alias}/{origin}/{ref}.json", raw, [number, signature, blob_id(raw)]
+
+
+def process(account, row, inbox):
+    alias, folder, label, origin, encoded, discussion = row
+    prefix = account, alias, origin
+    baseline = json.loads(encoded)
+    if not isinstance(baseline, dict):
+        raise ValueError("Invalid enrollment")
+    result = dict(pending=0, verified=0, blocked=0, discussion=bool(discussion))
+    with workspace(Path(folder) / STATE) as (pub, host):
+        def check_registration():
+            ready(pub, host, label, origin)
+            if (discussion not in (0, 1) or
+                    pub.control(ORIGIN + "/registration") != encode([account, alias, discussion])):
+                raise ValueError("Registration changed")
+
+        check_registration()
+        for slot, rev in list(slots(pub)):
+            try:
+                item = change(pub, host, prefix, baseline, slot, rev, discussion)
+            except ERRORS:
+                result["blocked"] += 1
+                continue
+            if item is None:
+                continue
+            result["pending"] += 1
+            if inbox is None or result.get("unconfirmed"):
+                continue
+            key, path, raw, mark = item
+
+            def guard():
+                check_registration()
+                if change(pub, host, prefix, baseline, slot, rev, discussion) != item:
+                    raise ValueError("Stale note")
+
+            def before_create():
+                guard()
+                # Persist uncertainty before dispatch so even a lost reply can be reconciled.
+                pub.set_control(key, encode(mark + ["pending"]))
+
+            try:
+                if inbox.deliver(path, raw, guard, before_create) != mark[2]:
+                    raise DeliveryError("Unconfirmed transfer")
+                guard()
+                pub.set_control(key, encode(mark + ["verified"]))
+                result["verified"] += 1
+                result["pending"] -= 1
+            except ERRORS:
+                result["unconfirmed"] = True
+    return result
+
+
+def run(inbox=None):
+    results = {}
+    with registry() as db:
+        if db is not None:
+            account = sender_id(db)
+            if inbox is not None:
+                # Bind before any dispatch. A replacement settings file cannot reroute this registry.
+                pin = encode(inbox.destination)
+                db.execute("CREATE TABLE IF NOT EXISTS destination (id INTEGER PRIMARY KEY, pin TEXT NOT NULL)")
+                db.execute("INSERT OR IGNORE INTO destination VALUES (1,?)", (pin,))
+                if db.execute("SELECT pin FROM destination").fetchall() != [(pin,)]:
+                    raise DeliveryError("Private inbox changed")
+                db.commit()
+                db.execute("BEGIN IMMEDIATE")
+                if sender_id(db) != account or db.execute("SELECT pin FROM destination").fetchall() != [(pin,)]:
+                    raise DeliveryError("Sender registration changed")
+            for row in db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias"):
+                alias = notes.slug(row[0])
+                try:
+                    results[alias] = process(account, row, inbox)
+                except ERRORS:
+                    results[alias] = {"unavailable": True}
+    return results
+
+
+def private_destination():
+    """Only non-secret repository pins, provisioned separately outside the checkout."""
+    folder = Path.home() / ".project-monitor-sender"
+    path = folder / "inbox.json"
+    if (os.name != "posix" or path.resolve() != path or not path.is_file()
+            or path.stat().st_nlink != 1 or path.stat().st_size > 1024
+            or any(p.stat().st_uid != os.getuid() or p.stat().st_mode & 0o077 for p in (folder, path))):
+        raise DeliveryError("Expected a private inbox settings file")
+    obj = json.loads(path.read_bytes(), object_pairs_hook=codex_note._unique)
+    if not isinstance(obj, dict) or set(obj) != {"repository", "repository_id", "owner_id"}:
+        raise DeliveryError("Invalid private inbox settings")
+    return obj["repository"], obj["repository_id"], obj["owner_id"]
+
+
+def send_once():
+    # Lazy so idle/blocked runs never read an external token. No argv, files or environment secrets.
+    token = None
+
+    def provider():
+        nonlocal token
+        if token is None:
+            if not stat.S_ISFIFO(os.fstat(sys.stdin.buffer.fileno()).st_mode):
+                raise DeliveryError("Expected a protected provider pipe")
+            token = sys.stdin.buffer.readline(4098).decode("ascii").rstrip("\r\n")
+        return token
+
+    return run(Inbox(provider, destination=private_destination()))

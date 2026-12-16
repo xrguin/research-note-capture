@@ -1,0 +1,96 @@
+# Install or update Project Monitor Capture
+
+Use this guide when the user asks to set up note capture in a research project. Reading this file alone does not authorize installation. For work on the helper itself, see [maintenance](README.md#requirements-and-maintenance). Keep research notes out of the helper repository.
+
+Read the [README](README.md) before setup. Identify whether the user is working on a [research computer](README.md#research-computer) or the [host](README.md#host-computer). The steps below apply to research projects only. On the host, use the separate Project Monitor checkout and follow its `HOST_RECEIVER.md`. Do not initialize capture in either software checkout. Neither role requires cloning the inbox or digest repositories.
+
+## 1. Identify the destination and existing tools
+
+Use the research folder the user opened or named. If only the helper repository is open and no research folder was specified, ask for the destination. Read the destination's own project instructions. Check for a prior installation before changing anything. Avoid folders under automatic sync because the notes are plaintext.
+
+From the research root, set `PROJECT="$PWD"` and `HELPER="$HOME/research-note-capture"`. These are separate folders. Keep the shared checkout outside every research repository. Use a different checkout path if the user already has one. The examples use a POSIX shell. Keep these variables set for the following steps. In a Git project, compare the remote names, HEAD if present and staged file list before and after installation. Do not print remote URLs containing credentials.
+
+**Reuse a working Python environment.** Check an existing trusted project interpreter, active virtualenv or Conda environment, then system Python. Examples include `.venv/bin/python`, `venv/bin/python`, `$VIRTUAL_ENV/bin/python`, `$CONDA_PREFIX/bin/python` and `python3`. Check only paths that exist. Do not source activation scripts, scan personal directories or print environment variables. If a candidate fails, try the next one.
+
+Set `PY` to each candidate in turn. Keep the successful interpreter path, including any virtualenv symlink. This example checks the Python on PATH.
+
+```sh
+PY="$(command -v python3)"
+"$PY" -I -B - <<'PYTHON'
+import os, re, shutil, sqlite3, subprocess, sys
+from zoneinfo import ZoneInfo
+if sys.version_info < (3, 9):
+    raise SystemExit("Requires Python 3.9+")
+with sqlite3.connect(":memory:") as db:
+    db.execute("SELECT 1").fetchone()
+zone = ZoneInfo("America/Indiana/Indianapolis")
+git = shutil.which("git", path=os.defpath) or shutil.which("git")
+if not git:
+    raise SystemExit("Missing Git")
+version = subprocess.check_output([git, "--version"], text=True, timeout=10).strip()
+match = re.search(r"git version (\d+)\.(\d+)", version)
+if not match or tuple(map(int, match.groups())) < (2, 28):
+    raise SystemExit("Requires Git 2.28+")
+print(sys.executable, sys.version.split()[0], "SQLite", sqlite3.sqlite_version, zone, git, version)
+PYTHON
+```
+
+The helper uses the standard library, SQLite, time zone data and Git. A passing check needs no pip install or new environment. If every candidate fails, report the specific missing component. Check for an existing Python with working time zone data before proposing `tzdata`. Get approval before installing software or changing environments.
+
+## 2. Get the helper source
+
+The helper repository is public. No GitHub sign-in or token is required for installation. If `$HELPER` is absent, clone the public repository once. If it exists, verify its origin and use the existing checkout. Do not replace other directories, modify the research project's remotes, or request a token in chat.
+
+```sh
+git clone --branch main https://github.com/xrguin/research-note-capture.git "$HELPER"
+```
+
+Check that the checkout belongs to `xrguin/research-note-capture` and is on a clean `main` branch. Read its README and installer. The install script reads a fixed set of source files directly. No ZIP, package build or administrator access is needed.
+
+## 3. Preview, install and verify
+
+For a new installation, run these commands from the research folder. Run each step only if the previous one succeeds. Confirm the preview names the intended project. Replace `Study1` with the user's preferred short local label if supplied.
+
+```sh
+cd "$PROJECT"
+"$PY" -I -B "$HELPER/install_capture.py"
+"$PY" -I -B "$HELPER/install_capture.py" --install --project Study1
+"$PY" -I -B .project-monitor/codex_note.py status
+```
+
+Expect **Ready for offline notes**. The installer appends a marked block to the project's `AGENTS.md` or existing `AGENTS.override.md`. Preserve the other instructions. In a Git project, confirm `git check-ignore -v -- .project-monitor/.research-notes/publisher.sqlite` succeeds and that `git ls-files -- .project-monitor/` returns no tracked files. Do not stage or commit project files.
+
+If `.project-monitor/` already exists, check status and report it. Never initialize over an existing workspace, resume a pause, remove local changes or move note storage. Test capture only in disposable folders using `"$PY" -I -B "$HELPER/test_capture_install.py" -v`. Do not add a test note to a real research project.
+
+## 4. Update only when requested
+
+Use the same interpreter and verify the checkout is clean and on the expected branch. Pull once per machine, then run the last two commands from each enrolled project that the user asked to update. Stop on local edits or other errors.
+
+```sh
+git -C "$HELPER" pull --ff-only origin main
+"$PY" -I -B "$HELPER/install_capture.py" --update
+"$PY" -I -B .project-monitor/codex_note.py status
+```
+
+## 5. Register projects only on request
+
+Capture and updates work offline without a sender. Use one shared checkout per local login. Register only the folders the user identified. Never scan for other projects. Use a distinct, non-sensitive project ID for each folder. The ID will appear in the private inbox path. Avoid real names.
+
+For a new project with explicit registration approval, replace the install line in step 3 with the first command below. For an existing installation use the second command alone from that project's root. For either command, append `--include-discussion` **only if the user has approved including questions and short idea summaries** for that project. This applies to investigations started after registration. Never copy a chat transcript.
+
+```sh
+"$PY" -I -B "$HELPER/install_capture.py" --install --register-sender StudyA
+"$PY" -I -B "$HELPER/install_capture.py" --register-sender StudyA
+```
+
+Verify all local registrations with `"$PY" -I -B "$HELPER/install_capture.py" --sender-status`. Review the project IDs, counts and discussion settings. This performs no delivery. If asked to disable a project, run `"$PY" -I -B "$HELPER/install_capture.py" --unregister-sender` from that project. This leaves local notes and previous remote revisions in place.
+
+Registration does not authorize `--send`. That separate command affects **every registered project** for the login. See [sender scope and limits](README.md#one-sender-for-several-projects). Do not provision an inbox destination, create credentials, schedule tasks, upload notes or change access during setup. Never publish notes or private settings in the public software repository. Test delivery only via `"$PY" -I -B "$HELPER/test_sender.py" -v`, which uses temporary projects and a mock inbox.
+
+## 6. Verify the active agent and hand off
+
+Check the [agent instructions](README.md#which-agents-can-capture-notes) for the active tool. The research project needs a rule in its own context. A README in this shared checkout will not load there on its own. Use one primary agent per investigation. For Claude Code, verify the effective instruction files, especially if a Claude-specific file exists. For Antigravity, open the exact research root and check the workspace rules. For either tool, check for an override-only or older Codex-specific capture block. If the rule is missing, report the specific file and proposed addition from the README. Modify a native instruction file only when the user requests that change. Do not replace other rules, import unrelated instructions without review, change global settings or bypass project restrictions.
+
+If the user requests host enrollment IDs, run the [read-only lookup](README.md#enrollment-ids) for the requested project only, using the selected interpreter. Do not send the IDs or read note text. If already registered, check the ID and discussion setting and stop on a mismatch. Never unregister automatically to change modes.
+
+Report the selected interpreter, dependency checks, installation status and changed instruction file. Distinguish CLI readiness from verification in an actual agent session. Ask the user to start a fresh conversation in the research folder. The agent there should follow the installed `.project-monitor/DRAFTING_RULE.md` at meaningful research milestones. Keep all notes local. Installation does not authorize remote review, host transfer, publishing, messages or scheduling.

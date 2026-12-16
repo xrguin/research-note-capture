@@ -1,0 +1,323 @@
+"""Fictional workspaces, temporary HOME, local Git and an in-memory GitHub API."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent if HERE.name == "member_setup" else HERE
+sys.path.insert(0, str(ROOT))
+import github_sender as sender
+from labpilot.note_transport import Inbox, blob_id
+from single_user import workspace
+
+INSTALL = HERE / "install_capture.py"
+ZIP = ROOT / "capture-helper.zip"
+QUESTION = dict(title="Fictional strips", question="How many coins fit?", idea="Try folding.",
+                finding="The limit is unknown.", next="Test two strips.", source="Private memo",
+                url="https://example.invalid/local")
+
+
+FICTIONAL = ("example-owner/fictional-inbox", 101, 202)
+
+
+class FakeGitHub:
+    def __init__(self, destination=FICTIONAL):
+        name, repo_id, owner_id = destination
+        self.base = "/repos/" + name
+        self.files = {}
+        self.calls = []
+        self.puts = 0
+        self.drop = self.corrupt = self.truncated = False
+        self.metadata = dict(id=repo_id, full_name=name, private=True, visibility="private",
+                             default_branch="main", archived=False, disabled=False, fork=False,
+                             owner=dict(login=name.split("/")[0], id=owner_id, type="User"))
+        self.provider = Mock(return_value="fictional")
+        self.client = Inbox(self.provider, lambda: self, destination=destination)
+
+    def close(self):
+        pass
+
+    def request(self, method, url, body, headers):
+        if not url.startswith(self.base):
+            raise AssertionError("Unexpected route")
+        path = url.removeprefix(self.base)
+        self.calls.append((method, path))
+        self.status = 200
+        if method == "GET" and path == "":
+            self.result = self.metadata
+        elif method == "GET" and path == "/git/trees/main?recursive=1":
+            self.result = dict(truncated=self.truncated, tree=[
+                dict(path=name, sha=blob_id(raw), type="blob", mode="100644")
+                for name, raw in self.files.items()])
+        elif method == "GET" and path.startswith("/git/blobs/"):
+            sha = path.split("/")[-1]
+            raw = next(raw for raw in self.files.values() if blob_id(raw) == sha)
+            data = b"wrong" if self.corrupt else raw
+            self.result = dict(sha=sha, encoding="base64", content=base64.b64encode(data).decode())
+        elif method == "PUT" and path.startswith("/contents/incoming/v1/"):
+            data = json.loads(body)
+            name = path.removeprefix("/contents/")
+            if name in self.files or "sha" in data or data["branch"] != "main":
+                raise AssertionError("Overwrite or wrong branch")
+            self.puts += 1
+            raw = self.files[name] = base64.b64decode(data["content"])
+            if self.drop:
+                raise TimeoutError("lost reply")
+            self.status = 201
+            self.result = dict(content=dict(type="file", path=name, sha=blob_id(raw)))
+        else:
+            raise AssertionError("Unexpected request")
+
+    def getresponse(self):
+        return self
+
+    def read(self, limit):
+        return json.dumps(self.result).encode()[:limit]
+
+
+class SenderTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        home = patch.dict(os.environ, HOME=str(self.home))
+        home.start()
+        self.addCleanup(home.stop)
+        self.a, self.b = self.home / "Project A", self.home / "Project B"
+        self.a.mkdir()
+        self.b.mkdir()
+        self.remote = FakeGitHub()
+
+    def command(self, folder, *args, payload=None, fail=False):
+        p = subprocess.run([sys.executable, "-I", "-B", *args], cwd=folder, text=True,
+                           input=json.dumps(payload) if payload else "", capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, int(fail), p.stdout + p.stderr)
+        self.assertNotRegex(p.stdout + p.stderr, "Private memo|Fictional strips|Traceback|example.invalid")
+        return p.stdout
+
+    def note(self, folder, ref=None, data=None):
+        args = ["correction", "--update", ref] if ref else ["question"]
+        return self.command(folder, ".project-monitor/codex_note.py", *args,
+                            payload=data or QUESTION).split()[0]
+
+    def start(self):
+        self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha")
+        return self.note(self.a)
+
+    def send(self):
+        return sender.run(self.remote.client)
+
+    def test_two_folders_one_sender_and_private_projection(self):
+        first = self.start()
+        self.command(self.b, ZIP, "--install", "--register-sender", "alpha", fail=True)
+        self.assertFalse((self.b / ".project-monitor").exists())
+        self.command(self.b, ZIP, "--install", "--register-sender", "Beta")
+        self.assertEqual(first, self.note(self.b))
+        self.command(self.a, INSTALL, "--register-sender", "Alpha")
+        self.command(self.b, ZIP, "--register-sender", "alpha", fail=True)
+        counts = json.loads(self.command(self.b, ZIP, "--sender-status"))
+        self.assertEqual([counts[x]["pending"] for x in ("Alpha", "Beta")], [1, 1])
+        self.assertEqual(sum(r["verified"] for r in self.send().values()), 2)
+        self.assertEqual(self.remote.puts, 2)
+        for name, raw in self.remote.files.items():
+            obj = json.loads(raw)
+            self.assertEqual(name.split("/")[3], obj["project"])
+            self.assertRegex(name.split("/")[4], r"^[0-9a-f]{24}$")
+            self.assertTrue(name.endswith(f"/{first}.json"))
+            self.assertEqual(set(obj["fields"]), set(sender.FIELDS))
+            self.assertNotRegex(raw.decode(), r"Fictional strips|example.invalid|Private memo|coins|/tmp/")
+        self.remote.provider.reset_mock()
+        self.note(self.a, first, {"question": "How much weight fits?"})
+        self.assertEqual(self.send()["Alpha"]["pending"], 0)
+        self.assertEqual(self.send()["Beta"]["pending"], 0)
+        self.remote.provider.assert_not_called()
+        self.command(self.b, ZIP, "--unregister-sender")
+        self.assertEqual(list(sender.run()), ["Alpha"])
+
+    def test_three_senders_three_projects_each_and_discussion_changes(self):
+        groups = set()
+        for i in range(3):
+            login = self.home / f"fictional-user-{i}"
+            with patch.dict(os.environ, HOME=str(login)):
+                for alias in ("StudyA", "StudyB", "StudyC"):
+                    folder = login / alias
+                    folder.mkdir(parents=True)
+                    self.command(folder, INSTALL, "--install", "--register-sender", alias,
+                                 "--include-discussion")
+                    ref = self.note(folder)
+                with sender.registry() as db:
+                    account = sender.sender_id(db)
+                groups.add(account)
+                self.assertEqual(sum(r["verified"] for r in self.send().values()), 3)
+                self.assertTrue(all(r["discussion"] for r in sender.run().values()))
+                paths = [p for p in self.remote.files if p.startswith(f"incoming/v1/{account}/")]
+                self.assertEqual({p.split("/")[3] for p in paths}, {"StudyA", "StudyB", "StudyC"})
+                for p in paths:
+                    fields = json.loads(self.remote.files[p])["fields"]
+                    self.assertEqual(fields["question"], QUESTION["question"])
+                    self.assertEqual(fields["idea"], QUESTION["idea"])
+                    self.assertNotRegex(self.remote.files[p].decode(), "Private memo|example.invalid|fictional-user")
+                self.assertEqual(sum(r["pending"] for r in self.send().values()), 0)
+        self.assertEqual((len(groups), self.remote.puts), (3, 9))
+        with patch.dict(os.environ, HOME=str(login)):
+            ref = self.note(folder, ref, {"question": "How many coins before buckling?"})
+            self.assertEqual(self.send()["StudyC"]["verified"], 1)
+            self.note(folder, ref, {"idea": "Discussed fold direction. No tests yet."})
+            self.assertEqual(self.send()["StudyC"]["verified"], 1)
+            latest = json.loads(list(self.remote.files.values())[-1])["fields"]
+            self.assertIn("buckling", latest["question"])
+            self.assertIn("direction", latest["idea"])
+
+    def test_opt_in_does_not_export_old_questions(self):
+        self.command(self.a, INSTALL, "--install")
+        ref = self.note(self.a)
+        self.command(self.a, ZIP, "--register-sender", "Alpha", "--include-discussion")
+        self.command(self.a, ZIP, "--register-sender", "Alpha", fail=True)
+        self.assertEqual(self.send()["Alpha"]["pending"], 0)
+        self.note(self.a, ref, {"evidence": "Two strips."})
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        self.assertEqual(set(json.loads(next(iter(self.remote.files.values())))["fields"]), set(sender.FIELDS))
+        with sender.registry() as db:
+            db.execute("UPDATE projects SET discussion=0")
+        self.assertTrue(self.send()["Alpha"]["unavailable"])
+
+    def test_unconfigured_or_changed_inbox_fails_before_http(self):
+        self.start()
+        with self.assertRaises(RuntimeError):
+            sender.send_once()
+        self.assertFalse(self.remote.calls)
+        for target in (("example-owner/../test", 1, 2), ("owner/name", True, 2), ("owner/name", 0, 2)):
+            with self.assertRaises(RuntimeError):
+                Inbox(self.remote.provider, destination=target)
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        self.remote.calls.clear()
+        other = Inbox(self.remote.provider, lambda: self.remote, destination=("other/inbox", 1, 2))
+        with self.assertRaises(RuntimeError):
+            sender.run(other)
+        self.assertFalse(self.remote.calls)
+
+    def test_send_entry_point_requires_pipe_and_does_not_print_token(self):
+        self.start()
+        config = self.home / ".project-monitor-sender/inbox.json"
+        config.write_text(json.dumps(dict(repository=FICTIONAL[0], repository_id=101, owner_id=202)))
+        config.chmod(0o600)
+        def invoke(stream):
+            with patch.object(sys, "stdin", stream), patch.object(sys, "argv", [str(INSTALL), "--send"]), \
+                    patch.object(sys, "stdout", io.StringIO()) as output, \
+                    patch.object(sender, "Inbox", lambda provider, **kw: Inbox(provider, lambda: self.remote, **kw)):
+                try:
+                    runpy.run_path(str(INSTALL), run_name="__main__")
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 1)
+                self.assertNotIn("fictional-token", output.getvalue())
+                return json.loads(output.getvalue())["Alpha"]
+        with open(os.devnull, "r") as stream:
+            self.assertTrue(invoke(stream)["unconfirmed"])
+        self.assertFalse(self.remote.calls)
+        reader, writer = os.pipe()
+        with os.fdopen(writer, "w") as stream:
+            stream.write("fictional-token\n")
+        with os.fdopen(reader) as stream:
+            self.assertEqual(invoke(stream)["verified"], 1)
+        self.assertEqual(self.remote.puts, 1)
+
+    def test_offline_default_baseline_edits_and_withdrawal(self):
+        self.command(self.a, ZIP, "--install")
+        ref = self.note(self.a)
+        self.assertEqual(self.send(), {})
+        self.assertFalse((self.home / ".project-monitor-sender").exists())
+        self.command(self.a, INSTALL, "--register-sender", "Alpha")
+        self.assertEqual(self.send()["Alpha"]["pending"], 0)
+        ref = self.note(self.a, ref, {"source": "Another memo"})
+        self.assertEqual(self.send()["Alpha"]["pending"], 0)
+        self.remote.provider.assert_not_called()
+        ref = self.note(self.a, ref, {"evidence": "Three observations."})
+        ref = self.note(self.a, ref, {"evidence": "Four observations."})
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        self.assertIn("Four observations", next(iter(self.remote.files.values())).decode())
+        day, entry, rev = ref.split("/")
+        self.command(self.a, ".project-monitor/single_user.py", "--state", str(sender.STATE),
+                     "withdraw", day, entry, "--revision", rev[1:])
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        withdrawal = json.loads(list(self.remote.files.values())[-1])
+        self.assertEqual(withdrawal["operation"], "withdraw")
+        self.assertNotIn("fields", withdrawal)
+
+    def test_lost_reply_pause_retry_and_readback(self):
+        self.start()
+        self.remote.drop = True
+        self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.pause()
+        prior = len(self.remote.calls)
+        self.assertTrue(self.send()["Alpha"]["unavailable"])
+        self.assertEqual(len(self.remote.calls), prior)
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.pause(False)
+        self.remote.corrupt = True
+        self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        self.remote.corrupt = False
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        self.assertEqual(self.remote.puts, 1)
+
+    def test_one_blocked_project_does_not_starve_another(self):
+        ref = self.start()
+        self.command(self.b, ZIP, "--install", "--register-sender", "Beta")
+        self.note(self.b)
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.set_control(ref.rsplit("/", 1)[0], "held")
+        results = self.send()
+        self.assertEqual((results["Alpha"]["blocked"], results["Beta"]["verified"]), (1, 1))
+        with workspace(self.a / sender.STATE) as (pub, _):
+            day, key, _ = ref.split("/")
+            pub.set_control(day + "/" + key, "")
+            draft = pub.root / ".lab-notes/outbox" / day / (key + ".md")
+            draft.write_text(draft.read_text().replace("Test two strips.", "Test three strips."))
+            self.assertEqual(pub.capture(day, key, day + "T23:59:59-05:00"), "queued")
+        self.assertTrue(self.send()["Alpha"]["unavailable"])
+        self.assertEqual(self.remote.puts, 1)
+
+    def test_repository_pin_and_path_conflict(self):
+        ref = self.start()
+        for field, value in (("private", False), ("id", 123), ("default_branch", "dev"),
+                             ("full_name", "example-owner/wrong-repository"), ("owner", {})):
+            with patch.dict(self.remote.metadata, {field: value}):
+                self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        self.remote.truncated = True
+        self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        self.remote.truncated = False
+        with workspace(self.a / sender.STATE) as (pub, _):
+            origin = pub.control(sender.ORIGIN)
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+        self.remote.files[f"incoming/v1/{account}/Alpha/{origin}/{ref}.json"] = b"conflict"
+        self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        self.assertEqual(self.remote.puts, 0)
+
+    def test_lost_lock_changed_draft_and_no_duplicate_worker(self):
+        ref = self.start()
+        with sender.registry(), self.assertRaises(sqlite3.OperationalError):
+            self.send()
+        day, key, _ = ref.split("/")
+        draft = self.a / sender.STATE / ".lab-notes/outbox" / day / (key + ".md")
+        def mutate():
+            if len(self.remote.calls) == 3:
+                draft.write_text(draft.read_text().replace("Test two strips.", "Edited outside helper."))
+            return "fictional"
+        self.remote.provider.side_effect = mutate
+        self.assertTrue(self.send()["Alpha"]["unconfirmed"])
+        self.assertEqual(self.remote.puts, 0)
+        self.assertEqual(self.send()["Alpha"]["blocked"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
