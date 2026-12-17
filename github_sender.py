@@ -21,6 +21,8 @@ ORIGIN = "github-inbox-v1"
 REGISTRATION = ORIGIN + "/registration"
 CHAT_GRANT = "archive/v1/approved"
 CHAT_EPOCH = "archive/v1/registration"
+AUTO_GRANT = "archive/v2/local-consent"
+AUTO_WINDOW = "archive/v2/active-window"
 FIELDS = ("method", "evidence", "limits", "finding", "next", "decision")
 DISCUSSION = ("question", "idea")
 STATE = Path(".project-monitor/.research-notes")
@@ -125,6 +127,8 @@ def sharing(root, action, include_pending=False):
         with workspace(root / STATE, lock_timeout=5) as (pub, host):
             stopped = sharing_stopped(pub, account, row)
             if action == "stop" and not stopped:
+                pub.set_control(AUTO_GRANT, "")
+                pub.set_control(AUTO_WINDOW, "")
                 pub.set_control(CHAT_GRANT, "")
                 pub.set_control(CHAT_EPOCH, secrets.token_hex(16))
                 pub.set_control(REGISTRATION, registration(account, alias, discussion, True))
@@ -198,6 +202,8 @@ def register(db, alias, root, discussion=False):
             if not isinstance(prior, list) or len(prior) not in (3, 4) or prior[3:] not in ([], ["stopped"]):
                 raise ValueError("Invalid earlier registration")
             stopped = len(prior) == 4
+        pub.set_control(AUTO_GRANT, "")
+        pub.set_control(AUTO_WINDOW, "")
         pub.set_control(CHAT_GRANT, "")
         pub.set_control(CHAT_EPOCH, secrets.token_hex(16))
         pub.set_control(REGISTRATION, registration(sender_id(db), alias, int(discussion), stopped))

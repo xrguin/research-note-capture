@@ -70,8 +70,9 @@ def request(origin, action, secret, data, before=None):
     connection = None
     try:
         host = validate(origin).removeprefix("https://")
-        require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat"))
-        require(re.fullmatch("[0-9a-f]{48}" if action == "enroll" else "[0-9a-f]{64}", secret))
+        require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
+                           "auto-check", "auto-chat", "pair-status", "connect-project"))
+        require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_default_certs()
         connection = http.client.HTTPSConnection(host, timeout=60, context=context)
@@ -105,7 +106,7 @@ def destination(origin, account):
     return ("relay-v1", validate(origin), account)
 
 
-def pair(origin):
+def pair(origin, *, automatic=False):
     """Desktop-initiated enrollment. Only a digest crosses the manual approval channel."""
     validate(origin)
     require(sys.stdin.isatty() and sys.stdout.isatty())
@@ -121,13 +122,25 @@ def pair(origin):
     # No database lock during the operator's review. Never print the invitation.
     code = secrets.token_hex(24)
     fingerprint = hashlib.sha256(code.encode("ascii")).hexdigest()
-    print("Relay:", origin, "Sender:", account)
-    print("Pairing request fingerprint:", fingerprint)
-    try:
-        answer = input("After the operator approves this fingerprint, type PAIR to continue: ")
-    except (EOFError, KeyboardInterrupt):
-        raise DeliveryError("Pairing cancelled") from None
-    require(answer == "PAIR")
+    if automatic:
+        print("In", origin+"/settings", "choose Pair computer. Approve only this request:")
+        print(account+"."+fingerprint, flush=True)
+        for _ in range(90):
+            state = request(origin, "pair-status", code, {"sender":account})
+            require(set(state)=={"ready"} and type(state["ready"]) is bool)
+            if state["ready"]:
+                break
+            time.sleep(10)
+        else:
+            raise DeliveryError("Pairing timed out")
+    else:
+        print("Relay:", origin, "Sender:", account)
+        print("Pairing request fingerprint:", fingerprint)
+        try:
+            answer = input("After the operator approves this fingerprint, type PAIR to continue: ")
+        except (EOFError, KeyboardInterrupt):
+            raise DeliveryError("Pairing cancelled") from None
+        require(answer == "PAIR")
     enroll(origin, pairing=(account, code))
 
 
@@ -276,6 +289,14 @@ def send_once(*, settings_only=False, scope=None):
             info = dict(enabled=bool(policy["enabled"]), minutes=policy["minutes"],
                         discussion=discussion, version=version, due=due)
             results[name] = info
+            try:
+                automatic = sync_automatic(project, account, origin, token, version,
+                                           discussion and info["enabled"])
+                if automatic:
+                    info["automatic"] = "ready"
+            except sender.ERRORS:
+                automatic = False
+                info["automatic"] = "unavailable"
             if settings_only or not info["enabled"] or not due:
                 continue
             try:
@@ -291,6 +312,8 @@ def send_once(*, settings_only=False, scope=None):
                             receipt = deliver_exchange(project, account, origin, token, version)
                             if receipt:
                                 info["archive"] = receipt
+                            if automatic:
+                                info["auto_verified"] = deliver_automatic(project, account, origin, token, version)
                         except sender.ERRORS:
                             info["archive"] = "unconfirmed"
                             info["unconfirmed"] = True
@@ -303,7 +326,7 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def exchange(pub, host, account, project, origin, selection):
+def exchange(pub, host, account, project, origin, selection, *, automatic=None):
     """Resolve only the chosen complete turn, with both locks held by the caller."""
     import conversation_hooks as hooks
     alias, folder, label, workspace, _, discussion = project
@@ -321,6 +344,10 @@ def exchange(pub, host, account, project, origin, selection):
                          (number, number, source, source)).fetchone()
         require(row is not None)
         seq, client, chat, asked, question, answered, answer = row
+        if automatic:
+            require(hooks.automatic_stamp(pub)==automatic)
+            require(hooks.configured(db, "auto-pending/"+automatic+"/"+str(seq)) ==
+                    hooks.fingerprint(automatic, *row))
         require(client in hooks.CONFIG and hooks.configured(db, client) and
                 hooks.configured(db, "registration/" + str(seq)) == hooks.enrollment(pub))
         require(hooks.allowed(question) and hooks.allowed(answer))
@@ -416,3 +443,178 @@ def deliver_exchange(project, account, origin, token, version):
                 ("archive/v1/receipt/" + data["item"], expected),
                 ("archive/v1/last", data["item"]), (sender.CHAT_GRANT, "")])
         return "verified"
+
+
+def auto_identity(pub, host, account, project, origin):
+    import conversation_hooks as hooks
+    alias, folder, label, workspace, _, discussion = project
+    sender.ready(pub, host, label, workspace)
+    require(discussion == 1 and not sender.sharing_stopped(pub, account, project))
+    root = Path(folder)
+    require(hooks.project(root) == pub.root)
+    with hooks.store(root) as db:
+        clients = {c: hooks.configured(db, c) for c in hooks.CONFIG if hooks.configured(db, c)}
+        require(clients and all(hooks.installed(root, c, cmd, from_timer=True) for c, cmd in clients.items()))
+    return hooks.fingerprint(origin, account, alias, workspace, folder, hooks.enrollment(pub),
+                             pub.control("pause-epoch"), clients), sorted(clients)
+
+
+def automatic_consent(root, choice):
+    """One local decision, never made by a remote switch. No network or transcript reads."""
+    import conversation_hooks as hooks
+    require(choice in ("enable", "disable", "status"))
+
+    def apply(confirmation=None):
+        with sender.registry() as db:
+            require(db is not None)
+            account = sender.sender_id(db)
+            project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
+                                 (str(root),)).fetchone()
+            require(project is not None)
+            with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+                if choice == "disable":
+                    pub.set_control(sender.AUTO_GRANT, "")
+                    pub.set_control(sender.AUTO_WINDOW, "")
+                    print("Automatic sharing off. Local capture and individual reviews unchanged.")
+                    return
+                origin, = db.execute("SELECT origin FROM relay WHERE confirmed=1").fetchone()
+                require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
+                if choice == "status":
+                    armed = False
+                    pending = 0
+                    try:
+                        identity, _ = auto_identity(pub, host, account, project, origin)
+                        armed = (pub.control(sender.AUTO_GRANT) or "").startswith(identity+"/")
+                    except sender.ERRORS:
+                        pass
+                    stamp = hooks.automatic_stamp(pub) if armed else None
+                    if stamp:
+                        with hooks.store(root) as history:
+                            pending, = history.execute("SELECT count(*) FROM controls WHERE key GLOB ?",
+                                                      ("auto-pending/"+stamp+"/*",)).fetchone()
+                    count, = pub.db.execute("SELECT count(*) FROM controls WHERE key GLOB 'archive/v2/receipt/*'").fetchone()
+                    print(json.dumps(dict(project=project[0], consent=armed, synchronized=bool(stamp),
+                                          pending=pending, verified_count=count)))
+                    return
+                require(sys.stdin.isatty() and sys.stdout.isatty() and not pub.control(sender.CHAT_GRANT))
+                identity, clients = auto_identity(pub, host, account, project, origin)
+                existing = pub.control(sender.AUTO_GRANT) or ""
+                if confirmation is None:
+                    if existing.startswith(identity+"/"):
+                        print("Already opted in. Check --auto-archive status.")
+                        return
+                    print("Project:", project[0], "Folder:", root, "Relay:", origin)
+                    print("Clients:", ", ".join(clients))
+                    print("Once synchronized, future prompts and final replies from this folder are sent")
+                    print("automatically to the private archive for all dashboard administrators.")
+                    print("No individual review or history import. Filters may miss secrets.")
+                    print("Disable with --auto-archive disable. Stored exchanges are retained.")
+                    return identity, existing
+                require(confirmation == (identity, existing))
+                pub.set_control(sender.AUTO_WINDOW, "")
+                pub.set_control(sender.AUTO_GRANT, identity+"/"+secrets.token_hex(16))
+                print("Local consent saved. Wait for settings synchronization before starting new chats.")
+
+    proposal = apply()
+    if proposal and input("Type AUTO to opt in or press Enter to cancel. ") == "AUTO":
+        apply(proposal)
+
+
+def auto_policy(project, origin, token, version):
+    scope = dict(project=project[0], workspace=project[3], version=version)
+    policy = request(origin, "auto-check", token, scope)
+    require(set(policy) == {"version","since"} and type(policy["version"]) is int and
+            policy["version"] == version and type(policy["since"]) is int and 0 <= policy["since"] < 2**53)
+    return policy["since"]
+
+
+def sync_automatic(project, account, origin, token, version, enabled):
+    with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
+        grant = pub.control(sender.AUTO_GRANT)
+        if not grant:
+            return False
+        if not enabled:
+            pub.set_control(sender.AUTO_WINDOW, "")
+            return False
+        identity, _ = auto_identity(pub, host, account, project, origin)
+        require(grant.startswith(identity+"/"))
+        since = auto_policy(project, origin, token, version)
+        window = str(since) if since else ""
+        if window != pub.control(sender.AUTO_WINDOW):
+            pub.set_control(sender.AUTO_WINDOW, window)
+        return bool(since)
+
+
+def deliver_automatic(project, account, origin, token, version):
+    """Bounded batch. Only sealed turns from the current consent period are candidates."""
+    import conversation_hooks as hooks
+    root = Path(project[1])
+    sent = 0
+    with sender.workspace(root / sender.STATE) as (pub, host):
+        stamp = hooks.automatic_stamp(pub)
+        require(stamp and not pub.control(sender.CHAT_GRANT))
+        since = int(pub.control(sender.AUTO_WINDOW))
+        prefix = "auto-pending/"+stamp+"/"
+        with hooks.store(root) as db:
+            candidates = db.execute("SELECT key FROM controls WHERE key GLOB ? ORDER BY rowid LIMIT 5",
+                                    (prefix+"*",)).fetchall()
+        for key, in candidates:
+            seq = int(key[len(prefix):])
+
+            def checked():
+                identity, _ = auto_identity(pub, host, account, project, origin)
+                require((pub.control(sender.AUTO_GRANT) or "").startswith(identity+"/"))
+                require(not pub.control(sender.CHAT_GRANT) and hooks.automatic_stamp(pub) == stamp)
+                return exchange(pub, host, account, project, origin, seq, automatic=stamp)
+
+            grant, data, expected = checked()
+            require(int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) >= since)
+            item = data["item"]
+            receipt = pub.control("archive/v1/receipt/"+item)
+            if receipt is None:
+                require(auto_policy(project, origin, token, version) == since)
+                result = request(origin, "auto-chat", token, dict(data, version=version), checked)
+                require(checked()[0] == grant and result == {"item": item, "digest": expected})
+                with pub.db:
+                    pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)", [
+                        ("archive/v1/receipt/"+item, expected), ("archive/v2/receipt/"+item, expected),
+                        ("archive/v1/last", item)])
+                sent += 1
+            else:
+                require(receipt == expected)
+            with hooks.store(root) as db, db:
+                db.execute("DELETE FROM controls WHERE key=?", (key,))
+    return sent
+
+
+def connect_project(root, origin):
+    """Send registration metadata only. Never change an existing route or a timer."""
+    validate(origin)
+    def lookup(db):
+        require(db is not None)
+        account = sender.sender_id(db)
+        project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
+                             (str(root),)).fetchone()
+        require(project is not None)
+        with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            sender.ready(pub, host, project[2], project[3])
+            require(not sender.sharing_stopped(pub, account, project))
+        return account, project
+    with sender.registry() as db:
+        account, row = lookup(db)
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay'").fetchone()
+        paired = table and db.execute("SELECT 1 FROM relay").fetchone()
+    if not paired:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise SystemExit("First pairing needs this command in your own interactive terminal.")
+        pair(origin, automatic=True)
+    with sender.registry() as db:
+        require(lookup(db) == (account, row))
+        require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
+        key, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
+        data = dict(project=row[0],workspace=row[3],discussion=row[5])
+        result = request(origin, "connect-project", keyring(origin, account, key), data)
+        require(type(result.get("enabled")) is int and result["enabled"] in (0,1) and
+                result == dict(data, enabled=result["enabled"]))
+        print("Dashboard registration verified. Uploads", "already on." if result["enabled"] else "off.",
+              "No notes or conversations sent. Refresh the dashboard.")

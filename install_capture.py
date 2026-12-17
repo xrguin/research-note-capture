@@ -239,7 +239,7 @@ def upgrade(target, *, preview=False, claude=False):
 
 def run(args):
     root = Path.cwd().resolve()
-    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None
+    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None
     global_action = args.sender_status or args.send or relay
     if SOURCE is not None:
         if not global_action and (SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
@@ -252,6 +252,9 @@ def run(args):
     from labpilot.localgit import offline_only
     if not (args.send or relay):
         sys.addaudithook(offline_only)
+    if args.auto_archive is not None:
+        import relay_sender
+        return relay_sender.automatic_consent(root, args.auto_archive)
     if args.archive_exchange is not None:
         import relay_sender
         return relay_sender.review_exchange(root, args.archive_exchange)
@@ -269,6 +272,9 @@ def run(args):
     if global_action:
         if relay:
             import relay_sender
+            if args.connect_project is not None:
+                relay_sender.connect_project(root, args.connect_project)
+                return
             if args.pair_relay is not None or args.enroll_relay is not None:
                 if args.pair_relay is not None:
                     relay_sender.pair(args.pair_relay)
@@ -383,6 +389,8 @@ if __name__ == "__main__":
     mode.add_argument("--receive-hook", nargs=2, help=argparse.SUPPRESS)
     mode.add_argument("--archive-exchange", metavar="claude|codex|latest|NUMBER|status|cancel",
                       help="privately review one hook exchange for a future delivery, or check/cancel it")
+    mode.add_argument("--auto-archive", choices=("enable","disable","status"),
+                      help="manage local consent for future automatic exchanges in this paired folder")
     parser.add_argument("--hook-client", choices=("claude", "codex"), help="limit --hooks to one client")
     mode.add_argument("--sender-status", action="store_true", help="offline counts across all registered projects")
     mode.add_argument("--stop-sharing", dest="sharing", action="store_const", const="stop",
@@ -395,6 +403,8 @@ if __name__ == "__main__":
                         help="explicitly allow currently pending changes when resuming sharing")
     mode.add_argument("--send", action="store_true", help="one GitHub delivery pass with a protected provider pipe")
     mode.add_argument("--enroll-relay", metavar="HTTPS_ORIGIN", help="pair this sender with a trusted relay, no notes")
+    mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
+                      help="link only this registration, pairing once with dashboard approval if needed")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
     mode.add_argument("--relay-settings", action="store_true", help="check in and show settings without sending notes")
     mode.add_argument("--send-relay", action="store_true", help="one upload pass using the paired relay")
@@ -407,7 +417,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.hook_client and not args.hooks:
         parser.error("--hook-client requires --hooks")
-    if (args.hooks or args.receive_hook or args.archive_exchange is not None) and (args.claude or args.project is not None or
+    if (args.hooks or args.receive_hook or args.auto_archive or args.archive_exchange is not None) and (args.claude or args.project is not None or
             args.register_sender is not None or args.include_discussion or args.include_pending):
         parser.error("Hook commands are standalone")
     if args.sharing and (args.register_sender is not None or args.project is not None or
@@ -415,7 +425,7 @@ if __name__ == "__main__":
         parser.error("Use sharing controls alone in the registered project root")
     if args.include_pending and args.sharing != "resume":
         parser.error("--include-pending requires --resume-sharing")
-    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None
+    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None
     if args.claude and (args.send or args.sender_status or relay_command or args.unregister_sender or
             (args.register_sender is not None and not args.install)):
         parser.error("Use --claude with install, update or their previews")
@@ -434,6 +444,8 @@ if __name__ == "__main__":
     except ZoneInfoNotFoundError:
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        if args.auto_archive:
+            parser.exit(1, "Automatic sharing unavailable. Check pairing, hook configuration, consent and pause state.\n")
         if args.archive_exchange is not None:
             parser.exit(1, "Archive review stopped. Check local consent, pairing, pending work and selection.\n")
         if args.receive_hook:

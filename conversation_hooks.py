@@ -22,7 +22,8 @@ DB = ".project-monitor/conversations.sqlite"
 MAX_INPUT = 1024 * 1024
 PRIVATE = re.compile(
     r"(?i)\[private\]|\boff the record\b|\b(?:do not|don['’]t|never) "
-    r"(?:save|record|capture|log)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
+    r"(?:save|record|capture|log|archive|upload|share|send)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
+    r"|\b(?:access[_ -]?token|api[_ -]?key|authorization)\s*[:=]|bearer\s+\S+|-----BEGIN|\bgh[pousr]_|\bsk-[a-z0-9_-]{8,}"
     r"|\bxox[baprs]-|\bgithub_pat_|\bFAKE[_-]SECRET\b")
 SCHEMA = {"turns": """seq INTEGER PRIMARY KEY, client TEXT NOT NULL, chat TEXT NOT NULL, epoch TEXT,
           turn TEXT, asked TEXT NOT NULL, question TEXT, answered TEXT, reply TEXT,
@@ -119,8 +120,10 @@ def handler(cmd):
     return {"hooks": [{"type": "command", "command": cmd, "timeout": 8}]}
 
 
-def installed(root, client, cmd):
-    if not cmd or cmd != command(root, client):
+def installed(root, client, cmd, *, from_timer=False):
+    # A timer runs under a different launcher. Compare the saved handler to the
+    # client's actual configuration. The hook itself still checks its exact CLI.
+    if not cmd or (not from_timer and cmd != command(root, client)):
         return False
     path = root / CONFIG[client]
     if not path.exists():
@@ -213,7 +216,9 @@ def manage(root, mode, selected, replace):
                     return
                 if mode == "disable":
                     # Revoke first, even if the user has edited a hook group.
-                    from github_sender import CHAT_GRANT
+                    from github_sender import CHAT_GRANT, AUTO_GRANT, AUTO_WINDOW
+                    pub.set_control(AUTO_GRANT, "")
+                    pub.set_control(AUTO_WINDOW, "")
                     if pub.control(CHAT_GRANT):
                         pub.set_control(CHAT_GRANT, "")
                     with db:
@@ -265,7 +270,20 @@ def enrollment(pub):
     return hashlib.sha256(encode([pub.control(REGISTRATION), pub.control(CHAT_EPOCH)]).encode()).hexdigest()
 
 
-def record(db, client, chat, event, epoch, registration):
+def fingerprint(*fields):
+    return hashlib.sha256(encode(fields).encode("utf-8")).hexdigest()
+
+
+def automatic_stamp(pub):
+    """Only a post-consent policy check can arm future events."""
+    from github_sender import AUTO_GRANT, AUTO_WINDOW
+    grant, window = pub.control(AUTO_GRANT), pub.control(AUTO_WINDOW)
+    if grant and window:
+        return fingerprint(grant, window, enrollment(pub), pub.control("pause-epoch"))
+    return None
+
+
+def record(db, client, chat, event, epoch, registration, stamp=None):
     """Codex has turn IDs. Claude pairing uses only the last open prompt within its session."""
     native = event.get("turn_id")
     if client == "codex":
@@ -283,10 +301,19 @@ def record(db, client, chat, event, epoch, registration):
                          (client, chat, turn, now, question, epoch))
         if question:
             db.execute("INSERT INTO controls VALUES (?,?)", ("registration/" + str(row.lastrowid), registration))
+            if stamp:
+                db.execute("INSERT INTO controls VALUES (?,?)", ("auto-start/"+str(row.lastrowid),
+                           fingerprint(stamp, client, chat, now, question)))
     elif last and last[2] is None and last[3] == epoch:
         answer = event.get("last_assistant_message")
         reply = answer if last[1] and allowed(answer) else None
         db.execute("UPDATE turns SET answered=?,reply=? WHERE seq=?", (now, reply, last[0]))
+        if stamp and reply:
+            seq = last[0]
+            asked, = db.execute("SELECT asked FROM turns WHERE seq=?", (seq,)).fetchone()
+            if configured(db, "auto-start/"+str(seq)) == fingerprint(stamp, client, chat, asked, last[1]):
+                seal = fingerprint(stamp, seq, client, chat, asked, last[1], now, reply)
+                db.execute("INSERT INTO controls VALUES (?,?)", ("auto-pending/"+stamp+"/"+str(seq), seal))
 
 
 def receive(root, client, expected):
@@ -306,6 +333,7 @@ def receive(root, client, expected):
             if pub.control(ENROLLMENT) == "enabled" and not host.publication_blocker():
                 with store(root) as db, db:
                     if installed(root, client, configured(db, client)):
-                        record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub))
+                        record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub),
+                               automatic_stamp(pub))
     if kind == STOP:
         print("{}")

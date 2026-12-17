@@ -75,7 +75,30 @@ For private work disable hooks before submitting text. The hook also suppresses 
 python3 -I -B ~/research-note-capture/install_capture.py --hooks disable
 ```
 
-This preserves existing local history. A recording [pause](#pause-and-resume) also blocks new hook records. Stopping sharing alone keeps local recording on. Ordinary structured notes, summaries and GitHub transfers never include these records. A separate, expressly approved conversation transfer is described below.
+This preserves existing local history. A recording [pause](#pause-and-resume) also blocks new hook records. Stopping sharing alone keeps local recording on. Ordinary structured notes, summaries and GitHub transfers never include these records. Use either individual approval or a separate explicit opt-in to [automatic conversation uploads](#automatic-conversation-uploads).
+
+## Connect a project to the dashboard
+
+Use the shared source checkout outside the research repository. For each new folder, agree on a unique non-sensitive project ID (letters, digits, underscore or hyphen, maximum 40 characters, first character alphanumeric) and whether to include discussion. Register once. Do not re-register or move an installed project. The helper supplies its own folder and sender IDs.
+
+After approval to share registration metadata, run the following at the research root. Replace the example origin with the trusted dashboard origin supplied by your operator. Use the Python with the login keyring bindings.
+
+```sh
+/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --connect-project https://relay.example.org
+```
+
+A paired login reuses its bound relay. Only the current project ID, workspace ID and discussion permission go in the registration body. For a first computer, run in your own terminal. Open the trusted dashboard yourself, choose **Pair computer**, paste the one displayed sender and fingerprint code, and approve within 15 minutes. The terminal waits for approval. It then saves a new device credential in the Linux login keyring through the existing enrollment process. Never paste a token or invitation secret into a chat. Do not overwrite a conflicting device or destination. Run the same command again if registration was interrupted after successful pairing.
+
+Refresh the dashboard. A new route starts with uploads off. An existing route retains its choices. A matching name with another workspace on the same login is a conflict. Registration does not start a timer or add the route to an existing timer. The host receiver requires separate enrollment for structured notes.
+
+## Automatic conversation uploads
+
+Only use this option with informed permission for **all future eligible prompts and final answers** from the enabled clients in this folder. Administrators can read the exact text. There is no per-exchange approval in this mode. Filters cannot identify every secret. Do not enter sensitive material. Local storage is plaintext. A private mark such as `[private]` suppresses the pair. Stop the hooks for private work. No tool messages, old transcripts or earlier local turns are imported.
+
+1. Pair and register for discussion. Configure the [native hooks](#optional-native-hooks) and review client trust. Have the administrator select **Discussion + automatic conversations** and save with uploads on. Keep individual review for folders where this option is unavailable.
+2. In your own private terminal at the exact research root, run `/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --auto-archive enable`. Check the folder, clients and destination, then personally type `AUTO`. This command works offline. Keep the existing approved project timer running.
+3. Wait for the next check-in or use the settings-only check. Verify `--auto-archive status` shows consent and synchronized true **before** starting fresh chats. A clean pass sends up to five sealed, complete exchanges at the selected interval. Check pending and verified counts. Only a matching read-back receipt counts. The conversation archive and structured notes have independent records.
+4. Use `--auto-archive disable` to revoke local automatic consent. `--stop-sharing` also stops notes. Turning off the archive on the web closes the viewer. A return to automatic mode starts a fresh window after the next check-in. A local pause, stop, registration change or disabling hooks requires fresh consent. Earlier pending automatic turns are not backfilled. If an automatic queue is blocked by an invalid or oversized turn, disable and re-enable only after reviewing the reason. This abandons the old automatic queue. Stored objects and requests already sent cannot be recalled this way.
 
 ## Review one exchange
 
