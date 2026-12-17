@@ -252,7 +252,7 @@ def run(args):
     from labpilot.localgit import offline_only
     if not (args.send or relay):
         sys.addaudithook(offline_only)
-    if global_action or args.unregister_sender or args.register_sender is not None:
+    if global_action or args.unregister_sender or args.register_sender is not None or args.sharing:
         import github_sender
     if global_action:
         if relay:
@@ -273,6 +273,14 @@ def run(args):
         return
     if root == root.parent or root == Path.home().resolve():
         raise ValueError("Run from a dedicated research project folder.")
+    if args.sharing:
+        result = github_sender.sharing(root, args.sharing, args.include_pending)
+        print(json.dumps(result, sort_keys=True))
+        if result.get("approval_required"):
+            print("Sharing stays stopped. Review pending notes privately. Only with approval use "
+                  "--resume-sharing --include-pending.", file=sys.stderr)
+            raise SystemExit(1)
+        return
     if args.unregister_sender:
         github_sender.unregister(root)
         print("Removed this project's registration. No notes deleted.")
@@ -359,6 +367,14 @@ if __name__ == "__main__":
     mode.add_argument("--preview-update", action="store_true", help="check the update and list affected files")
     mode.add_argument("--update", action="store_true", help="update intact helper files and the managed rule")
     mode.add_argument("--sender-status", action="store_true", help="offline counts across all registered projects")
+    mode.add_argument("--stop-sharing", dest="sharing", action="store_const", const="stop",
+                      help="stop this folder's uploads locally, keeping capture and registration")
+    mode.add_argument("--sharing-status", dest="sharing", action="store_const", const="status",
+                      help="show this folder's local sharing and recording switches offline")
+    mode.add_argument("--resume-sharing", dest="sharing", action="store_const", const="resume",
+                      help="allow future sends for this folder, subject to all other controls")
+    parser.add_argument("--include-pending", action="store_true",
+                        help="explicitly allow currently pending changes when resuming sharing")
     mode.add_argument("--send", action="store_true", help="one GitHub delivery pass with a protected provider pipe")
     mode.add_argument("--enroll-relay", metavar="HTTPS_ORIGIN", help="pair this sender with a trusted relay, no notes")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
@@ -371,6 +387,11 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
     parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
+    if args.sharing and (args.register_sender is not None or args.project is not None or
+                         args.claude or args.include_discussion):
+        parser.error("Use sharing controls alone in the registered project root")
+    if args.include_pending and args.sharing != "resume":
+        parser.error("--include-pending requires --resume-sharing")
     relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None
     if args.claude and (args.send or args.sender_status or relay_command or args.unregister_sender or
             (args.register_sender is not None and not args.install)):
@@ -390,6 +411,9 @@ if __name__ == "__main__":
     except ZoneInfoNotFoundError:
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        if args.sharing:
+            parser.exit(1, "Sharing state unconfirmed. Check this folder's registration and workspace. "
+                        "If a send or save is in progress, retry after it finishes.\n")
         if relay_command:
             parser.exit(1, "Relay unavailable. Check registration, pinned origin, enrollment and keyring.\n")
         if args.send or args.sender_status or args.register_sender is not None or args.unregister_sender:

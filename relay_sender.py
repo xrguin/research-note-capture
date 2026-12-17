@@ -3,6 +3,7 @@ import getpass
 import hashlib
 import http.client
 import json
+from pathlib import Path
 import re
 import secrets
 import ssl
@@ -233,6 +234,20 @@ def send_once(*, settings_only=False, scope=None):
             projects = [scoped_project(db, scope)]
         else:
             projects = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias")
+        # The registry lock excludes local stop/resume changes until the pass ends.
+        # Closed folders do not check in. An entirely stopped login needs no secret.
+        active = []
+        for project in projects:
+            try:
+                with sender.workspace(Path(project[1]) / sender.STATE) as (pub, _):
+                    if sender.sharing_stopped(pub, account, project):
+                        results[project[0]] = {"sharing_stopped": True}
+                    else:
+                        active.append(project)
+            except sender.ERRORS:
+                results[project[0]] = {"unavailable": True}
+        if not active:
+            return results
         row = db.execute("SELECT origin,fingerprint FROM relay WHERE id=1 AND confirmed=1").fetchone()
         require(row)
         origin, fingerprint = row
@@ -242,7 +257,7 @@ def send_once(*, settings_only=False, scope=None):
         routes = policies(request(origin, "settings", token, {}), account)
         db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
                    "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
-        for project in projects:
+        for project in active:
             name, _, _, workspace, _, consent = project
             policy = routes.get(name)
             if not policy or policy["workspace"] != workspace:

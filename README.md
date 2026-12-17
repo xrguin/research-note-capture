@@ -209,6 +209,16 @@ This distribution contains **no delivery destination**. Registration and local c
 
 Live delivery requires a trusted external provider to pipe a short-lived token into the shared installer's `--send` process on standard input. Scope access only to that private inbox, with Metadata read and Contents read/write. Do not pass secrets in project files, arguments, environment variables, chat or logs. No provider or hourly job is installed. No live delivery has been tested with this kit.
 
+## Stop sharing without stopping local notes
+
+Paste this into one agent conversation in the project. The setting applies to every chat sharing this folder.
+
+> Stop sharing this folder's Project Monitor notes. From this project root use the shared install_capture.py --stop-sharing and verify --sharing-status. Keep recording locally. Preserve the registration, history, pairing and timers. Do not contact any external service.
+
+The local switch persists across restarts. It blocks manual sends, timed uploads and retries. With the current sender, stopped folders skip relay check-ins too. Other folders stay independent. A request already dispatched may finish. If the sender is busy, wait until it finishes, retry and verify the result. Previous remote revisions remain in the inbox. A saved stop on the web dashboard also blocks new relay uploads, while local capture and policy check-ins can continue.
+
+To resume later, ask the agent to run the shared installer with `--resume-sharing` from this folder. It refuses to reopen with pending changes unless you explicitly approve `--include-pending`. Review what accumulated locally first. No command here performs a manual send. An existing timer can send eligible changes on its next pass once both local and web controls allow delivery. Switching web uploads back on alone can send queued changes if the local switch is open.
+
 ## Pause and resume
 
 ```sh

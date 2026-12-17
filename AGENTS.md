@@ -86,7 +86,13 @@ For a new project with explicit registration approval, replace the install line 
 "$PY" -I -B "$HELPER/install_capture.py" --register-sender StudyA
 ```
 
-Verify all local registrations with `"$PY" -I -B "$HELPER/install_capture.py" --sender-status`. Review the project IDs, counts and discussion settings. This performs no delivery. If asked to disable a project, run `"$PY" -I -B "$HELPER/install_capture.py" --unregister-sender` from that project. This leaves local notes and previous remote revisions in place.
+Verify all local registrations with `"$PY" -I -B "$HELPER/install_capture.py" --sender-status`. Review the project IDs, counts and discussion settings. This performs no delivery. Use `--unregister-sender` only for an explicit request to remove the registration. It leaves local notes and previous remote revisions in place.
+
+### Stop sharing in this folder
+
+When the user says “stop sharing” or “close the broadcast”, run the shared installer with `--stop-sharing` from this exact project root. Verify `--sharing-status` reports the intended project and `sharing_stopped` true. If the helper is busy, retry after the current pass finishes. Never claim success on an error. Keep the registration, notes, pairing, timers and other projects intact. If the user also requests a recording pause, follow [Pause and resume](README.md#pause-and-resume) and check `recording_paused` too.
+
+Resume only on explicit user request. Use `--resume-sharing` alone first. If pending changes require approval, report just their count and keep sharing stopped until the user approves including those changes. Only then use `--resume-sharing --include-pending`. Verify the resulting local switch. No stop or resume request by itself authorizes a manual upload, website change, re-registration or timer change.
 
 Registration does not authorize `--send`. That separate command affects **every registered project** for the login. See [sender scope and limits](README.md#one-sender-for-several-projects). Do not provision an inbox destination, create credentials, schedule tasks, upload notes or change access during setup. Never publish notes or private settings in the public software repository. Test delivery only via `"$PY" -I -B "$HELPER/test_sender.py" -v`, which uses temporary projects and a mock inbox.
 

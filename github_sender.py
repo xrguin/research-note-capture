@@ -18,6 +18,7 @@ from labpilot.note_transport import Inbox, DeliveryError, blob_id
 from single_user import workspace
 
 ORIGIN = "github-inbox-v1"
+REGISTRATION = ORIGIN + "/registration"
 FIELDS = ("method", "evidence", "limits", "finding", "next", "decision")
 DISCUSSION = ("question", "idea")
 STATE = Path(".project-monitor/.research-notes")
@@ -78,12 +79,65 @@ def available(db, alias, root):
     return bool(rows)
 
 
-def ready(pub, host, label, origin):
-    codex_note._ready(pub, host)
-    host.require(pub.author)
+def check_identity(pub, label, origin):
     if (pub.project != label or pub.control(ORIGIN) != origin or
             not re.fullmatch("[0-9a-f]{24}", origin)):
         raise ValueError("Registration changed")
+
+
+def ready(pub, host, label, origin):
+    codex_note._ready(pub, host)
+    host.require(pub.author)
+    check_identity(pub, label, origin)
+
+
+def registration(account, alias, discussion, stopped):
+    # Retain the original active encoding. Older senders reject a stopped registration.
+    return encode([account, alias, discussion] + (["stopped"] if stopped else []))
+
+
+def sharing_stopped(pub, account, row):
+    alias, _, label, origin, _, discussion = row
+    check_identity(pub, label, origin)
+    mark = pub.control(REGISTRATION)
+    if discussion in (0, 1):
+        for stopped in (False, True):
+            if mark == registration(account, alias, discussion, stopped):
+                return stopped
+    raise ValueError("Registration changed")
+
+
+def sharing(root, action, include_pending=False):
+    """Local only. Serialize with the sender and change one exact folder."""
+    if action not in ("stop", "resume", "status") or (include_pending and action != "resume"):
+        raise ValueError("Invalid sharing action")
+    with registry() as db:
+        if db is None:
+            raise ValueError("Unregistered folder")
+        account = sender_id(db)
+        row = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
+                         (str(root),)).fetchone()
+        if not row:
+            raise ValueError("Unregistered folder")
+        alias, _, label, origin, encoded, discussion = row
+        with workspace(root / STATE, lock_timeout=5) as (pub, host):
+            stopped = sharing_stopped(pub, account, row)
+            if action == "stop" and not stopped:
+                pub.set_control(REGISTRATION, registration(account, alias, discussion, True))
+            elif action == "resume" and stopped:
+                ready(pub, host, label, origin)
+                baseline = json.loads(encoded)
+                if not isinstance(baseline, dict):
+                    raise ValueError("Invalid enrollment")
+                pending = 0
+                for slot, rev in slots(pub):
+                    if change(pub, host, (account, alias, origin), baseline, slot, rev, discussion):
+                        pending += 1
+                if pending and not include_pending:
+                    return dict(project=alias, sharing_stopped=True, pending=pending, approval_required=True)
+                pub.set_control(REGISTRATION, registration(account, alias, discussion, False))
+            return dict(project=alias, sharing_stopped=sharing_stopped(pub, account, row),
+                        recording_paused=pub.control("paused") == "yes")
 
 
 def slots(pub):
@@ -133,7 +187,14 @@ def register(db, alias, root, discussion=False):
             origin = secrets.token_hex(12)  # A public namespace, never a credential.
             pub.set_control(ORIGIN, origin)
         ready(pub, host, pub.project, origin)
-        pub.set_control(ORIGIN + "/registration", encode([sender_id(db), alias, int(discussion)]))
+        previous = pub.control(REGISTRATION)
+        stopped = False
+        if previous is not None:
+            prior = json.loads(previous)
+            if not isinstance(prior, list) or len(prior) not in (3, 4) or prior[3:] not in ([], ["stopped"]):
+                raise ValueError("Invalid earlier registration")
+            stopped = len(prior) == 4
+        pub.set_control(REGISTRATION, registration(sender_id(db), alias, int(discussion), stopped))
         db.execute("INSERT INTO projects VALUES (?,?,?,?,?,?)",
                    (alias, str(root), pub.project, origin, encode(baseline), int(discussion)))
 
@@ -193,10 +254,15 @@ def process(account, row, inbox, *, standard_only=False):
         raise ValueError("Invalid enrollment")
     result = dict(pending=0, verified=0, blocked=0, discussion=bool(discussion))
     with workspace(Path(folder) / STATE) as (pub, host):
+        stopped = sharing_stopped(pub, account, row)
+        if stopped:
+            result["sharing_stopped"] = True
+            if inbox is not None:
+                return {"sharing_stopped": True}
+
         def check_registration():
             ready(pub, host, label, origin)
-            if (discussion not in (0, 1) or
-                    pub.control(ORIGIN + "/registration") != encode([account, alias, discussion])):
+            if sharing_stopped(pub, account, row) != stopped:
                 raise ValueError("Registration changed")
 
         check_registration()

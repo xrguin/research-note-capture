@@ -348,6 +348,60 @@ class SenderTests(unittest.TestCase):
             self.assertEqual(invoke("--send-relay")["pending"], 0)
             self.assertEqual(calls.count("/v1/upload"), 2)
 
+    def test_stop_sharing_preserves_capture_pending_and_other_projects(self):
+        first = self.start()
+        self.command(self.b, INSTALL, "--install", "--register-sender", "Beta")
+        self.note(self.b)
+        for kit in (INSTALL, ZIP):
+            stopped = json.loads(self.command(self.a, kit, "--stop-sharing"))
+            self.assertEqual(stopped, dict(project="Alpha", sharing_stopped=True, recording_paused=False))
+        self.note(self.a, first, {"finding": "New local finding."})
+        self.command(self.a, INSTALL, "--register-sender", "Alpha")
+        self.assertTrue(json.loads(self.command(self.a, ZIP, "--sharing-status"))["sharing_stopped"])
+        state = json.loads(self.command(self.a, INSTALL, "--sender-status"))
+        self.assertEqual(state["Alpha"]["pending"], 1)
+        self.assertTrue(state["Alpha"]["sharing_stopped"])
+        result = self.send()
+        self.assertTrue(result["Alpha"]["sharing_stopped"])
+        self.assertEqual(result["Beta"]["verified"], 1)
+        self.assertTrue(all("/Beta/" in path for path in self.remote.files))
+        self.remote.provider.reset_mock()
+        refused = json.loads(self.command(self.a, INSTALL, "--resume-sharing", fail=True))
+        self.assertTrue(refused["approval_required"])
+        self.assertEqual(refused["pending"], 1)
+        self.send()
+        self.remote.provider.assert_not_called()
+        self.assertFalse(json.loads(self.command(self.a, INSTALL, "--resume-sharing",
+                                                "--include-pending"))["sharing_stopped"])
+        self.assertEqual(self.send()["Alpha"]["verified"], 1)
+        self.assertEqual(self.remote.puts, 2)
+        self.command(self.a, ZIP, "--stop-sharing")
+        self.command(self.a, INSTALL, "--resume-sharing")
+        self.assertEqual(self.send()["Alpha"]["verified"], 0)
+
+    def test_stop_sharing_fails_closed_on_conflicts_and_survives_rename(self):
+        self.start()
+        self.command(self.b, INSTALL, "--stop-sharing", fail=True)
+        for extra in (["--project", "Beta"], ["--send-relay"], ["--include-pending"],
+                      ["--register-sender", "Beta"], ["--claude"]):
+            self.command(self.a, INSTALL, "--stop-sharing", *extra, fail=2)
+        with sender.registry():
+            self.command(self.a, INSTALL, "--stop-sharing", fail=True)
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.pause()
+        self.assertTrue(json.loads(self.command(self.a, INSTALL, "--stop-sharing"))["recording_paused"])
+        self.command(self.a, INSTALL, "--resume-sharing", "--include-pending", fail=True)
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.pause(False)
+        self.command(self.a, INSTALL, "--unregister-sender")
+        self.command(self.a, INSTALL, "--register-sender", "Renamed")
+        self.assertTrue(json.loads(self.command(self.a, INSTALL, "--sharing-status"))["sharing_stopped"])
+        with workspace(self.a / sender.STATE) as (pub, _):
+            pub.set_control(sender.REGISTRATION, "invalid")
+        self.command(self.a, INSTALL, "--resume-sharing", "--include-pending", fail=True)
+        self.assertTrue(self.send()["Renamed"]["unavailable"])
+        self.remote.provider.assert_not_called()
+
     def test_timer_scope_first_delivery_pause_and_lost_response(self):
         # Register with no notes so an empty successful pass cannot unlock setup.
         self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha")
@@ -395,6 +449,13 @@ class SenderTests(unittest.TestCase):
             vault.reset_mock()
             self.assertEqual(timer.single_route(), scope)
             timer.check_first_upload(scope)
+            self.command(self.a, INSTALL, "--stop-sharing")
+            with self.assertRaises(RuntimeError):
+                timer.check_first_upload(scope)
+            self.assertTrue(relay.send_once(settings_only=True)["Alpha"]["sharing_stopped"])
+            self.assertTrue(relay.send_once()["Alpha"]["sharing_stopped"])
+            timer.tick(scope)
+            self.command(self.a, INSTALL, "--resume-sharing")
             for i, wrong in enumerate(("https://other.invalid", "b"*24, "alpha", "c"*24)):
                 with self.assertRaises(RuntimeError):
                     timer.tick(scope[:i] + (wrong,) + scope[i+1:])
@@ -421,6 +482,15 @@ class SenderTests(unittest.TestCase):
                 timer.tick(scope)
             self.assertEqual(len(uploads), 2)
             lose_ack = False
+            self.command(self.a, INSTALL, "--stop-sharing")
+            network.reset_mock()
+            vault.reset_mock()
+            timer.tick(scope)
+            self.command(self.a, INSTALL, "--resume-sharing", fail=True)
+            timer.tick(scope)
+            network.assert_not_called()
+            vault.assert_not_called()
+            self.command(self.a, INSTALL, "--resume-sharing", "--include-pending")
             with workspace(self.a / sender.STATE) as (pub, _):
                 pub.pause()
             network.reset_mock()

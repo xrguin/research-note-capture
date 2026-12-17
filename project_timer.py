@@ -80,7 +80,7 @@ def check_first_upload(scope):
         project = relay.scoped_project(db, scope)
         _, account, alias, origin = scope
         status = sender.process(account, project, None)
-        require(not status["blocked"] and not status["pending"])
+        require(not status.get("sharing_stopped") and not status["blocked"] and not status["pending"])
         with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
             sender.ready(pub, host, project[2], origin)
             for slot, _ in sender.slots(pub):
