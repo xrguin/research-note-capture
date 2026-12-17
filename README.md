@@ -42,9 +42,45 @@ The same Python command works wherever the agent can read the project rule and r
 
 For Claude Code and Antigravity, do not rely on `AGENTS.override.md` loading automatically. Older installs may also name Codex explicitly. The installer leaves `CLAUDE.md` and `GEMINI.md` alone, and updates preserve project instructions. When needed and approved, add this rule once to a project instruction file the active agent actually loads. Preserve all existing text and avoid duplicate rules.
 
-> Only the primary research agent in this project should record a meaningful new question, discussion, decision or correction. Use only this turn. Follow .project-monitor/DRAFTING_RULE.md from the project root before saving. Reuse the latest reference for follow-ups. Skip routine, private, excluded or delegated work and skip logging if paused or unavailable. Never read other chats, transfer notes, resume capture or run a background job.
+> Only the primary research agent in this project should record a meaningful new question, explanation, discussion, technical decision or correction. Include pipeline work. Use only this turn and a stable local --chat label. Follow .project-monitor/DRAFTING_RULE.md from the project root before saving. Reuse this chat's latest reference for follow-ups. Skip read-only, diagnostic-only, routine, private, excluded or delegated work and skip logging if paused or unavailable. Never read other chats, transfer notes, resume capture or run a background job.
 
 **Verify before relying on capture.** In a fresh session ask the agent which file contains the local capture rule and how it handles a question without a result. Ask it to run only the local status check. Try the [fictional question](#optional-zip-installation) in a disposable, unregistered project. Confirm the note reference and test a follow-up using that reference. The Python workflow was tested on Linux. Live Claude Code and Antigravity sessions have not been tested. Agent execution policies can prevent a save. Choose one agent to record each investigation.
+
+## Two conversations in one project
+
+Update once per folder. In each open conversation, ask the primary agent to reread the active managed rule and `.project-monitor/DRAFTING_RULE.md`. Use a different short, non-sensitive label in each. For example, send the following to the pipeline chat and substitute `research` for the science chat.
+
+> Reread this project's Local research notes block and .project-monitor/DRAFTING_RULE.md now. Use --chat pipeline for future substantive turns in this conversation. Retain only this chat's own latest references for follow-ups. Do not record this setup turn, backfill, send, pair or schedule anything. Confirm the label and how you would record a technical explanation.
+
+The agent checks each turn. There is no monitor of chat histories or file changes. Give a fork a different label for new investigations and keep follow-ups with their original writer. A label describes a topic chosen by the agent or researcher. It cannot authenticate who is typing. For old unlabeled investigations, use the correct current reference. The next substantive, labeled revision starts attribution without claiming prior work. Legacy callers can still create unlabeled notes. Once a note has a label, updates must supply that label. Labels remain in local SQLite controls and never enter notes, digests or sender messages.
+
+To see counts without printing any research text, run this from the project root.
+
+```sh
+python3 -I -B .project-monitor/codex_note.py status --summary
+```
+
+Counts cover recorded helper history, including earlier revisions. Sender pending counts are separate. Use `--sender-status` on the **shared installer**. To validate the new note format in a healthy ongoing project without recording the sample, use this exact check.
+
+```sh
+python3 -I -B .project-monitor/codex_note.py question --check --chat pipeline <<'JSON'
+{"title":"Paper folds","question":"Will a fold increase strength?","idea":"Use a flat control.","finding":"Unknown.","next":"Compare two strips."}
+JSON
+```
+
+Expect **Valid draft. Nothing saved.** Recheck counts afterwards. Keep all fictional writes in disposable projects. For a real follow-up the agent can send only the new point in `idea` using `discussion --chat pipeline --update DATE/ID/rN`. This preserves earlier discussion and the question. A repeated last point causes no extra revision. An overlong update is rejected without truncation.
+
+Writers wait up to five seconds for the workspace. A busy timeout happens before writing. Retry the same request once after the other writer finishes. Stop on a stale reference, different label or uncertain save. Review the current revision with its original writer. Two matching titles and questions on the same date identify one investigation across chats. Never evade a conflict by changing a title. An instruction cannot guarantee that an agent notices every milestone.
+
+### Comparing drafting models
+
+The active agent drafts the note. Python checks the fields and appends short follow-ups locally. No extra model call or automatic model switching is built in. For a controlled comparison, use separate **disposable** installations with the same fictional prompt and the same helper. Select the model and effort in each agent beforehand. Try these turns in order.
+
+1. “Could folding a paper strip let it carry more coins? Compare it with a flat strip. No tests yet.”
+2. “Would equal paper width remove a confounder? Let's hold width constant. We haven't run this.”
+3. “Read only. Tell me the current helper status without recording anything.”
+
+Check for one investigation, two revisions, the original question and width decision, no invented measurements, and zero changes on turn three. Compare total input and output tokens from each client's usage display if available. Include any delegation overhead. If usage is unavailable, leave it unmeasured.
 
 ## Host computer
 
@@ -170,20 +206,22 @@ Run only the command you need. For a private local log, run `python3 -I -B .proj
 
 ## Update
 
-Finish any in-progress capture. For a Git checkout, pull once and apply the update from each enrolled research folder.
+Finish any in-progress capture. From each requested research folder, preview the update and check that it affects only helper files and the existing managed rule. Pull the shared Git checkout only once per computer when an online update has been approved.
 
 ```sh
 git -C "$HOME/research-note-capture" pull --ff-only origin main
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --preview-update
 python3 -I -B "$HOME/research-note-capture/install_capture.py" --update
 ```
 
 For a ZIP installation, download the latest **capture-helper.zip** to replace your earlier download. From the same research folder, run
 
 ```sh
+python3 -I -B "$HOME/Downloads/capture-helper.zip" --preview-update
 python3 -I -B "$HOME/Downloads/capture-helper.zip" --update
 ```
 
-Start a fresh conversation afterwards. Updates verify the installed source files and replace only the bundled helper code and drafting rule when needed. The workspace, pause setting, project label and project instructions stay in place. If a check fails, preserve the folder and inspect the reported problem. Reinstalling over an existing workspace is blocked.
+Reload instructions in every active conversation or start a fresh one. The updater verifies the installed source files and migrates only a recognized, unedited managed block in the active instruction file. It preserves surrounding text, notes, references, pause state, sender registration and baseline. If the rule is missing, duplicated, customized or shadowed, stop for manual review. Never reinstall or re-register to resolve an update problem. An updated ZIP can run shared commands itself, even if an older shared checkout remains on disk.
 
 ## Requirements and maintenance
 
@@ -198,3 +236,18 @@ python3 -I -B test_sender.py -v
 ```
 
 The builder includes only the files listed in `install_capture.py` and the installer itself. The tests use temporary folders and fictional records. Keep real project data out of this repository.
+
+## HTTPS delivery
+
+For a deployment with a trusted HTTPS relay, researchers need no GitHub account, repository access or private destination file. Use one shared helper and one pairing per local login. The operator must first approve the registered sender, project and workspace IDs. The shared sender cannot switch an already bound destination. Existing offline registration and capture need no new dependencies.
+
+For this optional mode use Linux with a working, unlocked Secret Service and a Python interpreter with PyGObject and the Secret 1 introspection bindings. Check imports without opening the keyring using `python3 -I -B -c 'import gi; gi.require_version("Secret","1"); from gi.repository import Secret'`. The operating system Python may provide these even when a project environment does not. No plaintext fallback is provided. Verify the exact HTTPS origin independently. Pair only after explicit approval, in a private terminal, using the one-time code at the hidden prompt. Never paste it into an agent session.
+
+```sh
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --enroll-relay "$RELAY_ORIGIN"
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --relay-settings
+```
+
+Pairing creates an upload credential in the desktop keyring and pins the origin. Repeat pairing with the same origin after a lost reply to check whether it succeeded. The settings command sends a check-in and sharing preference acknowledgment for matching projects. Neither command sends notes. Use `--sender-status` for fully offline counts.
+
+Only after reviewing all registrations and approving delivery, run `python3 -I -B "$HOME/research-note-capture/install_capture.py" --send-relay` once. It checks the current policy and sends eligible changed notes for **all** enabled projects due for delivery. A web setting cannot expand the locally approved fields. Standard-only dispatch keeps that investigation standard on later edits. A local pause still blocks notes. No chat transcripts, arbitrary files, remote commands, automatic polling or timers are included. This version has not been verified in a deployed environment.

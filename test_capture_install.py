@@ -1,5 +1,10 @@
 """Exercise the packaged installer and fictional captures in disposable projects."""
+from contextlib import closing
+import hashlib
 import json
+import runpy
+import sqlite3
+import time
 import os
 from pathlib import Path
 import shlex
@@ -28,7 +33,7 @@ class CaptureInstall(unittest.TestCase):
         self.root.mkdir()
         self.agents = self.root / "AGENTS.md"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        self.env.update(HOME=str(self.root.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
 
     def command(self, *args, payload=None, fail=False):
@@ -166,6 +171,176 @@ class CaptureInstall(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [path])
             self.assertEqual(outside.read_bytes(), b"Unrelated text")
             path.unlink()
+
+
+    def fixture(self, title="Folded strips"):
+        return dict(title=title, question="Will a fold increase strength?", idea="Use a flat control.",
+                    finding="Unknown.", next="Compare two strips.")
+
+    def snapshot(self):
+        return {path.relative_to(self.root): hashlib.sha256(path.read_bytes()).digest()
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def test_upgrade_existing_registration_and_baseline_then_label(self):
+        # Emulate an older package with an intact manifest and managed v1 instructions.
+        previous = self.root.parent / "legacy.zip"
+        installer = runpy.run_path(str(HERE / "install_capture.py"))
+        with ZipFile(KIT) as src, ZipFile(previous, "w") as dest:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == "__main__.py":
+                    data = data.replace(b"+ BLOCK.encode(", b"+ V1.encode(")
+                if name == "codex_note.py":
+                    data += b"\n# Old release\n"
+                dest.writestr(name, data)
+        prefix = b"# Existing rules\r\nDo not overwrite."
+        suffix = b"\n# Other instructions\nMore text.\n"
+        self.agents.write_bytes(prefix)
+        self.python(previous, "--install")
+        self.assertIn(installer["V1"].encode(), self.agents.read_bytes())
+        self.agents.write_bytes(self.agents.read_bytes() + suffix)
+        r1 = self.python(NOTE, "question", payload=self.fixture()).split()[0]
+        self.python(previous, "--register-sender", "FoldLab", "--include-discussion")
+        r2 = self.python(NOTE, "direction", "--update", r1, payload={"next":"Test control strips."}).split()[0]
+        registry = self.root.parent / ".project-monitor-sender/registry.sqlite"
+        before_registry = registry.read_bytes()
+        before = self.snapshot()
+        self.assertIn("AGENTS.md", self.python(KIT, "--preview-update"))
+        self.assertEqual(before, self.snapshot())
+        self.python(KIT, "--update")
+        after = self.snapshot()
+        self.assertEqual({str(p) for p in before.keys() | after.keys() if before.get(p) != after.get(p)},
+                         {"AGENTS.md", NOTE, ".project-monitor/installed-sha256.json"})
+        self.assertEqual(self.agents.read_bytes(), prefix + b"\n\n" + installer["BLOCK"].encode() + suffix)
+        self.assertEqual(registry.read_bytes(), before_registry)
+        stats = json.loads(self.python(KIT, "--sender-status"))["FoldLab"]
+        self.assertEqual(stats, dict(pending=1, blocked=0, verified=0, discussion=True))
+        self.assertIn("up to date", self.python(KIT, "--update"))
+        self.assertEqual(json.loads(self.python(NOTE, "status", "--summary")),
+                         dict(investigations=1, revisions=2, unlabeled_revisions=2, chats={}))
+        self.python(NOTE, "discussion", "--chat", "research", "--update", r2,
+                    payload={"idea":"Compare equal widths."})
+        summary = json.loads(self.python(NOTE, "status", "--summary"))
+        self.assertEqual(summary["unlabeled_revisions"], 2)
+        self.assertEqual(summary["chats"], {"research": dict(investigations=1, revisions=1)})
+        self.assertEqual(registry.read_bytes(), before_registry)
+
+    def test_upgrade_recognizes_early_block_and_preserves_override_crlf(self):
+        templates = runpy.run_path(str(HERE / "install_capture.py"))
+        override = self.root / "AGENTS.override.md"
+        override.write_text("# Rules")
+        self.agents.write_bytes(b"untouched")
+        self.python(KIT, "--install")
+        def managed(name):
+            return b"# Rules\r\n" + templates[name].encode().replace(b"\n", b"\r\n") + b"End"
+        override.write_bytes(managed("EARLY_V1"))
+        override.chmod(0o640)
+        self.python(KIT, "--update")
+        self.assertEqual(override.read_bytes(), managed("BLOCK"))
+        self.assertEqual(self.agents.read_bytes(), b"untouched")
+        if os.name == "posix":
+            self.assertEqual(override.stat().st_mode & 0o777, 0o640)
+
+    def test_rule_conflicts_preserve_entire_installation(self):
+        self.python(KIT, "--install")
+        original = self.agents.read_bytes()
+        for unsafe in [b"# Removed", original + original, original.replace(b"primary", b"custom"),
+                       original.replace(b"-v2", b"-v9")]:
+            self.agents.write_bytes(unsafe)
+            before = self.snapshot()
+            for option in ("--preview-update", "--update"):
+                self.python(KIT, option, fail=True)
+                self.assertEqual(self.snapshot(), before)
+        self.agents.write_bytes(original)
+        (self.root / "AGENTS.override.md").write_bytes(b"new override")
+        self.python(KIT, "--update", fail=True)
+        self.python(KIT, "--preview-update", "--register-sender", "FoldLab", fail=2)
+        self.assertFalse((self.root.parent / ".project-monitor-sender").exists())
+
+    def test_nonwriting_validation_discussion_and_conflicts(self):
+        self.python(KIT, "--install")
+        before = self.snapshot()
+        for label in ("research", "pipeline"):
+            self.assertIn("Nothing saved", self.python(NOTE, "question", "--check", "--chat", label,
+                                                       payload=self.fixture()))
+        for bad in ("", "bad label", "../other", "a" * 25):
+            self.python(NOTE, "question", "--chat", bad, payload=self.fixture(), fail=True)
+        self.python(NOTE, "discussion", "--check", payload={"idea":"No reference."}, fail=True)
+        self.assertEqual(self.snapshot(), before)
+        r1 = self.python(NOTE, "question", "--chat", "pipeline", payload=self.fixture()).split()[0]
+        update = ("discussion", "--chat", "pipeline", "--update")
+        point = {"idea":"Check width as a potential confounder."}
+        before = self.snapshot()
+        self.python(NOTE, *update, r1, "--check", payload=point)
+        self.python(NOTE, *update, r1, payload={"idea":"a" * 1200}, fail=True)
+        self.python(NOTE, *update, r1, payload={**point, "question":"Change it?"}, fail=True)
+        self.python(NOTE, "discussion", "--update", r1, payload=point, fail=True)
+        self.python(NOTE, "discussion", "--update", r1, "--chat", "research", payload=point, fail=True)
+        self.python(NOTE, "question", "--chat", "research", payload=self.fixture(), fail=True)
+        self.assertEqual(self.snapshot(), before)
+        r2 = self.python(NOTE, *update, r1, payload=point).split()[0]
+        self.assertTrue(r2.endswith("/r2"))
+        self.assertIn("unchanged", self.python(NOTE, *update, r2, payload=point))
+        draft, = (self.root / STATE / ".lab-notes/outbox").glob("*/*.md")
+        self.assertIn("Use a flat control. " + point["idea"], draft.read_text())
+        self.assertNotIn("pipeline", draft.read_text())
+        self.python(*MANAGE, "pause")
+        before = self.snapshot()
+        self.python(NOTE, *update, r2, "--check", payload=point, fail=True)
+        self.python(NOTE, "status", "--summary", fail=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def writer(self, args, payload):
+        proc = subprocess.Popen([sys.executable, "-I", "-B", NOTE, *args],
+                                cwd=self.root, env=self.env, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.__exit__, None, None, None)
+        proc.stdin.write(json.dumps(payload))
+        proc.stdin.close()
+        proc.stdin = None
+        return proc
+
+    def test_simultaneous_chats_wait_then_recheck_latest_revision(self):
+        self.python(KIT, "--install")
+        with closing(sqlite3.connect(self.root / STATE / "lock.sqlite")) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            writers = [self.writer(["question", "--chat", name], self.fixture(title))
+                       for name, title in [("research", "Paper folds"), ("pipeline", "Measurement rig")]]
+            time.sleep(0.4)
+            self.assertTrue(all(p.poll() is None for p in writers))
+            lock.rollback()
+        refs = []
+        for p in writers:
+            out, err = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, err)
+            refs.append(out.split()[0])
+        self.assertNotEqual(refs[0], refs[1])
+        competing = [self.writer(["discussion", "--chat", "pipeline", "--update", refs[1]],
+                                 {"idea":point}) for point in ("Try longer strips.", "Try shorter strips.")]
+        responses = [p.communicate(timeout=15) for p in competing]
+        self.assertEqual(sorted(p.returncode for p in competing), [0, 1], responses)
+        self.assertIn("Stale reference", "".join(err for _, err in responses))
+        counts = json.loads(self.python(NOTE, "status", "--summary"))
+        self.assertEqual(counts["investigations"], 2)
+        self.assertEqual(counts["revisions"], 3)
+        self.assertEqual(counts["chats"]["pipeline"]["revisions"], 2)
+        self.assertEqual(counts["chats"]["research"]["revisions"], 1)
+
+    def test_lock_timeout_and_pause_during_wait_never_save(self):
+        self.python(KIT, "--install")
+        with closing(sqlite3.connect(self.root / STATE / "lock.sqlite")) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            writer = self.writer(["question", "--chat", "pipeline"], self.fixture())
+            out, err = writer.communicate(timeout=15)
+            self.assertEqual((writer.returncode, out), (2, ""))
+            self.assertIn("Workspace busy", err)
+            retry = self.writer(["question", "--chat", "pipeline"], self.fixture())
+            with closing(sqlite3.connect(self.root / STATE / "publisher.sqlite")) as db, db:
+                db.execute("INSERT OR REPLACE INTO controls VALUES ('paused','yes')")
+            lock.rollback()
+            retry.communicate(timeout=15)
+            self.assertEqual(retry.returncode, 1)
+        self.assertEqual(list((self.root / STATE / ".lab-notes/outbox").iterdir()), [])
 
 
 if __name__ == "__main__":

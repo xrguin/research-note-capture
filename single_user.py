@@ -54,8 +54,12 @@ def _regular(path):
         raise ValueError(f"Missing or linked workspace file {path.name}")
 
 
+class WorkspaceBusy(sqlite3.OperationalError):
+    """Only raised before opening repositories, never after a partial save."""
+
+
 @contextmanager
-def workspace(state, *, initialize=None):
+def workspace(state, *, initialize=None, lock_timeout=0):
     """Open only an explicit, single-writer, locally owned workspace."""
     state = Path(state).absolute()
     if ".." in state.parts or state.resolve() != state:
@@ -78,8 +82,14 @@ def workspace(state, *, initialize=None):
     with ExitStack() as stack:
         # A separate SQLite lock covers both databases and the two Git indexes.
         # Closing the connection releases it even after an interrupted process.
-        lock = stack.enter_context(closing(sqlite3.connect(state / "lock.sqlite", timeout=0)))
-        lock.execute("BEGIN EXCLUSIVE")
+        lock = stack.enter_context(closing(sqlite3.connect(state / "lock.sqlite", timeout=lock_timeout)))
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if lock_timeout and (getattr(exc, "sqlite_errorcode", None) == 5
+                                 or str(exc) == "database is locked"):
+                raise WorkspaceBusy("Workspace busy") from exc
+            raise
         submissions = LocalRepo(state / "entries.git", reopen=not initialize)
         digests = LocalRepo(state / "digests.git", reopen=not initialize)
         publisher = stack.enter_context(closing(Publisher(

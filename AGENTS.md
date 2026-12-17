@@ -64,13 +64,16 @@ If `.project-monitor/` already exists, check status and report it. Never initial
 
 ## 4. Update only when requested
 
-Use the same interpreter and verify the checkout is clean and on the expected branch. Pull once per machine, then run the last two commands from each enrolled project that the user asked to update. Stop on local edits or other errors.
+Use the same interpreter and verify the shared checkout is clean and on the expected branch. For an approved online update, pull once per machine. Run the preview in each requested project. Check the proposed file list before applying. With an offline ZIP, skip Git and substitute the path to the new ZIP for the installer script. Keep the same project path and registration.
 
 ```sh
 git -C "$HELPER" pull --ff-only origin main
+"$PY" -I -B "$HELPER/install_capture.py" --preview-update
 "$PY" -I -B "$HELPER/install_capture.py" --update
-"$PY" -I -B .project-monitor/codex_note.py status
+"$PY" -I -B .project-monitor/codex_note.py status --summary
 ```
+
+Only known, intact managed blocks can migrate. Stop on a conflict or edited helper. Keep surrounding project instructions and staged work intact. Compare the offline sender counts and registration before and after for an already registered project. Do not unregister, re-register, resume a pause, pair, sync settings or send. Ask each existing conversation to reread the updated project rule and drafting guide and retain a stable, distinct local label such as `pipeline` and `research`. See [the two-chat check](README.md#two-conversations-in-one-project). Use only `--check` for a requested validation in an ongoing project.
 
 ## 5. Register projects only on request
 
@@ -94,3 +97,7 @@ Check the [agent instructions](README.md#which-agents-can-capture-notes) for the
 If the user requests host enrollment IDs, run the [read-only lookup](README.md#enrollment-ids) for the requested project only, using the selected interpreter. Do not send the IDs or read note text. If already registered, check the ID and discussion setting and stop on a mismatch. Never unregister automatically to change modes.
 
 Report the selected interpreter, dependency checks, installation status and changed instruction file. Distinguish CLI readiness from verification in an actual agent session. Ask the user to start a fresh conversation in the research folder. The agent there should follow the installed `.project-monitor/DRAFTING_RULE.md` at meaningful research milestones. Keep all notes local. Installation does not authorize remote review, host transfer, publishing, messages or scheduling.
+
+## Optional HTTPS pairing
+
+For a relay deployment see [HTTPS delivery](README.md#https-delivery). Use the shared checkout. Keep pairing separate from registration. Only the researcher enters the code at the terminal. Do not request codes or credentials in chat. The settings command contacts the relay. The send command covers all due projects. Each needs separate approval. Never run direct GitHub delivery as a fallback. Web preferences cannot authorize reading chat histories or installing a background job.

@@ -144,11 +144,14 @@ def unregister(root):
             raise ValueError("This folder is not registered")
 
 
-def change(pub, host, prefix, baseline, slot, rev, discussion):
+def change(pub, host, prefix, baseline, slot, rev, discussion, standard_only=False):
     # Even a later correction must not expose a pre-enrollment question or discussion.
-    number, fields = current(pub, host, slot, rev, discussion and slot not in baseline)
     account, alias, origin = prefix
     key = f"{ORIGIN}/{account}/{alias}/{slot}"
+    limited = pub.control(key + "/standard")
+    if limited not in (None, "1"):
+        raise ValueError("Invalid sharing limit")
+    number, fields = current(pub, host, slot, rev, discussion and slot not in baseline and not limited)
     mark = pub.control(key)
     signature = fingerprint(fields)
     first, initial = baseline.get(slot, (0, None))
@@ -168,6 +171,12 @@ def change(pub, host, prefix, baseline, slot, rev, discussion):
             raise ValueError("Conflicting local revision")
         if receipt[3] == "verified" and receipt[1] == signature:
             return None
+    if standard_only and fields is not None and "question" in fields:
+        if mark is not None and receipt[0] == number:
+            # A pending wider upload cannot be retried with different bytes at the same path.
+            raise ValueError("Resolve the earlier unconfirmed discussion upload")
+        fields = {k: fields[k] for k in FIELDS}
+        signature = fingerprint(fields)
     ref = f"{slot}/r{number}"
     obj = dict(project=alias, reference=ref, operation="withdraw" if fields is None else "note")
     if fields is not None:
@@ -176,7 +185,7 @@ def change(pub, host, prefix, baseline, slot, rev, discussion):
     return key, f"incoming/v1/{account}/{alias}/{origin}/{ref}.json", raw, [number, signature, blob_id(raw)]
 
 
-def process(account, row, inbox):
+def process(account, row, inbox, *, standard_only=False):
     alias, folder, label, origin, encoded, discussion = row
     prefix = account, alias, origin
     baseline = json.loads(encoded)
@@ -193,7 +202,7 @@ def process(account, row, inbox):
         check_registration()
         for slot, rev in list(slots(pub)):
             try:
-                item = change(pub, host, prefix, baseline, slot, rev, discussion)
+                item = change(pub, host, prefix, baseline, slot, rev, discussion, standard_only)
             except ERRORS:
                 result["blocked"] += 1
                 continue
@@ -206,12 +215,15 @@ def process(account, row, inbox):
 
             def guard():
                 check_registration()
-                if change(pub, host, prefix, baseline, slot, rev, discussion) != item:
+                if change(pub, host, prefix, baseline, slot, rev, discussion, standard_only) != item:
                     raise ValueError("Stale note")
 
             def before_create():
                 guard()
                 # Persist uncertainty before dispatch so even a lost reply can be reconciled.
+                if standard_only:
+                    # Do not expand an already-dispatched investigation on a later settings change.
+                    pub.set_control(key + "/standard", "1")
                 pub.set_control(key, encode(mark + ["pending"]))
 
             try:

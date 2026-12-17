@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent if HERE.name == "member_setup" else HERE
 sys.path.insert(0, str(ROOT))
 import github_sender as sender
+import relay_sender as relay
 from labpilot.note_transport import Inbox, blob_id
 from single_user import workspace
 
@@ -204,6 +205,95 @@ class SenderTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sender.run(other)
         self.assertFalse(self.remote.calls)
+
+    def test_relay_mock_checks_label_privacy_baseline_pause_and_interval(self):
+        self.command(self.a, ZIP, "--install")
+        ref = self.note(self.a)
+        self.command(self.a, INSTALL, "--register-sender", "Alpha", "--include-discussion")
+        helper = ".project-monitor/codex_note.py"
+        self.command(self.a, helper, "correction", "--update", ref, "--chat", "research-local",
+                     payload={"finding": "We need a second control."})
+        new = self.command(self.a, helper, "question", "--chat", "pipeline-local",
+                           payload={**QUESTION, "title": "Fictional controls"}).split()[0]
+        self.command(self.a, helper, "discussion", "--chat", "pipeline-local", "--update", new,
+                     payload={"idea": "Hold width constant."})
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            origin, = db.execute("SELECT origin FROM projects").fetchone()
+        policy = dict(project="Alpha", workspace=origin, enabled=0, detail=1, minutes=5, version=1)
+        calls, uploads = [], {}
+        server = "https://example.invalid"
+        device = "a" * 64
+        def respond(method, route, body, headers):
+            self.assertEqual(method, "POST")
+            self.assertNotRegex(body.decode(), "research-local|pipeline-local|Private memo")
+            self.assertEqual(headers["Authorization"], "Bearer " +
+                             ("b" * 48 if route == "/v1/enroll" else device))
+            calls.append(route)
+            data = json.loads(body)
+            if route == "/v1/enroll":
+                self.assertEqual(data, dict(sender=account, token_hash=relay.digest(device)))
+                reply = dict(sender=account)
+            elif route == "/v1/settings":
+                self.assertEqual(data, {})
+                reply = dict(sender=account, routes=[policy])
+            elif route == "/v1/ack":
+                self.assertEqual(data, dict(project="Alpha", workspace=origin,
+                                            version=policy["version"], effective=1))
+                reply = dict(version=policy["version"])
+            elif route == "/v1/upload":
+                self.assertTrue(policy["enabled"])
+                self.assertEqual(data["version"], policy["version"])
+                self.assertNotIn(data["path"], uploads)
+                uploads[data["path"]] = json.loads(data["content"])
+                reply = dict(path=data["path"], sha=blob_id(data["content"].encode()))
+            else:
+                self.fail("Unexpected request")
+            response = Mock(status=200)
+            response.read.return_value = json.dumps(reply).encode()
+            connection.getresponse.return_value = response
+
+        def invoke(*args, unavailable=False):
+            with patch.object(sys, "argv", [str(INSTALL), *args]), \
+                    patch.object(sys, "stdout", io.StringIO()) as output:
+                if unavailable:
+                    with self.assertRaises(SystemExit) as stopped:
+                        runpy.run_path(str(INSTALL), run_name="__main__")
+                    self.assertEqual(stopped.exception.code, 1)
+                else:
+                    runpy.run_path(str(INSTALL), run_name="__main__")
+                self.assertNotIn(device, output.getvalue())
+                if args[0] != "--enroll-relay":
+                    return json.loads(output.getvalue())["Alpha"]
+
+        connection = Mock()
+        connection.request.side_effect = respond
+        with patch.object(relay.http.client, "HTTPSConnection", return_value=connection), \
+                patch.object(relay, "keyring", return_value=device), \
+                patch.object(relay, "prompt", return_value="b" * 48), \
+                patch.object(relay.secrets, "token_hex", return_value=device), \
+                patch.object(relay.time, "time", return_value=1000) as clock:
+            invoke("--enroll-relay", server)
+            self.assertFalse(invoke("--send-relay")["enabled"])
+            policy.update(enabled=1, version=2)
+            self.assertTrue(invoke("--relay-settings")["enabled"])
+            self.assertEqual(calls, ["/v1/enroll", "/v1/settings", "/v1/ack", "/v1/settings", "/v1/ack"])
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.pause()
+            self.assertTrue(invoke("--send-relay", unavailable=True)["unavailable"])
+            self.assertFalse(uploads)
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.pause(False)
+            self.assertEqual(invoke("--send-relay")["verified"], 2)
+            self.assertEqual(len(uploads), 2)
+            fields = {item["reference"].split("/")[1]: item["fields"] for item in uploads.values()}
+            self.assertEqual(set(fields[ref.split("/")[1]]), set(sender.FIELDS))
+            self.assertEqual(fields[new.split("/")[1]]["idea"], "Try folding. Hold width constant.")
+            clock.return_value = 1299
+            self.assertFalse(invoke("--send-relay")["due"])
+            clock.return_value = 1300
+            self.assertEqual(invoke("--send-relay")["pending"], 0)
+            self.assertEqual(calls.count("/v1/upload"), 2)
 
     def test_send_entry_point_requires_pipe_and_does_not_print_token(self):
         self.start()

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Record one structured research milestone from the active Codex turn, offline."""
+"""Record one structured research milestone from the active agent turn, offline."""
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -14,14 +15,57 @@ sys.path.insert(0, str(ROOT))
 
 from labpilot import notes
 from labpilot.localgit import offline_only
-from single_user import _now, record_draft, workspace
+from single_user import WorkspaceBusy, _now, record_draft, workspace
 
 STATE = ROOT / ".research-notes"
 ENROLLMENT = "codex-notes-v1"
-EVENTS = ("question", "result", "failure", "decision", "direction", "correction", "evidence")
+EVENTS = ("question", "discussion", "result", "failure", "decision", "direction", "correction", "evidence")
+CHAT = re.compile("[a-z][a-z0-9-]{0,23}")
+LOCK_WAIT = 5
 REF = re.compile(r"(\d{4}-\d{2}-\d{2})/(CX-[a-f0-9]{20})/r([1-9][0-9]{0,8})")
 OPEN = {"method": "No test yet.", "evidence": "No observations yet.",
         "limits": "The question is open.", "finding": "Open question. No result yet."}
+
+
+class CaptureConflict(ValueError):
+    """Only fixed messages without note contents are safe to display."""
+
+
+def _chat(value):
+    if not isinstance(value, str) or not CHAT.fullmatch(value) or notes.CREDENTIAL.search(value):
+        raise ValueError("Invalid local chat label")
+    return value
+
+
+def _assignment(pub, slot, current):
+    # Local only. Do not put a label in draft fields, the entry ID or sender data.
+    raw = pub.control("capture-chat/" + slot)
+    if raw is None:
+        return None, None
+    pair = json.loads(raw)
+    if (not isinstance(pair, list) or len(pair) != 2 or type(pair[1]) is not int
+            or not 1 <= pair[1] <= current):
+        raise ValueError("Invalid local assignment")
+    return _chat(pair[0]), pair[1]
+
+
+def summary(pub):
+    """Count accepted helper captures without reading drafts or printing note text."""
+    result = dict(investigations=0, revisions=0, unlabeled_revisions=0, chats={})
+    for key, rev in pub.db.execute("SELECT key,value FROM controls WHERE key GLOB 'codex/*' ORDER BY key"):
+        slot = key.removeprefix("codex/")
+        if not REF.fullmatch(f"{slot}/r{rev}"):
+            raise ValueError("Invalid local reference")
+        rev = int(rev)
+        label, since = _assignment(pub, slot, rev)
+        result["investigations"] += 1
+        result["revisions"] += rev
+        result["unlabeled_revisions"] += since - 1 if label else rev
+        if label:
+            counts = result["chats"].setdefault(label, dict(investigations=0, revisions=0))
+            counts["investigations"] += 1
+            counts["revisions"] += rev - since + 1
+    return result
 
 
 def _unique(pairs):
@@ -58,6 +102,22 @@ def _markdown(event, fields, previous):
             base.update(OPEN)
     else:
         base = notes.parse_draft(previous)
+    if event == "discussion":
+        if (not previous or not fields.get("idea")
+                or set(fields) - {"idea", "next", "finding", "decision"}):
+            raise ValueError("A discussion adds a short follow-up to an existing note")
+        # The caller supplies just the new point. Never truncate earlier discussion.
+        point = fields["idea"]
+        if point != point.strip():
+            raise ValueError("Invalid discussion")
+        old = base["idea"]
+        if old != point and not old.endswith(" " + point):
+            point = old + " " + point
+        else:
+            point = old
+        if len(point) > 1200:
+            raise CaptureConflict("Discussion too long. No text was truncated. Review locally.")
+        fields = {**fields, "idea": point}
     data = notes.valid_content({**base, **fields})
     lines = ["# " + data["title"], ""]
     for name in notes.FIELDS:
@@ -89,17 +149,20 @@ def _previous(pub, host, day, entry, revision):
             return None, 0
         raise ValueError("Missing prior draft") from None
     if (not row or not row[0] or row[2] or not last or owner != str(row[1])
-            or last != (row[1], hashlib.sha256(draft.encode()).hexdigest())
-            or (revision and row[1] != revision)):
+            or last != (row[1], hashlib.sha256(draft.encode()).hexdigest())):
         raise ValueError("Manual or stale entry")
+    if revision and row[1] != revision:
+        raise CaptureConflict("Stale reference. Review the latest revision before updating.")
     return draft, row[1]
 
 
-def capture(pub, host, event, ref, stream, now):
+def capture(pub, host, event, ref, stream, now, *, chat=None, check=False):
     """The caller holds the exclusive workspace lock for validation, save and import."""
     _ready(pub, host)
     if event not in EVENTS:
         raise ValueError("Unsupported milestone")
+    if chat is not None:
+        _chat(chat)
     fields = _fields(stream)
     if ref is not None:
         match = REF.fullmatch(ref)
@@ -113,39 +176,65 @@ def capture(pub, host, event, ref, stream, now):
         identity = json.dumps([fields.get("title"), fields.get("question")]).encode()
         entry = "CX-" + hashlib.sha256(identity).hexdigest()[:20]
     previous, current = _previous(pub, host, day, entry, revision)
+    slot = day + "/" + entry
+    owner, _ = _assignment(pub, slot, current)
+    if owner and owner != chat:
+        raise CaptureConflict("Chat label mismatch. Leave this investigation with its original chat.")
     draft = _markdown(event, fields, previous if ref else None)
     if previous == draft:
-        host.prepare(now)
+        if not check:
+            host.prepare(now)
         return f"{day}/{entry}/r{current} unchanged"
     if current and not ref:
-        raise ValueError("Use the original reference to update")
+        raise CaptureConflict("Existing investigation. Review the original reference before updating.")
     _ready(pub, host)
+    if check:
+        return "Valid draft. Nothing saved."
     path = pub.root / ".lab-notes" / "outbox" / day / (entry + ".md")
     notes.save(path, draft)
     if not record_draft(pub, host, day, entry, now):
         raise ValueError("Unexpected record state")
-    pub.set_control("codex/" + day + "/" + entry, str(current + 1))
+    # Commit the reference and its local attribution together. Older revisions
+    # retain unknown provenance when continuing a pre-upgrade investigation.
+    with pub.db:
+        pub.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", ("codex/" + slot, str(current + 1)))
+        if chat and not owner:
+            pub.db.execute("INSERT INTO controls VALUES (?,?)",
+                           ("capture-chat/" + slot, json.dumps([chat, current + 1])))
     host.prepare(now)
     return f"{day}/{entry}/r{current + 1} recorded"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("init", "status", *EVENTS))
     parser.add_argument("--update", metavar="DATE/ID/rN")
+    parser.add_argument("--chat", help="local non-sensitive conversation label, e.g. pipeline")
+    parser.add_argument("--check", action="store_true", help="validate a proposed note without saving")
+    parser.add_argument("--summary", action="store_true", help="show local capture counts with status")
     args = parser.parse_args()
-    if args.update is not None and args.action in ("init", "status"):
-        parser.error("Only a research milestone can update a note")
+    if args.action not in EVENTS and (args.update is not None or args.chat is not None or args.check):
+        parser.error("Use --update, --chat and --check only with a milestone")
+    if args.summary and args.action != "status":
+        parser.error("Use --summary only with status")
     try:
         init = ("Researcher", "Project-monitor") if args.action == "init" else None
-        with workspace(STATE, initialize=init) as (pub, host):
+        # Never wait for a writer's stdin while holding the exclusive lock.
+        if args.action in EVENTS:
+            stream = io.BytesIO(sys.stdin.buffer.read(notes.MAX_BYTES + 1))
+        with workspace(STATE, initialize=init, lock_timeout=0 if init else LOCK_WAIT) as (pub, host):
             if init:
                 pub.set_control(ENROLLMENT, "enabled")
             if args.action in ("init", "status"):
                 _ready(pub, host)
-                print("Ready for offline notes")
+                print(json.dumps(summary(pub), sort_keys=True) if args.summary else "Ready for offline notes")
             else:
-                print(capture(pub, host, args.action, args.update, sys.stdin.buffer, _now()))
+                print(capture(pub, host, args.action, args.update, stream, _now(),
+                              chat=args.chat, check=args.check))
+    except WorkspaceBusy:
+        parser.exit(2, "Workspace busy. Nothing saved. Retry the same request after the other writer finishes.\n")
+    except CaptureConflict as exc:
+        parser.exit(1, f"Stopped. {exc}\n")
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError, KeyError):
         # Never echo note text, parser output, paths or the contents of a failed command.
         parser.exit(1, "Stopped. Check local note status, input and revision before retrying.\n")
