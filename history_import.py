@@ -103,14 +103,15 @@ def snapshot(root, options):
         except local.INVALID:
             results[client] = dict(status="source_unavailable", eligible=0)
             continue
-        counts, seen = Counter(), set()
+        counts, seen, skips = Counter(), set(), Counter()
         for session, path in sorted(files, key=lambda f: str(f[0])):
             selected = []
             try:
                 local.check(session not in seen)
                 seen.add(session)
                 counts.update(local.scan(client, session, path, root, Path.home(), cutoff, collect=selected))
-            except local.INVALID:
+            except local.INVALID as exc:
+                skips[local.skip_reason(exc)] += 1
                 counts["skipped_files"] += 1
                 continue
             for row in selected:
@@ -118,6 +119,7 @@ def snapshot(root, options):
                     data, digest = build_pair(root, options, client, session, row)
                 except (relay.DeliveryError, ValueError, UnicodeError):
                     counts["excluded_pairs"] += 1
+                    counts["filter_delivery_policy_or_size"] += 1
                     continue
                 item = data["item"]
                 if item in pairs:
@@ -128,9 +130,16 @@ def snapshot(root, options):
                 require(used <= MAX_BYTES and len(pairs) < MAX_PAIRS)
                 pairs[item] = (data, digest)
                 counts["eligible"] += 1
-        status = "partial" if partial or counts["skipped_files"] else "ok" if files else "no_matching_files"
+        ignored = {k[8:]: v for k, v in counts.items() if k.startswith("ignored_")}
+        filters = {k[7:]: v for k, v in counts.items() if k.startswith("filter_")}
+        status = "partial" if partial or skips or ignored else "ok" if files else "no_matching_files"
         results[client] = dict(status=status, eligible=counts["eligible"], skipped_files=counts["skipped_files"],
-                               filtered=counts["excluded_pairs"], duplicates=counts["duplicates"])
+                               listed=len(files), read=counts["sessions"], recovered_files=counts["recovered_files"],
+                               skip_reasons=dict(skips), ignored_records=ignored, unlinked_pairs=counts["unlinked_pairs"],
+                               incomplete=counts["incomplete"], at_or_after_cutoff=counts["at_or_after_cutoff"],
+                               filtered=counts["excluded_pairs"], filter_reasons=filters, duplicates=counts["duplicates"])
+        if client == "codex":
+            results[client]["index_wal_unread"] = bool(partial)
     require(folder_identity(root, options) == identity)
     ordered = sorted(pairs.values(), key=lambda pair:(pair[0]["asked"], pair[0]["item"]))
     seal = hooks.fingerprint("native-v1", account, stamp, clients, options.origin, options.project,

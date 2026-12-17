@@ -156,9 +156,73 @@ def sources(root, home, client):
     return [(i, Path(p)) for i, p in found], wal.exists() and info(wal, source=True)[2] > 0
 
 
-def safe_text(body):
-    return (isinstance(body, str) and bool(body.strip()) and len(body.encode()) <= 128*1024
-            and not PRIVATE.search(body))
+class LogIssue(ValueError):
+    """Only fixed categories may be included in the aggregate report."""
+    def __init__(self, category):
+        self.category = category
+        super().__init__("Log unavailable")
+
+
+def skip_reason(exc):
+    if isinstance(exc, LogIssue):
+        return exc.category
+    if isinstance(exc, FileNotFoundError):
+        return "missing_file"
+    if isinstance(exc, OSError):
+        return "unreadable"
+    return "invalid_or_unsafe"
+
+
+def codex_file(home, session, path):
+    # Only probe names determined by this exact cwd-indexed row. No directory
+    # enumeration, recursive search, or fallback from an untrusted existing file.
+    base = home / ".codex"
+    if not path.is_relative_to(base):
+        raise LogIssue("unsupported_path")
+    parts = path.relative_to(base).parts
+    dated = (len(parts) == 5 and parts[0] == "sessions" and
+             all(re.fullmatch(r"[0-9]{2}", x) for x in parts[2:4]) and re.fullmatch(r"[0-9]{4}", parts[1]))
+    if not (dated or len(parts) == 2 and parts[0] == "archived_sessions"):
+        raise LogIssue("unsupported_path")
+    name = path.name
+    if not re.fullmatch(r"(?:rollout-(?:[a-zA-Z0-9_.:-]+-)?)?" + re.escape(session) + r"\.jsonl", name):
+        raise LogIssue("filename_mismatch")
+
+    def exists(candidate):
+        try:
+            for parent in reversed(candidate.relative_to(base).parents):
+                info(base / parent, True, source=True)
+            candidate.lstat()
+        except FileNotFoundError:
+            return False
+        return True  # info() below still verifies the file before opening.
+
+    if exists(path):
+        return path
+    locations = {base / "archived_sessions"}
+    if dated:
+        locations.add(path.parent)
+    day = re.match(r"rollout-([0-9]{4})-([0-9]{2})-([0-9]{2})T", name)
+    if day:
+        locations.add(base.joinpath("sessions", *day.groups()))
+    names = {name, session+".jsonl", "rollout-"+session+".jsonl"}
+    alternatives = [folder / n for folder in locations for n in names
+                    if folder / n != path and exists(folder / n)]
+    if not alternatives:
+        raise LogIssue("missing_file")
+    if len(alternatives) != 1:
+        raise LogIssue("ambiguous_location")
+    return alternatives[0]
+
+
+def text_issue(body):
+    if not isinstance(body, str) or not body.strip():
+        return "missing_or_nontext"
+    if len(body.encode()) > 128*1024:
+        return "oversize"
+    if PRIVATE.search(body):
+        return "privacy_filter"
+    return None
 
 
 def claude_text(body):
@@ -169,13 +233,12 @@ def claude_text(body):
     return None
 
 
-def events(stream, client, session, root, *, include_text=False):
-    # The standalone preview yields booleans. Only the separate importer requests text.
-    def extract(body):
-        if not safe_text(body):
-            return False
-        return body if include_text else True
+def events(stream, client, session, root, counts, *, include_text=False):
+    def message(kind, record, body, issue=None):
+        issue = issue or text_issue(body)
+        return kind, instant(record["timestamp"]), (body if include_text else True) if not issue else False, issue
 
+    lineage = set()
     meta, turn, seen = False, None, set()
     final, prompted = None, False
     while True:
@@ -184,54 +247,99 @@ def events(stream, client, session, root, *, include_text=False):
             break
         check(len(line) <= MAX_LINE)
         record = json.loads(line, object_pairs_hook=unique)
-        check(isinstance(record, dict) and record.get("cwd", root) == root)
+        check(isinstance(record, dict))
         kind = record.get("type")
         if client == "claude":
-            check(not record.get("isSidechain") and not record.get("agentId") and record.get("sessionId", session) == session)
-            check(not any(record.get(k) for k in ("parentSessionId", "forkedFrom", "sourceSessionId")))
-            if kind not in ("user", "assistant"):
+            if any(record.get(k) for k in ("parentSessionId", "forkedFrom", "sourceSessionId")):
+                raise LogIssue("forked_session")
+            dialog = kind in ("user", "assistant")
+            uid = record.get("uuid")
+            if dialog and uid:
+                check(isinstance(uid, str) and uid not in seen)
+                seen.add(uid)
+            # Agent, other-folder and other-session rows must never contribute
+            # text or serve as a bridge between a prompt and a later answer.
+            issue = None
+            if record.get("isSidechain") or record.get("agentId"):
+                issue = "subagent"
+            elif record.get("sessionId", None if dialog else session) != session:
+                issue = "other_session"
+            elif record.get("cwd", None if dialog else root) != root:
+                issue = "other_folder"
+            if issue:
+                counts["ignored_"+issue] += 1
+                counts["mixed"] += int(dialog)
+                lineage.clear()
+                yield "break", None, False, None
                 continue
-            check(record.get("cwd") == root and record.get("sessionId") == session)
+            if not dialog:
+                continue
             meta = True
             msg = record["message"]
             check(msg["role"] == kind)
-            uid = record.get("uuid")
-            if uid:
-                check(uid not in seen)
-                seen.add(uid)
             body = msg["content"]
-            if kind == "user":
-                if isinstance(body, list) and body and all(b.get("type") == "tool_result" for b in body):
-                    continue
-                real = not (record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult")
-                            or record.get("isSynthetic") or record.get("isToolResult"))
-                if include_text and (claude_text(body) or "").lstrip().startswith(("<local-command-", "<command-name>", "<system-reminder>")):
-                    real = False
-                yield "ask", instant(record["timestamp"]), real and extract(claude_text(body))
-            elif msg.get("stop_reason") == "end_turn":
+            tool_result = (kind == "user" and isinstance(body, list) and body and
+                           all(b.get("type") == "tool_result" for b in body))
+            if kind == "user" and not tool_result:
+                lineage = {uid} if uid else set()
+                text = claude_text(body)
+                synthetic = (record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult")
+                             or record.get("isSynthetic") or record.get("isToolResult")
+                             or (text or "").lstrip().startswith(("<local-command-", "<command-name>", "<system-reminder>")))
+                yield message("ask", record, text, "synthetic" if synthetic else None)
+                continue
+            parent = record.get("parentUuid")
+            linked = bool(uid and parent and parent in lineage)
+            if parent and lineage and parent not in lineage:
+                counts["ignored_parent_mismatch"] += 1
+                lineage.clear()
+                yield "break", None, False, None
+                continue
+            if linked:
+                lineage.add(uid)
+            if tool_result:
+                continue
+            if msg.get("stop_reason") == "end_turn":
                 if isinstance(body, list):
                     body = [b for b in body if b.get("type") not in ("thinking", "redacted_thinking")]
-                usable = not (record.get("isApiErrorMessage") or record.get("isMeta") or record.get("isSynthetic"))
-                yield "answer", instant(record["timestamp"]), usable and extract(claude_text(body))
+                synthetic = record.get("isApiErrorMessage") or record.get("isMeta") or record.get("isSynthetic")
+                yield message("answer" if linked else "unlinked", record, claude_text(body),
+                              "synthetic" if synthetic else None)
+                lineage.clear()
             elif msg.get("stop_reason") not in (None, "tool_use"):
-                yield "break", None, False
+                lineage.clear()
+                yield "break", None, False, None
         else:
+            if record.get("cwd", root) != root:
+                raise LogIssue("folder_mismatch")
             payload = record.get("payload")
             if kind == "session_meta":
-                check(not meta and payload["id"] == session and payload["cwd"] == root)
-                check(payload.get("source") in ("cli", "vscode", "exec", "appServer")
-                      and not payload.get("forked_from_id") and not payload.get("parent_thread_id"))
+                if meta or payload["id"] != session or payload["cwd"] != root:
+                    raise LogIssue("identity_mismatch")
+                if (payload.get("source") not in ("cli", "vscode", "exec", "appServer")
+                        or payload.get("forked_from_id") or payload.get("parent_thread_id")):
+                    raise LogIssue("subagent_fork_or_unknown_source")
                 meta = True
                 continue
             check(meta)
-            if isinstance(payload, dict):
-                check(payload.get("cwd", root) == root)
-            if (kind == "response_item" and turn and payload.get("type") == "message"
-                    and payload.get("role") == "assistant" and payload.get("phase") == "final_answer"):
-                blocks = payload.get("content")
-                check(final is None and isinstance(blocks, list) and payload.get("turn_id", turn) == turn)
-                final = bool(blocks) and all(b.get("type") == "output_text" for b in blocks) and extract(
-                    "\n".join(b["text"] for b in blocks))
+            if isinstance(payload, dict) and payload.get("cwd", root) != root:
+                raise LogIssue("folder_mismatch")
+            if turn and kind in ("response_item", "event_msg") and payload.get("phase") == "final_answer":
+                is_message = kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant"
+                is_event = kind == "event_msg" and payload.get("type") == "agent_message"
+                if is_message or is_event:
+                    check(prompted and payload.get("turn_id", turn) == turn)
+                    if is_message:
+                        blocks = payload.get("content")
+                        check(isinstance(blocks, list))
+                        candidate = ("\n".join(b["text"] for b in blocks)
+                                     if all(b.get("type") == "output_text" for b in blocks) else False)
+                    else:
+                        candidate = payload.get("message")
+                    candidate = candidate if isinstance(candidate, str) else False
+                    if final is not None and candidate != final:
+                        raise LogIssue("conflicting_final")
+                    final = candidate
             if kind != "event_msg":
                 continue
             event = payload["type"]
@@ -240,67 +348,78 @@ def events(stream, client, session, root, *, include_text=False):
                 check(isinstance(turn, str) and turn and turn not in seen)
                 seen.add(turn)
                 final, prompted = None, False
-                yield "break", None, False
+                yield "break", None, False, None
             elif event == "turn_aborted":
                 turn = None
-                yield "break", None, False
+                yield "break", None, False, None
             elif event == "user_message":
                 check(turn and payload.get("turn_id", turn) == turn)
-                check(not include_text or not prompted)
+                check(not prompted)
                 final, prompted = None, True
-                yield "ask", instant(record["timestamp"]), extract(payload.get("message"))
+                yield message("ask", record, payload.get("message"))
             elif event == "task_complete":
                 check(turn and payload["turn_id"] == turn)
                 turn = None
                 answer = payload.get("last_agent_message")
-                answer = final if answer is None else extract(answer)
-                yield "answer", instant(record["timestamp"]), answer if final is None or answer == final else False
-    check(meta)
+                if answer is None:
+                    answer = final
+                problem = "conflicting_final" if final is not None and answer != final else None
+                yield message("answer", record, answer, problem or (None if answer else "missing_final"))
+    if not meta:
+        raise LogIssue("no_matching_session")
 
 
 def scan(client, session, path, root, home, first, *, collect=None):
     check(UUID.fullmatch(session))
-    if client == "codex":
-        parts = path.relative_to(home / ".codex").parts
-        check((len(parts) == 5 and parts[0] == "sessions" and all(x.isdigit() for x in parts[1:4]))
-              or (len(parts) == 2 and parts[0] == "archived_sessions"))
-        for parent in path.parents:
-            if parent == home / ".codex":
-                break
-            info(parent, True, source=True)
-        check(path.name.startswith("rollout-") and path.name.endswith("-"+session+".jsonl"))
-    before = info(path, source=True)
     result = Counter(sessions=1)
+    if client == "codex":
+        original = path
+        path = codex_file(home, session, original)
+        result["recovered_files"] = int(original != path)
+    before = info(path, source=True)
     pending, selected = None, []
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         entry = os.fstat(stream.fileno())
         check((entry.st_dev, entry.st_ino) == before[:2])
         collected_bytes = 0
-        for event, stamp, valid in events(stream, client, session, str(root), include_text=collect is not None):
-            if event == "answer" and pending:
-                asked, ok = pending
+        unlinked = Counter()
+        for event, stamp, valid, reason in events(stream, client, session, str(root), result,
+                                                  include_text=collect is not None):
+            if event in ("answer","unlinked") and pending:
+                asked, ok, ask_issue = pending
                 check(asked <= stamp)
+                tally = unlinked if event == "unlinked" else result
                 if valid and ok:
-                    result["complete_pairs"] += 1
+                    tally["complete_pairs"] += 1
                     if first and stamp < first:
-                        result["before_first_hook"] += 1
+                        tally["before_first_hook"] += 1
                         if collect is not None:
                             collected_bytes += len(ok.encode()) + len(valid.encode())
                             check(collected_bytes <= 128*1024*1024 and len(selected) < 10000)
-                            selected.append((asked, stamp, ok, valid))
+                            selected.append((event,(asked, stamp, ok, valid)))
+                    elif first:
+                        tally["at_or_after_cutoff"] += 1
                 else:
-                    result["excluded_pairs"] += 1
+                    tally["excluded_pairs"] += 1
+                    tally["filter_"+(ask_issue or reason or "unsupported")] += 1
                 pending = None
             elif event in ("ask", "break"):
                 if pending:
                     result["incomplete"] += 1
-                pending = (stamp, valid) if event == "ask" else None
+                pending = (stamp, valid, reason) if event == "ask" else None
     check(before == info(path, source=True))
     if pending:
         result["incomplete"] += 1
-    # Never release even the first pair if a later line changes folder or session.
+    # Mixed dialogue requires a matching parent chain even for turns that
+    # appeared before the first foreign record. Unlinked pairs stay private.
+    if result["mixed"]:
+        if not result["complete_pairs"] and not result["excluded_pairs"]:
+            raise LogIssue("mixed_without_linked_pair")
+        result["unlinked_pairs"] += unlinked["complete_pairs"] + unlinked["excluded_pairs"]
+    else:
+        result.update(unlinked)
     if collect is not None:
-        collect.extend(selected)
+        collect.extend(row for event,row in selected if event != "unlinked" or not result["mixed"])
     return result
 
 
@@ -325,7 +444,7 @@ def preview(root, home, alias):
                 counts.update(scan(client, session, path, root, home, first))
             except INVALID:
                 counts["skipped_files"] += 1
-        status = "partial" if partial or counts["skipped_files"] else "ok" if files else "no_matching_files"
+        status = "partial" if partial or counts["skipped_files"] or any(k.startswith("ignored_") for k in counts) else "ok" if files else "no_matching_files"
         result[client] = dict(status=status, sessions=counts["sessions"], complete_pairs=counts["complete_pairs"],
                              before_first_hook=counts["before_first_hook"] if first else None,
                              excluded_pairs=counts["excluded_pairs"], incomplete=counts["incomplete"],

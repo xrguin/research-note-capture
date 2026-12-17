@@ -153,6 +153,126 @@ class Import(unittest.TestCase):
         self.assertFalse(self.requests)
         self.key.assert_not_called()
 
+    def test_partial_history_uses_exact_archive_names_and_verified_claude_links(self):
+        from contextlib import closing
+        import sqlite3
+        # A mixed collection of fictional sessions, including stale index entries.
+        def sid(i):
+            return f"00000000-0000-4000-8000-{i:012d}"
+        private = dict(self.cl_user, message=dict(role="user", content="[private] skip"))
+        self.write(self.cl, private, self.cl_answer, private, self.cl_answer)
+        for i in range(15):
+            user = dict(self.cl_user, sessionId=sid(i), uuid="request")
+            reply = dict(self.cl_answer, sessionId=sid(i), uuid="reply", parentUuid="request")
+            if i < 10:
+                extra = dict(user, cwd=str(self.root)+"2", uuid="elsewhere")
+            else:
+                extra = dict(user, isSidechain=True, uuid="elsewhere")
+            self.write(self.folder/(sid(i)+".jsonl"),user,reply,extra)
+        archive = self.home / ".codex/archived_sessions"
+        archive.mkdir()
+        def filtered(n):
+            for i in range(n):
+                for record in self.cx_turn:
+                    body = dict(record["payload"], turn_id=f"turn{i}")
+                    if body["type"] == "user_message":
+                        body["message"] = "[private] irrelevant"
+                    yield dict(record, payload=body)
+        self.write(self.cx,self.meta,*filtered(11))
+        with closing(sqlite3.connect(self.index)) as db, db:
+            for i in range(260):
+                base = self.cx.with_name(self.cx.name.replace(fixture.SID,sid(i)))
+                target = base if i != 259 else base.with_name("unsupported.jsonl")
+                db.execute("INSERT INTO threads VALUES(?,?,?)",(sid(i),str(self.root),str(target)))
+                meta = dict(self.meta,payload=dict(self.meta["payload"],id=sid(i)))
+                if i < 2:
+                    self.write(base,meta,*filtered(10))
+                elif i == 2:
+                    self.write(archive/base.name,meta,*self.cx_turn)
+        preview = self.python(SCRIPT,*self.flags,"--preview")
+        for secret in (str(self.root),fixture.SID,sid(1),self.cx.name,fixture.PRIVATE,"skip.jsonl"):
+            self.assertNotIn(secret,preview)
+        report = json.loads(preview)
+        claude,codex = (report["clients"][key] for key in ("claude","codex"))
+        self.assertEqual((claude["listed"],claude["read"],claude["eligible"]),(16,16,15))
+        self.assertEqual(claude["ignored_records"],{"other_folder":10,"subagent":5})
+        self.assertEqual(claude["filter_reasons"],{"privacy_filter":2})
+        self.assertEqual((codex["listed"],codex["read"],codex["eligible"]),(261,4,1))
+        self.assertEqual(codex["recovered_files"],1)
+        self.assertEqual(codex["skip_reasons"],{"missing_file":256,"filename_mismatch":1})
+        self.assertEqual(codex["filter_reasons"],{"privacy_filter":31})
+        self.assertEqual(report["total"],16)
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
+    def test_claude_foreign_rows_break_pairing_and_mixed_files_require_evidence(self):
+        user = dict(self.cl_user,uuid="q")
+        reply = dict(self.cl_answer,uuid="a",parentUuid="q")
+        outsider = dict(self.cl_user,sessionId=fixture.SECOND,uuid="foreign")
+        def scan(*rows):
+            self.write(self.cl,*rows)
+            report,items,_ = self.load()
+            return report["clients"]["claude"],[p for p,_ in items if p["client"]=="claude"]
+        for extra in (outsider, dict(outsider,sessionId=fixture.SID,cwd=str(self.root)+"2"),
+                      dict(outsider,agentId="agent"), dict(outsider,isSidechain=True)):
+            self.assertFalse(scan(user,extra,reply)[1])
+        self.assertFalse(scan(user,dict(reply,parentUuid="wrong"))[1])
+        self.assertFalse(scan(user,reply,dict(outsider,forkedFrom="other"))[1])
+        self.assertFalse(scan(user,reply,user)[1])
+        intermediate = dict(reply,uuid="tools",message=dict(role="assistant",stop_reason="tool_use",content=[]))
+        tool = dict(user,uuid="result",parentUuid="tools",message=dict(role="user",content=[dict(type="tool_result")]))
+        stats,items = scan(outsider,user,intermediate,tool,dict(reply,parentUuid="result"),self.cl_user,self.cl_answer)
+        self.assertEqual((stats["status"],stats["unlinked_pairs"],stats["eligible"]),("partial",1,1))
+        self.assertEqual(stats["ignored_records"],{"other_session":1})
+        self.assertEqual([p["answer"] for p in items],["Done"])
+
+    def test_archive_fallback_refuses_unsafe_ambiguous_or_mismatched_files(self):
+        folder=self.home / ".codex/archived_sessions"
+        folder.mkdir()
+        dest=folder/self.cx.name
+        short=folder/(fixture.SID+".jsonl")
+        def stats():
+            return self.load()[0]["clients"]["codex"]
+        self.cx.rename(dest)
+        self.assertEqual(stats()["recovered_files"],1)
+        self.cx.symlink_to(dest)
+        self.assertEqual(stats()["eligible"],0)
+        self.cx.unlink()
+        self.write(short,self.meta,*self.cx_turn)
+        self.assertEqual(stats()["skip_reasons"],{"ambiguous_location":1})
+        dest.unlink()
+        self.assertEqual(stats()["eligible"],1)
+        snapshot = self.approve()
+        for changed in ({"id":fixture.SECOND},{"cwd":str(self.root)+"2"},{"parent_thread_id":"foreign"}):
+            self.write(short,dict(self.meta,payload=dict(self.meta["payload"],**changed)),*self.cx_turn)
+            self.assertEqual(stats()["eligible"],0)
+        self.write(short,self.meta,*self.cx_turn[:-1],dict(self.cx_turn[-1],
+                   payload=dict(self.cx_turn[-1]["payload"],last_agent_message="Changed")))
+        self.assertNotEqual(snapshot[0]["snapshot"],self.load()[0]["snapshot"])
+        with self.assertRaises(relay.DeliveryError):
+            native.upload(self.root,self.options,*self.load())
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
+    def test_explicit_final_only_and_per_client_cutoff_diagnostics(self):
+        self.cx_turn[-1]["payload"]["last_agent_message"]=None
+        def stats():
+            return self.load()[0]["clients"]["codex"]
+        self.write(self.cx,self.meta,*self.cx_turn)
+        self.assertEqual(stats()["filter_reasons"],{"missing_final":1})
+        final=dict(type="event_msg",payload=dict(type="agent_message",phase="final_answer",turn_id="t1",message="Done"))
+        self.write(self.cx,self.meta,*self.cx_turn[:-1],final,self.cx_turn[-1])
+        self.assertEqual(stats()["eligible"],1)
+        self.options.before="2020-03-02T10:12:30Z"
+        self.assertEqual(stats()["at_or_after_cutoff"],1)
+        self.assertEqual(stats()["eligible"],0)
+        self.options.before=None
+        for different in (dict(final,payload=dict(final["payload"],message="Different")),
+                          dict(final,payload=dict(final["payload"],turn_id="elsewhere"))):
+            self.write(self.cx,self.meta,*self.cx_turn[:-1],final,different,self.cx_turn[-1])
+            self.assertEqual(stats()["eligible"],0)
+        self.assertFalse(self.requests)
+
     def test_offline_preview_both_clients_then_exact_approval(self):
         self.cl_answer["message"]["content"].insert(0,dict(type="thinking",thinking="fictional thinking"))
         self.write(self.cl,self.cl_user,self.cl_answer)
