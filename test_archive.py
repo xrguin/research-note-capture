@@ -1,4 +1,7 @@
 """Exercise the actual hook commands and timed relay with a fictional in-memory archive."""
+import base64
+import struct
+import zlib
 import hashlib
 import io
 import json
@@ -14,6 +17,7 @@ sys.path.insert(0, str(HERE.parent if HERE.name == "member_setup" else HERE))
 import test_conversation_hooks as fixtures
 import github_sender as sender
 import relay_sender as relay
+import chat_extras as extra
 
 
 class Terminal(io.StringIO):
@@ -70,6 +74,18 @@ class Archive(unittest.TestCase):
         if action=="auto-check":
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
             return dict(version=data["version"],since=self.since)
+        if action == "attachment":
+            before()
+            bundle = {k:v for k,v in data.items() if k not in ("version","project")}
+            self.assertEqual(data["workspace"],self.policy["workspace"])
+            self.assertEqual(data["project"],"Bridges")
+            self.assertEqual(bundle["parent"],hashlib.sha256(self.items[data["item"]].encode()).hexdigest())
+            self.assertNotIn("plot.png",str(bundle))
+            self.assertEqual(getattr(self,"saved",bundle),bundle)
+            self.saved=bundle
+            if self.lost:
+                raise relay.DeliveryError("Lost acknowledgment")
+            return dict(item=bundle["item"], digest=extra.checksum(bundle))
         self.assertIn(action, ("chat","auto-chat"))
         before()
         self.assertEqual(data["question"], "Why repeat?")
@@ -268,6 +284,143 @@ class Archive(unittest.TestCase):
         self.assertNotIn("auto-chat", self.requests)
         self.assertEqual(self.auto()["pending"],1)
         self.assertEqual(self.tick(1600)["auto_verified"],1)
+
+    @staticmethod
+    def png():
+        return (extra.PNG + extra.chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0)) +
+                extra.chunk(b"tEXt",b"Author\x00Private metadata") +
+                extra.chunk(b"IDAT",zlib.compress(b"\0\x80\x80\x80")) + extra.chunk(b"IEND",b""))
+
+    def attach(self, choice="latest", lines="\n10.1234/fictional\nATTACH\n"):
+        out=Terminal()
+        with patch.object(sys,"stdin",Terminal(lines)), patch.object(sys,"stdout",out):
+            extra.review(self.root,choice)
+        return out.getvalue()
+
+    def test_optional_png_references_immutable_approval_and_lost_reply(self):
+        self.archive=1
+        self.pair()
+        with self.assertRaises(relay.DeliveryError):
+            self.attach()
+        self.review()
+        self.assertEqual(self.tick(1000)["archive"],"verified")
+        self.assertNotIn("attachment", self.requests)
+        self.assertIn("Cancelled", self.attach(lines="\n10.1234/draft\n\n"))
+        path=self.root/"plot.png"
+        path.write_bytes(self.png())
+        self.assertIn("Queued",self.attach(lines="plot.png\nhttps://example.invalid/a 10.1234/other\nATTACH\n"))
+        path.write_bytes(b"changed later")
+        self.assertTrue(json.loads(self.python(fixtures.SOURCE,"--attach-to-chat","status"))["queued"])
+        self.archive=0
+        self.assertEqual(self.tick(1300)["attachment"],"waiting")
+        self.assertNotIn("attachment",self.requests)
+        self.archive=1
+        self.lost=True
+        self.assertTrue(self.tick(1600)["unconfirmed"])
+        self.lost=False
+        self.assertEqual(self.tick(1900)["attachment"],"verified")
+        self.assertNotIn("attachment",self.tick(2200))
+        self.assertEqual(self.requests.count("attachment"),2)
+        self.assertEqual(self.saved["references"],["https://example.invalid/a","10.1234/other"])
+        self.assertNotIn(b"Private",base64.b64decode(self.saved["png"]))
+        self.assertEqual(self.saved["png"],extra.clean_png(self.png())[0])
+        self.assertEqual(json.loads(self.attach("status"))["verified_count"],1)
+        with self.assertRaises(relay.DeliveryError):
+            self.attach()
+
+    def test_auto_chat_without_note_and_explicit_reference_only(self):
+        self.archive=1
+        self.auto("enable")
+        self.tick(1000)
+        self.pair()
+        self.assertEqual(self.tick(1300)["auto_verified"],1)
+        self.assertEqual(len(self.items),1)
+        self.assertNotIn("attachment",self.requests)
+        self.attach()
+        self.assertEqual(self.tick(1600)["attachment"],"verified")
+        self.assertEqual(self.saved["png"],"")
+        self.assertEqual(self.saved["references"],["10.1234/fictional"])
+
+    def test_attachment_rechecks_registration_pause_cancel_and_stop(self):
+        self.archive=1
+        self.pair()
+        self.review()
+        self.tick(1000)
+        self.attach()
+        self.assertFalse(json.loads(self.attach("cancel"))["queued"])
+        self.attach()
+        with sender.workspace(self.root/sender.STATE) as (pub,host):
+            pub.pause()
+        self.tick(1300)
+        with sender.workspace(self.root/sender.STATE) as (pub,host):
+            pub.pause(False)
+        self.assertTrue(self.tick(1600)["unconfirmed"])
+        self.assertNotIn("attachment",self.requests)
+        self.attach("cancel")
+        self.attach()
+        self.python(fixtures.SOURCE,"--stop-sharing")
+        self.assertFalse(json.loads(self.attach("status"))["queued"])
+        self.assertTrue(self.tick(1900)["sharing_stopped"])
+        self.assertNotIn("attachment",self.requests)
+
+    def test_figure_no_links_hidden_paths_traversal_invalid_png_or_private_reference(self):
+        path=self.root/"plot.png"
+        path.write_bytes(self.png())
+        (self.root/"link.png").symlink_to(path)
+        (self.root/"redirect").symlink_to(self.root)
+        for name in ("link.png","redirect/plot.png","../plot.png",str(path),".hidden/file.png","plot.svg"):
+            with self.assertRaises((OSError,relay.DeliveryError)):
+                extra.read_figure(self.root,name)
+        os.link(path,self.root/"hard.png")
+        with self.assertRaises(relay.DeliveryError):
+            extra.read_figure(self.root,"plot.png")
+        for bad in (b"<svg/>",self.png()[:-1],self.png()+b"hidden",extra.PNG+b"junk"*200000):
+            with self.assertRaises(relay.DeliveryError):
+                extra.clean_png(bad)
+        for url in ("file:///home/example","http://example.invalid","https://example.invalid/?token=private",
+                    "https://login@example.invalid","https://example.invalid/#secret","javascript:example"):
+            with self.assertRaises(relay.DeliveryError):
+                extra.reference(url)
+
+    def test_setup_grant_syncs_only_the_pinned_folder_and_follows_web_without_backfill(self):
+        def setup():
+            out=Terminal()
+            with patch.object(sys,"stdout",out):
+                relay.follow_chat_settings(self.root, "https://relay.invalid","Bridges","claude,codex")
+            return json.loads(out.getvalue())
+        self.policy["enabled"]=0
+        self.assertFalse(setup()["synchronized"])
+        self.pair("Before the switch")
+        self.policy["enabled"]=1
+        self.assertTrue(setup()["synchronized"])
+        self.pair()
+        self.assertTrue(setup()["synchronized"])
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertFalse(self.items)
+        self.assertEqual(self.tick(1000)["auto_verified"],1)
+        self.since=0
+        self.tick(1300)
+        self.assertFalse(self.auto()["synchronized"])
+        self.pair("While the website is off")
+        self.since=3333
+        self.assertEqual(self.tick(1600)["auto_verified"],0)
+        self.assertEqual(self.auto()["pending"],0)
+
+    def test_setup_grant_mismatch_cannot_arm_or_send(self):
+        for args in [("https://wrong.invalid","Bridges","claude,codex"),
+                     ("https://relay.invalid","Other","claude,codex"),
+                     ("https://relay.invalid","Bridges","codex")]:
+            with self.assertRaises(relay.DeliveryError):
+                relay.follow_chat_settings(self.root,*args)
+        self.assertEqual(self.requests,["enroll"])
+        self.policy["workspace"]="1"*24
+        with self.assertRaises(relay.DeliveryError):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex")
+        self.assertFalse(self.auto()["consent"])
+        self.assertNotIn("auto-check",self.requests)
+        self.python(fixtures.SOURCE,"--stop-sharing")
+        with self.assertRaises(relay.DeliveryError):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex")
 
     def test_connect_existing_computer_sends_only_metadata(self):
         with patch.object(sys,"stdout",Terminal()):

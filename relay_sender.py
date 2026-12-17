@@ -71,14 +71,14 @@ def request(origin, action, secret, data, before=None):
     try:
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
-                           "auto-check", "auto-chat", "pair-status", "connect-project"))
+                           "auto-check", "auto-chat", "attachment", "pair-status", "connect-project"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_default_certs()
         connection = http.client.HTTPSConnection(host, timeout=60, context=context)
         connection.debuglevel = 0
         body = encode(data).encode("utf-8")
-        require(len(body) <= 98304)
+        require(len(body) <= (720000 if action == "attachment" else 98304))
         connection.connect()
         if before:
             before()
@@ -317,6 +317,15 @@ def send_once(*, settings_only=False, scope=None):
                         except sender.ERRORS:
                             info["archive"] = "unconfirmed"
                             info["unconfirmed"] = True
+                        if not info.get("unconfirmed"):
+                            try:
+                                import chat_extras
+                                extra = chat_extras.deliver(project, account, origin, token, version)
+                                if extra:
+                                    info["attachment"] = extra
+                            except sender.ERRORS:
+                                info["attachment"] = "unconfirmed"
+                                info["unconfirmed"] = True
             except sender.ERRORS:
                 info["unavailable"] = True
     return results
@@ -475,7 +484,8 @@ def automatic_consent(root, choice):
                 if choice == "disable":
                     pub.set_control(sender.AUTO_GRANT, "")
                     pub.set_control(sender.AUTO_WINDOW, "")
-                    print("Automatic sharing off. Local capture and individual reviews unchanged.")
+                    pub.set_control(sender.EXTRA_GRANT, "")
+                    print("Automatic sharing off. Pending attachment cancelled. Individual chat reviews unchanged.")
                     return
                 origin, = db.execute("SELECT origin FROM relay WHERE confirmed=1").fetchone()
                 require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
@@ -618,3 +628,39 @@ def connect_project(root, origin):
                 result == dict(data, enabled=result["enabled"]))
         print("Dashboard registration verified. Uploads", "already on." if result["enabled"] else "off.",
               "No notes or conversations sent. Refresh the dashboard.")
+
+
+def follow_chat_settings(root, origin, alias, clients):
+    """Explicit per-folder Setup grant. Sync only this policy. No enrollment, send or timer."""
+    validate(origin)
+    require(clients in ("claude", "codex", "claude,codex"))
+    with sender.registry() as db:
+        require(db is not None)
+        account = sender.sender_id(db)
+        project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
+                             (str(root),)).fetchone()
+        require(project and project[0] == alias and project[5] == 1)
+        require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
+        key = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
+        require(key)
+        with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            identity, installed = auto_identity(pub, host, account, project, origin)
+            require(clients == ",".join(installed) and not pub.control(sender.CHAT_GRANT))
+            token = keyring(origin, account, key[0])
+            policy = policies(request(origin, "settings", token, {}), account).get(alias)
+            require(policy and policy["workspace"] == project[3])
+            version = policy["version"]
+            previous = db.execute("SELECT last_pass,version FROM relay_schedule WHERE workspace=?",
+                                  (project[3],)).fetchone() if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_schedule'").fetchone() else None
+            require(not previous or version >= previous[1])
+            since = auto_policy(project, origin, token, version) if policy["enabled"] and policy["detail"] else 0
+            require(auto_identity(pub, host, account, project, origin) == (identity, installed))
+            grant = pub.control(sender.AUTO_GRANT) or ""
+            if not grant.startswith(identity+"/"):
+                grant = identity+"/"+secrets.token_hex(16)
+            with pub.db:
+                pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
+                                   [(sender.AUTO_GRANT, grant), (sender.AUTO_WINDOW, str(since) if since else "")])
+            print(json.dumps(dict(project=alias, clients=installed, consent=True,
+                                  synchronized=bool(since), version=version)))

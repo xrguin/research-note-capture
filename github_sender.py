@@ -19,6 +19,7 @@ from single_user import workspace
 
 ORIGIN = "github-inbox-v1"
 REGISTRATION = ORIGIN + "/registration"
+EXTRA_GRANT = "archive/v1/attachment"
 CHAT_GRANT = "archive/v1/approved"
 CHAT_EPOCH = "archive/v1/registration"
 AUTO_GRANT = "archive/v2/local-consent"
@@ -129,6 +130,7 @@ def sharing(root, action, include_pending=False):
             if action == "stop" and not stopped:
                 pub.set_control(AUTO_GRANT, "")
                 pub.set_control(AUTO_WINDOW, "")
+                pub.set_control(EXTRA_GRANT, "")
                 pub.set_control(CHAT_GRANT, "")
                 pub.set_control(CHAT_EPOCH, secrets.token_hex(16))
                 pub.set_control(REGISTRATION, registration(account, alias, discussion, True))
@@ -204,6 +206,7 @@ def register(db, alias, root, discussion=False):
             stopped = len(prior) == 4
         pub.set_control(AUTO_GRANT, "")
         pub.set_control(AUTO_WINDOW, "")
+        pub.set_control(EXTRA_GRANT, "")
         pub.set_control(CHAT_GRANT, "")
         pub.set_control(CHAT_EPOCH, secrets.token_hex(16))
         pub.set_control(REGISTRATION, registration(sender_id(db), alias, int(discussion), stopped))

@@ -247,7 +247,7 @@ class CaptureInstall(unittest.TestCase):
         self.python(KIT, "--install")
         original = self.agents.read_bytes()
         for unsafe in [b"# Removed", original + original, original.replace(b"primary", b"custom"),
-                       original.replace(b"-v3", b"-v9")]:
+                       original.replace(b"-v4", b"-v9")]:
             self.agents.write_bytes(unsafe)
             before = self.snapshot()
             for option in ("--preview-update", "--update"):
@@ -351,6 +351,22 @@ class CaptureInstall(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertIn("/r2 recorded", self.python(NOTE, "discussion", "--update", ref, "--chat",
                                                   "pipeline", payload={"idea":"Another point."}))
+
+    def test_existing_v3_rules_upgrade_to_milestones_without_enabling_hooks(self):
+        templates = runpy.run_path(str(HERE / "install_capture.py"))
+        self.python(KIT, "--install", "--claude")
+        self.agents.write_bytes(b"Before\n"+templates["V3"].encode()+b"After")
+        rule=self.root/".claude/rules/project-monitor.md"
+        rule.write_bytes(templates["CLAUDE_V3"])
+        self.python(KIT,"--preview-update","--claude")
+        self.assertEqual(rule.read_bytes(),templates["CLAUDE_V3"])
+        self.python(KIT,"--update","--claude")
+        self.assertEqual(self.agents.read_bytes(),b"Before\n"+templates["BLOCK"].encode()+b"After")
+        self.assertEqual(rule.read_bytes(),templates["CLAUDE_RULE"])
+        self.assertIn("primary record",self.agents.read_text())
+        self.assertNotIn("Before finishing each substantive turn",self.agents.read_text())
+        self.assertIn("Skip ordinary questions",(self.root/".project-monitor/DRAFTING_RULE.md").read_text())
+        self.assertFalse((self.root/".project-monitor/conversations.sqlite").exists())
 
     def test_v2_upgrade_and_project_scoped_claude_rule(self):
         templates = runpy.run_path(str(HERE / "install_capture.py"))

@@ -18,7 +18,8 @@ from zoneinfo import ZoneInfoNotFoundError
 
 FILES = ("codex_note.py", "single_user.py", "DRAFTING_RULE.md", "labpilot/__init__.py",
          "labpilot/engine.py", "labpilot/notes.py", "labpilot/render.py", "labpilot/localgit.py")
-SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py", "conversation_hooks.py")
+SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py", "conversation_hooks.py",
+          "chat_extras.py")
 FOLDER = ".project-monitor"
 MANIFEST = "installed-sha256.json"
 SOURCE = None if Path(__file__).name == "__main__.py" else Path(__file__).resolve().parent
@@ -56,7 +57,7 @@ Never search chats, initialize or resume capture, transfer notes, start backgrou
 contact services or invoke another model for logging.
 <!-- end-project-monitor-capture-v2 -->
 """
-BLOCK = """<!-- project-monitor-capture-v3 -->
+V3 = """<!-- project-monitor-capture-v3 -->
 ## Local research notes
 
 Before finishing each substantive turn, the primary research agent checks for a new
@@ -75,13 +76,35 @@ Never search chats, initialize or resume capture, transfer notes, start backgrou
 contact services or invoke another model for logging.
 <!-- end-project-monitor-capture-v3 -->
 """
-CLAUDE_RULE = b"""# Local research notes
+BLOCK = """<!-- project-monitor-capture-v4 -->
+## Local research notes
+
+Approved hooks are the primary record of prompts and replies. Skip summaries for
+ordinary questions, explanations, comparisons and progress. The primary research agent
+writes a short note only for a significant finding, decision, correction, change of
+direction, consequential failure or new evidence that changes the work. This applies
+to science and pipeline work even when hooks are off. Never duplicate the chat.
+Only at a milestone, follow `.project-monitor/DRAFTING_RULE.md` before saving.
+Use --auto-chat claude or --auto-chat codex and this conversation's own reference.
+Skip private, excluded, read-only, setup, delegated, paused or unavailable work.
+Never enable capture, search chats, backfill, attach files, send data, schedule work
+or invoke another model for logging.
+<!-- end-project-monitor-capture-v4 -->
+"""
+CLAUDE_V3 = b"""# Local research notes
 
 Once per substantive turn, follow the Local research notes block in the project root's
 AGENTS.override.md if present, otherwise AGENTS.md, and .project-monitor/DRAFTING_RULE.md.
 Use --auto-chat claude. If the same instructions are already loaded, apply them once.
 Only the primary agent records. Skip private, excluded, read-only and setup turns.
 Do not read other conversations, backfill, send notes or change settings.
+"""
+CLAUDE_RULE = b"""# Local research notes
+
+Follow the Local research notes block in AGENTS.override.md if present, otherwise
+AGENTS.md. Approved hooks are the primary record. Only at an important milestone,
+follow .project-monitor/DRAFTING_RULE.md and use --auto-chat claude once.
+Never backfill, attach files, send data or change settings for logging.
 """
 
 
@@ -92,7 +115,7 @@ def claude_rule(root):
         if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
             raise ValueError("Expected unlinked Claude rules directories.")
     if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1
-                                               or path.read_bytes() != CLAUDE_RULE)):
+                                               or path.read_bytes() not in (CLAUDE_RULE, CLAUDE_V3))):
         raise ValueError("Existing Claude capture rule is customized or linked. Review manually.")
     return None if path.exists() else path
 
@@ -152,7 +175,7 @@ def rule_update(root):
         raise ValueError("Missing capture instructions. Review manually.")
     original = active.read_bytes()
     if original.count(marker) == 2:
-        for block in (BLOCK, V2, V1, EARLY_V1):
+        for block in (BLOCK, V3, V2, V1, EARLY_V1):
             for newline in (b"\n", b"\r\n"):
                 old = block.rstrip("\n").encode().replace(b"\n", newline)
                 before, match, after = original.partition(old)
@@ -213,6 +236,10 @@ def upgrade(target, *, preview=False, claude=False):
         if old != new:
             changes.append((path, old, new))
         extra = claude_rule(target.parent) if claude else None
+        if claude and extra is None:
+            existing = target.parent / ".claude/rules/project-monitor.md"
+            if existing.read_bytes() == CLAUDE_V3:
+                changes.append((existing, CLAUDE_V3, CLAUDE_RULE))
         if not changes and not extra:
             print("Capture helper already up to date.")
             return
@@ -239,7 +266,7 @@ def upgrade(target, *, preview=False, claude=False):
 
 def run(args):
     root = Path.cwd().resolve()
-    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None
+    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None or args.follow_chat_settings is not None
     global_action = args.sender_status or args.send or relay
     if SOURCE is not None:
         if not global_action and (SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
@@ -252,6 +279,9 @@ def run(args):
     from labpilot.localgit import offline_only
     if not (args.send or relay):
         sys.addaudithook(offline_only)
+    if args.attach_to_chat is not None:
+        import chat_extras
+        return chat_extras.review(root, args.attach_to_chat)
     if args.auto_archive is not None:
         import relay_sender
         return relay_sender.automatic_consent(root, args.auto_archive)
@@ -272,6 +302,8 @@ def run(args):
     if global_action:
         if relay:
             import relay_sender
+            if args.follow_chat_settings is not None:
+                return relay_sender.follow_chat_settings(root, *args.follow_chat_settings)
             if args.connect_project is not None:
                 relay_sender.connect_project(root, args.connect_project)
                 return
@@ -387,6 +419,8 @@ if __name__ == "__main__":
     mode.add_argument("--hooks", choices=("preview", "enable", "status", "latest", "disable"),
                       help="manage optional, project-local recording of submitted prompts and replies")
     mode.add_argument("--receive-hook", nargs=2, help=argparse.SUPPRESS)
+    mode.add_argument("--attach-to-chat", metavar="claude|codex|latest|NUMBER|status|cancel",
+                      help="privately select a PNG or references for a verified chat, or check/cancel")
     mode.add_argument("--archive-exchange", metavar="claude|codex|latest|NUMBER|status|cancel",
                       help="privately review one hook exchange for a future delivery, or check/cancel it")
     mode.add_argument("--auto-archive", choices=("enable","disable","status"),
@@ -403,6 +437,8 @@ if __name__ == "__main__":
                         help="explicitly allow currently pending changes when resuming sharing")
     mode.add_argument("--send", action="store_true", help="one GitHub delivery pass with a protected provider pipe")
     mode.add_argument("--enroll-relay", metavar="HTTPS_ORIGIN", help="pair this sender with a trusted relay, no notes")
+    mode.add_argument("--follow-chat-settings", nargs=3, metavar=("HTTPS_ORIGIN", "PROJECT_ID", "CLIENTS"),
+                      help="consent for this folder to automatically share future chats when allowed by the site")
     mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
                       help="link only this registration, pairing once with dashboard approval if needed")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
@@ -417,7 +453,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.hook_client and not args.hooks:
         parser.error("--hook-client requires --hooks")
-    if (args.hooks or args.receive_hook or args.auto_archive or args.archive_exchange is not None) and (args.claude or args.project is not None or
+    if (args.hooks or args.receive_hook or args.auto_archive or args.archive_exchange is not None or
+            args.attach_to_chat is not None) and (args.claude or args.project is not None or
             args.register_sender is not None or args.include_discussion or args.include_pending):
         parser.error("Hook commands are standalone")
     if args.sharing and (args.register_sender is not None or args.project is not None or
@@ -425,7 +462,7 @@ if __name__ == "__main__":
         parser.error("Use sharing controls alone in the registered project root")
     if args.include_pending and args.sharing != "resume":
         parser.error("--include-pending requires --resume-sharing")
-    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None
+    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None or args.follow_chat_settings is not None
     if args.claude and (args.send or args.sender_status or relay_command or args.unregister_sender or
             (args.register_sender is not None and not args.install)):
         parser.error("Use --claude with install, update or their previews")
@@ -443,7 +480,11 @@ if __name__ == "__main__":
         run(args)
     except ZoneInfoNotFoundError:
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
-    except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError, EOFError) as exc:
+        if args.attach_to_chat is not None:
+            parser.exit(1, "Attachment unavailable. Check the verified chat, file, references and sharing status.\n")
+        if args.follow_chat_settings is not None:
+            parser.exit(1, "Setup consent unavailable. Verify the paired folder, approved clients and web connection.\n")
         if args.auto_archive:
             parser.exit(1, "Automatic sharing unavailable. Check pairing, hook configuration, consent and pause state.\n")
         if args.archive_exchange is not None:

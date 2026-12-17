@@ -216,9 +216,10 @@ def manage(root, mode, selected, replace):
                     return
                 if mode == "disable":
                     # Revoke first, even if the user has edited a hook group.
-                    from github_sender import CHAT_GRANT, AUTO_GRANT, AUTO_WINDOW
+                    from github_sender import CHAT_GRANT, AUTO_GRANT, AUTO_WINDOW, EXTRA_GRANT
                     pub.set_control(AUTO_GRANT, "")
                     pub.set_control(AUTO_WINDOW, "")
+                    pub.set_control(EXTRA_GRANT, "")
                     if pub.control(CHAT_GRANT):
                         pub.set_control(CHAT_GRANT, "")
                     with db:

@@ -1,8 +1,8 @@
 # Research Note Capture
 
-Capture the questions a researcher asked, ideas they discussed, unresolved issues and next steps, even before there is a result. Each project has private local notes. One optional sender serves the projects registered under a computer login. Installation starts no timers or transfers.
+With permission, [native hooks](#optional-native-hooks) are the primary record of future prompts and final replies. Python captures eligible exchanges with no extra model calls. Hooks start off. Installation starts no timers or transfers. Check both clients after setup. A missing or filtered exchange creates a gap and never triggers automatic backfill.
 
-For automatic local copies of future prompts and final replies, see [optional native hooks](#optional-native-hooks). These are off by default and require separate approval.
+**Short summaries are for important milestones only.** The active agent records a consequential finding, decision, correction, change of direction, failure or evidence that changes what to do next. Skip ordinary questions, comparisons, explanations and progress. The same rule applies if hooks are off. Reload the updated instructions in ongoing conversations. The [optional figure and references](#optional-figure-and-references) require separate local selection. No file is collected from a chat link.
 
 **Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
 
@@ -96,7 +96,9 @@ Refresh the dashboard. A new route starts with uploads off. An existing route re
 Only use this option with informed permission for **all future eligible prompts and final answers** from the enabled clients in this folder. Administrators can read the exact text. There is no per-exchange approval in this mode. Filters cannot identify every secret. Do not enter sensitive material. Local storage is plaintext. A private mark such as `[private]` suppresses the pair. Stop the hooks for private work. No tool messages, old transcripts or earlier local turns are imported.
 
 1. Pair and register for discussion. Configure the [native hooks](#optional-native-hooks) and review client trust. Have the administrator select **Discussion + automatic conversations** and save with uploads on. Keep individual review for folders where this option is unavailable.
-2. In your own private terminal at the exact research root, run `/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --auto-archive enable`. Check the folder, clients and destination, then personally type `AUTO`. This command works offline. Keep the existing approved project timer running.
+2. The dashboard Setup prompt can authorize this folder once. Only when the researcher explicitly gives that permission, run `--follow-chat-settings HTTPS_ORIGIN PROJECT_ID CLIENTS` from the registered root. Use the verified paired origin, exact project ID and exactly the approved clients (`claude`, `codex` or `claude,codex`). This checks the current policy without sending content. A saved local grant follows the website on subsequent sender checks. The website cannot start a sender. If automatic sharing is unavailable, the grant remains inactive. Never infer permission from registration or installation alone.
+
+   Alternatively, in your own private terminal at the exact research root, run `/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --auto-archive enable`. Check the folder, clients and destination, then personally type `AUTO`. This command works offline. Keep the existing approved project timer running.
 3. Wait for the next check-in or use the settings-only check. Verify `--auto-archive status` shows consent and synchronized true **before** starting fresh chats. A clean pass sends up to five sealed, complete exchanges at the selected interval. Check pending and verified counts. Only a matching read-back receipt counts. The conversation archive and structured notes have independent records.
 4. Use `--auto-archive disable` to revoke local automatic consent. `--stop-sharing` also stops notes. Turning off the archive on the web closes the viewer. A return to automatic mode starts a fresh window after the next check-in. A local pause, stop, registration change or disabling hooks requires fresh consent. Earlier pending automatic turns are not backfilled. If an automatic queue is blocked by an invalid or oversized turn, disable and re-enable only after reviewing the reason. This abandons the old automatic queue. Stored objects and requests already sent cannot be recalled this way.
 
@@ -113,6 +115,20 @@ Use a trusted local interactive terminal in the installed project. The helper mu
 
 With an existing approved sender, the next due pass checks the current project policy and the separate archive switch. An off switch leaves a reviewed item waiting locally. A later switch-on may transmit it. To prevent that, cancel locally. Approval binds the destination, enrollment and exact content. A local stop or disabling the hooks clears the queue. Pausing invalidates outstanding approval. Cancel and review again after resuming. The transfer limit is 64 KiB of formatted Markdown and 96 KiB of request data. Oversize text is refused without truncation. A verified receipt covers remote storage, not whether a person read the exchange. Closing the web archive retains prior files.
 
+## Optional figure and references
+
+After a chat has a verified delivery, open a private terminal in the project root. Use the same trusted Python as for setup. Run the following yourself. An agent must never type the approval or choose a file.
+
+```sh
+python3 -I -B ~/research-note-capture/install_capture.py --attach-to-chat latest
+```
+
+Replace `latest` with `claude`, `codex` or a local exchange number to narrow the selection. The newest complete pair you select must already be verified. Check the exact chat, destination and project in your terminal. Inspect the image yourself. Enter a project-relative PNG path and up to eight space-separated HTTPS addresses or DOIs. Leave either field blank to skip it. Only type `ATTACH` if all administrators may read this material. Press Enter at confirmation to cancel. The helper does not open links, upload files from chat text or search the project. The viewer can also find written links and DOIs from an already shared chat on demand.
+
+One permanent supplement per exchange, one pending snapshot per folder. Supported plots are 8-bit non-interlaced grayscale, grayscale with alpha, RGB or RGBA PNG, at most 512 KiB before and after cleaning, 4096 per side and 4,194,304 pixels. Use a regular file you own outside hidden directories. Links and animations are rejected. Metadata is discarded, but pixels including transparent regions may still disclose sensitive information. Use only public references with no credentials, query strings or fragments. The helper accepts a conservative subset of URL and DOI characters.
+
+The reviewed copy waits locally in plaintext. The approved sender rechecks sharing, registration, the chat receipt and existing pause and queue guards before delivery. Only private chat storage receives the supplement. No paths or filenames are sent. The browser shows it on request with the chat. Use `--attach-to-chat status` for counts or `--attach-to-chat cancel` to cancel the queued copy. Cancellation cannot recall an upload in progress or remove a stored file. After a recording pause, cancel any stale approval before reviewing again. Stopping local sharing or disabling hooks or automatic sharing cancels pending supplements.
+
 ## Two conversations in one project
 
 Update once per folder. For a mixed Codex and Claude Code project run the following from the research root using the updated shared checkout. Review the preview before applying.
@@ -122,7 +138,7 @@ python3 -I -B "$HOME/research-note-capture/install_capture.py" --preview-update 
 python3 -I -B "$HOME/research-note-capture/install_capture.py" --update --claude
 ```
 
-New conversations in this folder should load the capture rule without a setup prompt. Ask already open conversations to reload it once. The primary agent records meaningful turns through its own shell. No background process watches chat histories or files. Managed policies, missing rules, unavailable session IDs and denied shell operations can prevent capture.
+New conversations in this folder should load the capture rule without a setup prompt. Ask already open conversations to reload it once. The primary agent records only important milestones through its own shell. No background process watches chat histories or files. Managed policies, missing rules, unavailable session IDs and denied shell operations can prevent capture.
 
 For a read-only check run one command **inside the corresponding agent's shell**. A normal terminal may lack a session ID.
 
@@ -133,7 +149,7 @@ python3 -I -B .project-monitor/codex_note.py status --auto-chat codex
 
 The helper uses `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` (falling back to `CODEX_SESSION_ID`). It hashes the agent, installation path and session ID into a short local label. The identifier itself is never written by the helper. An automatic label stays local and does not authenticate a person. A new ID gives a distinct label. A resumed session with the same ID retains its label. A fork must not edit its parent's investigation. If both clients' IDs are present, use the explicit client flag. Missing or invalid IDs with a required client stop the operation. Outside agent sessions, an unflagged command can still create an unlabeled note for backwards compatibility.
 
-Use `--chat LABEL` only to continue a previously manual investigation or for a client without native session support. Do not copy automatic labels. Existing unlabeled investigations are attributed only from the next substantive labeled revision. After the update, check one genuine milestone in each fresh chat, then ensure that the next follow-up in each increments only its own revision.
+Use `--chat LABEL` only to continue a previously manual investigation or for a client without native session support. Do not copy automatic labels. Existing unlabeled investigations are attributed only from the next substantive labeled revision. After the update, check one genuine milestone in each fresh chat, then ensure that the next significant follow-up in each increments only its own revision.
 
 To see counts without printing any research text, run this from the project root.
 
@@ -149,7 +165,7 @@ python3 -I -B .project-monitor/codex_note.py question --check --chat pipeline <<
 JSON
 ```
 
-Expect **Valid draft. Nothing saved.** Recheck counts afterwards. Keep all fictional writes in disposable projects. For a real follow-up the agent can send only the new point in `idea` using `discussion --auto-chat codex --update DATE/ID/rN`. This preserves earlier discussion and the question. A repeated last point causes no extra revision. An overlong update is rejected without truncation.
+Expect **Valid draft. Nothing saved.** Recheck counts afterwards. Keep all fictional writes in disposable projects. For a follow-up that changes the plan the agent can send only the new point in `idea` using `discussion --auto-chat codex --update DATE/ID/rN`. This preserves earlier discussion and the question. A repeated last point causes no extra revision. An overlong update is rejected without truncation.
 
 Writers wait up to five seconds for the workspace. A busy timeout happens before writing. Retry the same request once after the other writer finishes. Stop on a stale reference, different label or uncertain save. Review the current revision with its original writer. Two matching titles and questions on the same date identify one investigation across chats. Never evade a conflict by changing a title. An instruction cannot guarantee that an agent notices every milestone.
 
