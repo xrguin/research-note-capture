@@ -4,6 +4,8 @@ Capture the questions a researcher asked, ideas they discussed, unresolved issue
 
 **Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
 
+**Already paired and verified one upload?** If this login has one registered project, [enable the optional five-minute timer](#optional-five-minute-desktop-timer) in one step. Leave the research project and existing chats open.
+
 ## Research computer
 
 This is a public software repository. No GitHub account or token is needed for download. **Never put notes, credentials, private repository details or research data in this repository, its issues or pull requests.**
@@ -270,4 +272,39 @@ python3 -I -B "$HOME/research-note-capture/install_capture.py" --relay-settings
 
 Pairing creates an upload credential in the desktop keyring and pins the origin. Repeat pairing with the same origin after a lost reply to check whether it succeeded. The settings command sends a check-in and sharing preference acknowledgment for matching projects. Neither command sends notes. Use `--sender-status` for fully offline counts.
 
-Only after reviewing all registrations and approving delivery, run `python3 -I -B "$HOME/research-note-capture/install_capture.py" --send-relay` once. It checks the current policy and sends eligible changed notes for **all** enabled projects due for delivery. A web setting cannot expand the locally approved fields. Standard-only dispatch keeps that investigation standard on later edits. A local pause still blocks notes. No chat transcripts, arbitrary files, remote commands, automatic polling or timers are included. This version has not been verified in a deployed environment.
+Only after reviewing all registrations and approving delivery, run `python3 -I -B "$HOME/research-note-capture/install_capture.py" --send-relay` once. It checks the current policy and sends eligible changed notes for **all** enabled projects due for delivery. A web setting cannot expand the locally approved fields. Standard-only dispatch keeps that investigation standard on later edits. A local pause still blocks notes. The sender never collects transcripts, arbitrary files or remote commands.
+
+## Optional five-minute desktop timer
+
+Use the source checkout on Linux with systemd user services. Keep the checkout in its trusted location. This timer serves one exact pairing and folder. A second enrollment will never join it automatically. Existing manual commands are unchanged. No project reinstall is needed.
+
+First confirm a successful manual upload with a verified receipt and a successful host import. Resolve pending or blocked items before setup. Use the Python that completed pairing. Run only with explicit approval to automate this project.
+
+**One registered folder** — from any directory, run this once using the current reviewed helper.
+
+```sh
+/usr/bin/python3 -I -B ~/research-note-capture/project_timer.py --enable
+```
+
+The helper reuses the pairing, discovers the single project, checks the verified receipt, prepares the units, checks for conflicts and enables the user timer. No ID, password or code needs to be typed. The command stops if multiple folders are registered. After a restart, log in and unlock the keyring normally.
+
+**Multiple registered folders or manual preparation** — choose the one folder to automate. Verify the approved origin and three enrollment IDs. The following assumes the four named shell variables contain those values.
+
+```sh
+cd "$HOME/research-note-capture"
+python3 -I -B project_timer.py --prepare "$RELAY_ORIGIN" "$SENDER_ID" "$PROJECT_ID" "$WORKSPACE_ID"
+```
+
+Preparation checks the local registration, pairing, previous pass and receipt offline. It writes two inactive files below `~/.config/systemd/user`. It rejects conflicting files. Inspect the units and existing overrides before activation. Do not replace another timer. After successful preparation and approval, run the following.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user cat project-monitor-send.service project-monitor-send.timer
+systemctl --user enable --now project-monitor-send.timer
+systemctl --user list-timers project-monitor-send.timer
+systemctl --user show project-monitor-send.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp
+```
+
+The first check is due about 30 seconds after activation. Further checks run five minutes after each pass finishes. Each check fetches current settings and acknowledges only the selected folder. Longer dashboard intervals delay sending. Shorter ones still wait for the next check. Sleeping, logging out, a locked keyring or a paused folder can delay delivery. Check status after the first tick. A successful check with nothing due creates no upload. The timer cannot create notes, run a model or send messages. Routine service output is discarded. Use manual status checks for diagnostics.
+
+To stop future checks, run `systemctl --user disable --now project-monitor-send.timer`. A request in progress may finish. Stop the timer before updating the shared checkout and verify the reviewed release before restarting it.

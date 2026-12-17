@@ -209,12 +209,30 @@ def policies(response, account):
     return result
 
 
-def send_once(*, settings_only=False):
+def scoped_project(db, scope):
+    """Resolve an explicitly pinned timer inside the same transaction as the pass."""
+    url, account, alias, workspace = scope
+    require(sender.sender_id(db) == account)
+    require(db.execute("SELECT origin,confirmed FROM relay").fetchall() == [(validate(url), 1)])
+    require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(url, account)),)])
+    project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE alias=?",
+                         (sender.notes.slug(alias),)).fetchone()
+    require(project and (project[0], project[3]) == (alias, workspace))
+    schedule = db.execute("SELECT last_pass FROM relay_schedule WHERE workspace=?", (workspace,)).fetchone()
+    require(schedule and type(schedule[0]) is int and schedule[0] > 0)
+    return project
+
+
+def send_once(*, settings_only=False, scope=None):
     """One outbound check. A local launcher controls whether and when this runs."""
     results = {}
     with sender.registry() as db:
         require(db is not None)
         account = sender.sender_id(db)
+        if scope is not None:
+            projects = [scoped_project(db, scope)]
+        else:
+            projects = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias")
         row = db.execute("SELECT origin,fingerprint FROM relay WHERE id=1 AND confirmed=1").fetchone()
         require(row)
         origin, fingerprint = row
@@ -224,7 +242,7 @@ def send_once(*, settings_only=False):
         routes = policies(request(origin, "settings", token, {}), account)
         db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
                    "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
-        for project in db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias"):
+        for project in projects:
             name, _, _, workspace, _, consent = project
             policy = routes.get(name)
             if not policy or policy["workspace"] != workspace:

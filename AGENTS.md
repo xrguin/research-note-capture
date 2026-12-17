@@ -101,3 +101,5 @@ Report the selected interpreter, dependency checks, installation status and chan
 ## Optional HTTPS pairing
 
 For a relay deployment see [HTTPS delivery](README.md#https-delivery). Use the shared checkout. Keep pairing separate from registration. Only the researcher enters the code at the terminal. Do not request codes or credentials in chat. The settings command contacts the relay. The send command covers all due projects. Each needs separate approval. Never run direct GitHub delivery as a fallback. Web preferences cannot authorize reading chat histories or installing a background job.
+
+Use the [optional desktop timer](README.md#optional-five-minute-desktop-timer) only when the user authorizes ongoing sends for a specific folder. Verify the first manual upload and host import first. Check the exact origin and all three enrollment IDs. Never schedule the all-project command. Installing or updating the capture helper alone leaves automation off.

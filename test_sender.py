@@ -18,6 +18,7 @@ ROOT = HERE.parent if HERE.name == "member_setup" else HERE
 sys.path.insert(0, str(ROOT))
 import github_sender as sender
 import relay_sender as relay
+import project_timer as timer
 from labpilot.note_transport import Inbox, blob_id
 from single_user import workspace
 
@@ -346,6 +347,142 @@ class SenderTests(unittest.TestCase):
             clock.return_value = 1300
             self.assertEqual(invoke("--send-relay")["pending"], 0)
             self.assertEqual(calls.count("/v1/upload"), 2)
+
+    def test_timer_scope_first_delivery_pause_and_lost_response(self):
+        # Register with no notes so an empty successful pass cannot unlock setup.
+        self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha")
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            origin, = db.execute("SELECT origin FROM projects").fetchone()
+        url = "https://relay.invalid"
+        scope = (url, account, "Alpha", origin)
+        policy = dict(project="Alpha", workspace=origin, version=1, enabled=1, minutes=5, detail=0)
+        routes = [policy]
+        uploads = {}
+        lose_ack = False
+
+        def response(endpoint, action, token, data, before=None):
+            self.assertEqual(endpoint, url)
+            if action == "enroll":
+                return {"sender": account}
+            if action == "settings":
+                return {"sender": account, "routes": routes}
+            if action == "ack":
+                self.assertEqual(data["project"], "Alpha")
+                return {"version": policy["version"]}
+            self.assertEqual(action, "upload")
+            self.assertEqual(data["path"].split("/")[3], "Alpha")
+            before()
+            raw = data["content"].encode()
+            self.assertEqual(uploads.setdefault(data["path"], raw), raw)
+            if lose_ack:
+                raise relay.DeliveryError("simulated reply loss")
+            return dict(path=data["path"], sha=blob_id(raw))
+
+        with patch.object(relay, "request", side_effect=response) as network, \
+                patch.object(relay, "keyring", return_value="0" * 64) as vault, \
+                patch.object(relay.secrets, "token_hex", return_value="0" * 64), \
+                patch.object(relay, "prompt", return_value="fake"), \
+                patch.object(relay.time, "time", return_value=1000) as clock:
+            relay.enroll(url)
+            self.assertEqual(relay.send_once()["Alpha"]["verified"], 0)
+            with self.assertRaises(RuntimeError):
+                timer.check_first_upload(scope)
+            ref = self.note(self.a)
+            clock.return_value = 1300
+            self.assertEqual(relay.send_once()["Alpha"]["verified"], 1)
+            network.reset_mock()
+            vault.reset_mock()
+            self.assertEqual(timer.single_route(), scope)
+            timer.check_first_upload(scope)
+            for i, wrong in enumerate(("https://other.invalid", "b"*24, "alpha", "c"*24)):
+                with self.assertRaises(RuntimeError):
+                    timer.tick(scope[:i] + (wrong,) + scope[i+1:])
+            vault.assert_not_called()
+            network.assert_not_called()
+            self.command(self.b, INSTALL, "--install", "--register-sender", "Beta")
+            with patch.object(timer, "systemctl") as manager, self.assertRaises(RuntimeError):
+                timer.enable()
+            manager.assert_not_called()
+            self.note(self.b)
+            with sender.registry() as db:
+                other, = db.execute("SELECT origin FROM projects WHERE alias='Beta'").fetchone()
+            routes.append(dict(policy, project="Beta", workspace=other))
+            self.note(self.a, ref, {"finding": "We need another strip."})
+            clock.return_value = 1599
+            timer.tick(scope)
+            clock.return_value = 1600
+            policy.update(enabled=0, version=2)
+            timer.tick(scope)
+            self.assertEqual(len(uploads), 1)
+            policy.update(enabled=1, version=3)
+            lose_ack = True
+            with self.assertRaises(RuntimeError):
+                timer.tick(scope)
+            self.assertEqual(len(uploads), 2)
+            lose_ack = False
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.pause()
+            network.reset_mock()
+            with self.assertRaises(RuntimeError):
+                timer.tick(scope)
+            self.assertEqual([c.args[1] for c in network.call_args_list], ["settings", "ack"])
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.pause(False)
+            timer.tick(scope)
+            self.assertEqual(len(uploads), 2)
+            self.assertEqual(sender.run()["Beta"]["pending"], 1)
+            self.assertEqual(sender.run()["Alpha"]["pending"], 0)
+
+    def test_one_step_enable_checks_units_and_aborts_on_overrides(self):
+        scope = ("https://relay.invalid", "a"*24, "Alpha", "b"*24)
+        folder = self.home / ".config/systemd/user"
+        override = ""
+        def systemctl(*args):
+            if args[0] == "show":
+                return f"FragmentPath={folder / args[1]}\nLoadState=loaded\nDropInPaths={override}"
+            return {"is-enabled": "enabled", "is-active": "active"}.get(args[0], "")
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")), \
+                patch.object(timer, "single_route", return_value=scope) as selected, \
+                patch.object(timer, "check_first_upload") as verify, \
+                patch.object(timer, "systemctl", side_effect=systemctl) as manager:
+            self.assertEqual(timer.enable(), "Alpha")
+            verify.assert_called_once_with(scope)
+            manager.assert_any_call("enable", "--now", "project-monitor-send.timer")
+            manager.reset_mock()
+            override = "unexpected.conf"
+            with self.assertRaises(RuntimeError):
+                timer.enable()
+            override = ""
+            selected.side_effect = [scope, (*scope[:2], "Beta", "c"*24)]
+            with self.assertRaises(RuntimeError):
+                timer.enable()
+            self.assertNotIn("enable", [c.args[0] for c in manager.call_args_list])
+
+    def test_timer_definitions_no_overwrite_or_auto_start(self):
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")):
+            files = timer.units("project-monitor-send", self.a / "project_timer.py", ("Alpha",))
+            service, interval = files.values()
+            self.assertIn("--tick", service)
+            self.assertIn("StandardOutput=null", service)
+            self.assertIn("OnUnitInactiveSec=5min", interval)
+            self.assertNotIn("--send-relay", service)
+            with patch.object(subprocess, "run") as run:
+                timer.stage(files)
+                timer.stage(files)
+                run.assert_not_called()
+            folder = self.home / ".config/systemd/user"
+            self.assertEqual(set(p.name for p in folder.iterdir()), set(files))
+            for name in files:
+                self.assertEqual((folder / name).stat().st_mode & 0o777, 0o600)
+            edited = folder / "project-monitor-send.timer"
+            edited.write_text("local edits")
+            with self.assertRaises(RuntimeError):
+                timer.stage(files)
+            self.assertEqual(edited.read_text(), "local edits")
+            for bad in ("a\nExecStart=/other", "%h", "$HOME", 'a"b'):
+                with self.assertRaises(RuntimeError):
+                    timer.units("project-monitor-send", self.a, (bad,))
 
     def test_send_entry_point_requires_pipe_and_does_not_print_token(self):
         self.start()
