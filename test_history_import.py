@@ -30,7 +30,8 @@ class Import(unittest.TestCase):
     def setUp(self):
         fixture.Preview.setUp(self)
         fixture.Preview.prepare(self)
-        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        # Match the isolated subprocess, even when running the suite inside Codex.
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), CODEX_THREAD_ID=""))
         with native.sender.registry() as db:
             account = native.sender.sender_id(db)
             workspace, = db.execute("SELECT origin FROM projects").fetchone()
@@ -253,6 +254,84 @@ class Import(unittest.TestCase):
             native.upload(self.root,self.options,*self.load())
         self.assertFalse(self.requests)
         self.key.assert_not_called()
+
+    def test_desktop_user_source_and_separate_rejection_counts(self):
+        from contextlib import closing
+        import sqlite3
+        user = dict(self.meta["payload"], originator="Codex Desktop", thread_source="user",
+                    agent_path="/root", source="mcp")
+        self.write(self.cx,dict(self.meta,payload=user),*self.cx_turn)
+        cases = [
+            (dict(source={"subagent":{"thread_spawn":{"parent_thread_id":"x"}}}), "subagent"),
+            (dict(thread_source="subagent",parent_thread_id="p"), "subagent"),
+            (dict(source="vscode",agent_path="/root/worker"), "subagent"),
+            (dict(source="vscode",agent_role="worker"), "subagent"),
+            (dict(forked_from_id="x",parent_thread_id="p"), "forked_session"),
+            (dict(forked_from_ordinal_exclusive=0), "forked_session"),
+            (dict(parent_thread_id="x"), "parent_thread"),
+            (dict(thread_source="memory_consolidation"), "non_user_thread"),
+            (dict(source={"internal":"review"}), "non_user_thread"),
+            (dict(source={"custom":fixture.PRIVATE}), "unknown_source"),
+            (dict(originator=fixture.PRIVATE), "unknown_source"),
+            (dict(thread_source=None), "unknown_source"),
+            (dict(session_id=fixture.SID), "identity_mismatch"),
+        ]
+        with closing(sqlite3.connect(self.index)) as db, db:
+            for i,(attrs,_) in enumerate(cases):
+                sid=f"00000000-0000-4000-8000-{i:012d}"
+                path=self.cx.with_name(sid+".jsonl")
+                db.execute("INSERT INTO threads VALUES(?,?,?)",(sid,str(self.root),str(path)))
+                self.write(path,dict(self.meta,payload=dict(user,id=sid,**attrs)),*self.cx_turn)
+            db.execute("INSERT INTO threads VALUES(?,?,?)",(fixture.SECOND,str(self.root),str(self.cx)))
+        Path(str(self.index)+"-wal").write_bytes(b"fictional journal")
+        raw=self.python(SCRIPT,*self.flags,"--preview")
+        self.assertNotIn(fixture.PRIVATE,raw)
+        self.assertNotIn(fixture.SID,raw)
+        counts=json.loads(raw)["clients"]["codex"]
+        self.assertEqual((counts["eligible"],counts["skipped_files"]),(1,len(cases)+1))
+        from collections import Counter
+        self.assertEqual(counts["skip_reasons"],Counter(["filename_mismatch"]+[reason for _,reason in cases]))
+        self.assertTrue(counts["index_wal_unread"])
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
+    def test_invoking_codex_thread_is_a_local_diagnostic_only(self):
+        from contextlib import closing
+        import sqlite3
+        def check_thread(thread):
+            self.env["CODEX_THREAD_ID"]=thread
+            raw=self.python(SCRIPT,*self.flags,"--preview")
+            for secret in (thread,fixture.SID,fixture.PRIVATE,str(self.root)):
+                self.assertNotIn(secret,raw)
+            report=json.loads(raw)
+            return report["clients"]["codex"]["current_thread"], report["snapshot"]
+        status,seal=check_thread(fixture.SID)
+        self.assertEqual((status["status"],status["eligible"]),("read",1))
+        # The second thread is indexed in another project. Never follow its path.
+        self.assertEqual(check_thread(fixture.SECOND),({"status":"not_in_folder_index"},seal))
+        self.assertEqual(check_thread("fixture-bad-id"),({"status":"unavailable"},seal))
+        with closing(sqlite3.connect(self.index)) as db, db:
+            db.execute("UPDATE threads SET rollout_path=? WHERE id=?",
+                       (str(self.cx.with_name("unrelated.jsonl")), fixture.SID))
+        status,_=check_thread(fixture.SID)
+        self.assertEqual(status,{"status":"skipped","reason":"filename_mismatch"})
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
+    def test_desktop_aliases_preserve_cutoff_folder_and_session(self):
+        for source in ["vscode","appServer","app_server","app-server","appserver",{"custom":"desktop"}]:
+            meta=dict(self.meta["payload"],source=source,originator="Codex Desktop",thread_source="user")
+            for override,key in [({},"eligible"),({"id":fixture.SECOND},"identity_mismatch"),
+                                 ({"cwd":str(self.root)+"2"},"identity_mismatch")]:
+                self.write(self.cx,dict(self.meta,payload=dict(meta,**override)),*self.cx_turn)
+                result=self.load()[0]["clients"]["codex"]
+                self.assertEqual(result["eligible"],int(not override))
+                if override:
+                    self.assertEqual(result["skip_reasons"],{key:1})
+        self.write(self.cx,dict(self.meta,payload=meta),*self.cx_turn)
+        self.options.before="2020-03-02T10:12:30Z"
+        self.assertEqual(self.load()[0]["clients"]["codex"]["at_or_after_cutoff"],1)
+        self.assertFalse(self.requests)
 
     def test_explicit_final_only_and_per_client_cutoff_diagnostics(self):
         self.cx_turn[-1]["payload"]["last_agent_message"]=None

@@ -233,6 +233,35 @@ def claude_text(body):
     return None
 
 
+def codex_source(meta):
+    """Classify only fixed metadata categories. Never echo arbitrary originators."""
+    source, thread = meta.get("source"), meta.get("thread_source")
+    if (thread == "subagent" or isinstance(source, dict) and "subagent" in source
+            or isinstance(source, str) and (source == "subagent" or source.startswith("subagent_"))
+            or any(meta.get(k) is not None for k in ("agent_role", "agent_type", "agent_nickname"))
+            or meta.get("agent_path") not in (None, "/root")):
+        raise LogIssue("subagent")
+    if (meta.get("attached_thread") or any(meta.get(k) is not None for k in
+            ("forked_from_id", "forked_from_ordinal_exclusive", "history_base"))):
+        raise LogIssue("forked_session")
+    if meta.get("parent_thread_id") is not None:
+        raise LogIssue("parent_thread")
+    if meta.get("session_id", meta["id"]) != meta["id"]:
+        raise LogIssue("identity_mismatch")
+    if thread not in (None, "user") or isinstance(source, dict) and "internal" in source:
+        raise LogIssue("non_user_thread")
+    if source in ("cli", "vscode", "exec", "appServer"):
+        return
+    # An app-server tag on its own can also refer to a third-party client.
+    # Require the desktop originator AND an explicit user thread for alternatives.
+    if isinstance(source, dict) and set(source) == {"custom"}:
+        source = source["custom"]
+    if (thread == "user" and meta.get("originator") == "Codex Desktop" and
+            source in ("mcp", "appserver", "app_server", "app-server", "desktop", "appServer")):
+        return
+    raise LogIssue("unknown_source")
+
+
 def events(stream, client, session, root, counts, *, include_text=False):
     def message(kind, record, body, issue=None):
         issue = issue or text_issue(body)
@@ -316,9 +345,7 @@ def events(stream, client, session, root, counts, *, include_text=False):
             if kind == "session_meta":
                 if meta or payload["id"] != session or payload["cwd"] != root:
                     raise LogIssue("identity_mismatch")
-                if (payload.get("source") not in ("cli", "vscode", "exec", "appServer")
-                        or payload.get("forked_from_id") or payload.get("parent_thread_id")):
-                    raise LogIssue("subagent_fork_or_unknown_source")
+                codex_source(payload)
                 meta = True
                 continue
             check(meta)
@@ -436,19 +463,24 @@ def preview(root, home, alias):
         except INVALID:
             result[client] = {"status": "source_unavailable"}
             continue
-        counts, seen = Counter(), set()
+        counts, seen, skips = Counter(), set(), Counter()
         for session, path in files:
             try:
                 check(session not in seen)
                 seen.add(session)
                 counts.update(scan(client, session, path, root, home, first))
-            except INVALID:
+            except INVALID as exc:
+                skips[skip_reason(exc)] += 1
                 counts["skipped_files"] += 1
         status = "partial" if partial or counts["skipped_files"] or any(k.startswith("ignored_") for k in counts) else "ok" if files else "no_matching_files"
         result[client] = dict(status=status, sessions=counts["sessions"], complete_pairs=counts["complete_pairs"],
                              before_first_hook=counts["before_first_hook"] if first else None,
                              excluded_pairs=counts["excluded_pairs"], incomplete=counts["incomplete"],
                              skipped_files=counts["skipped_files"])
+        if skips:
+            result[client]["skip_reasons"] = dict(skips)
+        if client == "codex" and partial:
+            result[client]["index_wal_unread"] = True
     check(scope(root, home, alias) == initial)
     return result
 

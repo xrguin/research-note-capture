@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -103,17 +104,25 @@ def snapshot(root, options):
         except local.INVALID:
             results[client] = dict(status="source_unavailable", eligible=0)
             continue
+        # Report the invoking thread only when the client exposes a valid ID.
+        # It never determines a path, widens the index query or goes to the relay.
+        current_id = os.environ.get("CODEX_THREAD_ID", "") if client == "codex" else ""
+        thread = {"status": "not_in_folder_index" if local.UUID.fullmatch(current_id) else "unavailable"}
         counts, seen, skips = Counter(), set(), Counter()
         for session, path in sorted(files, key=lambda f: str(f[0])):
             selected = []
             try:
                 local.check(session not in seen)
                 seen.add(session)
-                counts.update(local.scan(client, session, path, root, Path.home(), cutoff, collect=selected))
+                scanned = local.scan(client, session, path, root, Path.home(), cutoff, collect=selected)
+                counts.update(scanned)
             except local.INVALID as exc:
                 skips[local.skip_reason(exc)] += 1
                 counts["skipped_files"] += 1
+                if current_id and current_id == session:
+                    thread = {"status": "skipped", "reason": local.skip_reason(exc)}
                 continue
+            eligible_before, duplicates_before = counts["eligible"], counts["duplicates"]
             for row in selected:
                 try:
                     data, digest = build_pair(root, options, client, session, row)
@@ -130,6 +139,13 @@ def snapshot(root, options):
                 require(used <= MAX_BYTES and len(pairs) < MAX_PAIRS)
                 pairs[item] = (data, digest)
                 counts["eligible"] += 1
+            if current_id == session:
+                added = counts["eligible"] - eligible_before
+                repeated = counts["duplicates"] - duplicates_before
+                thread = dict(status="read", eligible=added, duplicates=repeated,
+                              at_or_after_cutoff=scanned["at_or_after_cutoff"],
+                              incomplete=scanned["incomplete"],
+                              filtered=scanned["excluded_pairs"] + len(selected) - added - repeated)
         ignored = {k[8:]: v for k, v in counts.items() if k.startswith("ignored_")}
         filters = {k[7:]: v for k, v in counts.items() if k.startswith("filter_")}
         status = "partial" if partial or skips or ignored else "ok" if files else "no_matching_files"
@@ -140,6 +156,7 @@ def snapshot(root, options):
                                filtered=counts["excluded_pairs"], filter_reasons=filters, duplicates=counts["duplicates"])
         if client == "codex":
             results[client]["index_wal_unread"] = bool(partial)
+            results[client]["current_thread"] = thread
     require(folder_identity(root, options) == identity)
     ordered = sorted(pairs.values(), key=lambda pair:(pair[0]["asked"], pair[0]["item"]))
     seal = hooks.fingerprint("native-v1", account, stamp, clients, options.origin, options.project,
