@@ -74,6 +74,20 @@ class Archive(unittest.TestCase):
         if action=="auto-check":
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
             return dict(version=data["version"],since=self.since)
+        if action == "history-check":
+            self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
+            return self.job or {"job": None}
+        if action == "history-progress":
+            self.assertEqual(data["job"],self.job["job"])
+            self.progress = data
+            if data["done"]:
+                self.job = None
+            return dict(job=data["job"],done=data["done"])
+        if action == "history-chat":
+            self.assertEqual(data["job"],self.job["job"])
+            self.assertEqual(data["workspace"],self.policy["workspace"])
+            self.assertEqual(data["project"],"Bridges")
+            action = "chat"
         if action == "upload":
             before()
             self.summary = data
@@ -426,6 +440,90 @@ class Archive(unittest.TestCase):
                     "https://login@example.invalid","https://example.invalid/#secret","javascript:example"):
             with self.assertRaises(relay.DeliveryError):
                 extra.reference(url)
+
+    def history_grant(self):
+        self.job = dict(job="a"*32,start=0,cutoff=4102444800000)
+        with patch.object(sys,"stdout",Terminal()):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex",allow_history=True)
+        self.assertTrue(self.auto()["history_allowed"])
+
+    def test_history_pages_restart_duplicate_receipts_and_ineligible_pairs(self):
+        for _ in range(6):
+            self.pair()
+        self.pair("[private] never send")
+        self.pair("Invalid directional control \u202e")
+        self.emit("codex",fixtures.ASK,"Why repeat?")
+        self.emit("codex",fixtures.STOP,"A support moved. 雪")
+        self.emit("claude",fixtures.ASK,"Incomplete question")
+        self.history_grant()
+        self.pair()
+        first = self.tick(1000)
+        self.assertEqual(first["auto_verified"],1)
+        self.assertEqual(first["history"],dict(done=False,verified=5,existing=0,skipped=0))
+        self.assertNotIn("history",self.tick(1299))
+        self.assertEqual(self.tick(1300)["history"],dict(done=True,verified=7,existing=1,skipped=1))
+        self.assertEqual(len(self.items),8)
+        self.assertEqual(self.requests.count("history-chat"),7)
+        self.assertNotIn("history",self.tick(1600))
+        self.job = dict(job="b"*32,start=0,cutoff=4102444800000)
+        self.assertEqual(self.tick(1900)["history"],dict(done=True,verified=0,existing=8,skipped=1))
+        self.assertEqual(self.requests.count("history-chat"),7)
+
+    def test_history_retry_checks_authorization_and_stop(self):
+        self.pair()
+        self.history_grant()
+        self.lost = True
+        self.assertTrue(self.tick(1000)["unconfirmed"])
+        self.assertEqual(len(self.items),1)
+        self.lost = False
+        self.since = 0
+        self.tick(1300)
+        self.assertEqual(self.requests.count("history-chat"),1)
+        self.since = 1234
+        self.assertEqual(self.tick(1600)["history"],dict(done=True,verified=1,existing=0,skipped=0))
+        self.assertEqual(len(self.items),1)
+        self.assertEqual(self.requests.count("history-chat"),2)
+        self.python(fixtures.SOURCE,"--stop-sharing")
+        self.assertTrue(self.tick(1900)["sharing_stopped"])
+        self.assertFalse(self.auto()["history_allowed"])
+
+    def test_history_permission_separate_cutoff_pause_and_revocation(self):
+        self.pair()
+        self.auto("enable")
+        self.tick(1000)
+        self.assertFalse(self.auto()["history_allowed"])
+        self.assertNotIn("history-check",self.requests)
+        self.history_grant()
+        self.job.update(start=4102444800000-604800000)
+        self.assertEqual(self.tick(1300)["history"]["verified"],0)
+        self.job = dict(job="b"*32,start=0,cutoff=1)
+        self.assertEqual(self.tick(1600)["history"]["verified"],0)
+        self.python(*fixtures.fixtures.MANAGE,"pause")
+        self.assertTrue(self.tick(1900)["unavailable"])
+        self.python(*fixtures.fixtures.MANAGE,"resume")
+        self.history_grant()
+        self.assertEqual(self.tick(2200)["history"]["verified"],0)
+        self.auto("disable")
+        self.assertFalse(self.auto()["history_allowed"])
+        self.auto("enable")
+        self.assertFalse(self.auto()["history_allowed"])
+        self.assertFalse(self.items)
+
+    def test_history_check_cancellation_before_send_and_bad_ranges(self):
+        self.pair()
+        self.history_grant()
+        self.job.update(start=1)
+        self.assertTrue(self.tick(1000)["unconfirmed"])
+        self.job.update(start=0)
+        def cancel(url,action,token,data,before=None):
+            response = self.endpoint(url,action,token,data,before)
+            if action == "history-check":
+                self.job = None
+            return response
+        with patch.object(relay,"request",side_effect=cancel):
+            self.assertTrue(self.tick(1300)["unconfirmed"])
+        self.assertFalse(self.items)
+        self.assertNotIn("history-chat",self.requests)
 
     def test_setup_grant_syncs_only_the_pinned_folder_and_follows_web_without_backfill(self):
         def setup():
