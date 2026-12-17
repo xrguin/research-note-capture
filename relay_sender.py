@@ -193,15 +193,16 @@ class Relay:
         self.destination = destination(origin, account)
         self.origin, self.account, self.fingerprint = origin, account, fingerprint
 
-    def deliver(self, path, data, guard, before_create):
+    def deliver(self, path, data, guard, before_create, *, source=None):
         require(PATH.fullmatch(path) and path.split("/")[2] == self.account)
         require(isinstance(data, bytes) and 0 < len(data) <= 65536)
         guard()
         token = keyring(self.origin, self.account, self.fingerprint)
         expected = blob_id(data)
-        result = request(self.origin, "upload", token, {"path": path, "content": data.decode("utf-8"),
-                         "version": self.version},
-                         before_create)
+        envelope = {"path": path, "content": data.decode("utf-8"), "version": self.version}
+        if source:
+            envelope["source"] = source
+        result = request(self.origin, "upload", token, envelope, before_create)
         require(result == {"sha": expected, "path": path})
         guard()
         return expected
@@ -327,7 +328,9 @@ def send_once(*, settings_only=False, scope=None):
                 continue
             try:
                 inbox = Relay(origin, account, fingerprint, version)
-                stats = sender.process(account, project, inbox, standard_only=not discussion)
+                def source_for(pub, slot, rev):
+                    return source_link(pub, project, slot, rev, automatic, origin, token, version)
+                stats = sender.process(account, project, inbox, standard_only=not discussion, source_for=source_for)
                 stats.pop("discussion")
                 info.update(stats)
                 if not (stats["blocked"] or stats.get("unconfirmed")):
@@ -359,6 +362,42 @@ def send_once(*, settings_only=False, scope=None):
 
 def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def thread_id(workspace, chat):
+    return _sha(encode(["thread-v1", workspace, chat]))[:32]
+
+
+def source_link(pub, project, slot, rev, automatic, origin, token, version):
+    """Only an attributed summary and its own consented hook thread can be linked."""
+    import conversation_hooks as hooks
+    label, _ = codex_note._assignment(pub, slot, rev)
+    if not label or not re.fullmatch(r"(claude|codex)-[0-9a-f]{16}", label):
+        return None
+    client = label.split("-")[0]
+    workspace = project[3]
+    thread = thread_id(workspace, label)
+    # No reads of questions, answers, other clients or transcript files.
+    approved = pub.control("archive/v1/thread/" + thread) == hooks.enrollment(pub)
+    if not (approved or automatic):
+        return None
+    with hooks.store(Path(project[1])) as history:
+        if not hooks.configured(history, client):
+            return None
+        if not approved:
+            stamp = hooks.automatic_stamp(pub)
+            if not stamp or not history.execute(
+                    "SELECT 1 FROM turns t JOIN controls c ON c.key='auto-start/'||t.seq "
+                    "JOIN controls r ON r.key='registration/'||t.seq "
+                    "WHERE t.client=? AND t.chat=? AND r.value=? AND t.question IS NOT NULL "
+                    "AND julianday(t.asked)>=julianday(?/1000.0,'unixepoch') LIMIT 1",
+                    (client, label, hooks.enrollment(pub), int(pub.control(sender.AUTO_WINDOW)))).fetchone():
+                return None
+    if not automatic:
+        state = request(origin, "chat-check", token, dict(project=project[0], workspace=workspace, version=version))
+        if state != dict(archive=1, version=version):
+            return None
+    return dict(client=client, thread=thread)
 
 
 def exchange(pub, host, account, project, origin, selection, *, automatic=None):
@@ -394,7 +433,7 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
     require(asked <= answered)
     for body in (question, answer):
         require(not re.search(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", body))
-    thread = _sha(encode(["thread-v1", workspace, chat]))[:32]
+    thread = thread_id(workspace, chat)
     item = _sha(encode(["exchange-v1", workspace, thread, seq, asked]))
     payload = dict(workspace=workspace, project=alias, thread=thread, item=item, client=client,
                    asked=asked, answered=answered, question=question, answer=answer)
@@ -473,9 +512,11 @@ def deliver_exchange(project, account, origin, token, version):
         result = request(origin, "chat", token, dict(data, version=version), checked)
         checked()
         require(result == {"item": data["item"], "digest": expected})
+        import conversation_hooks as hooks
         with pub.db:
             pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)", [
                 ("archive/v1/receipt/" + data["item"], expected),
+                ("archive/v1/thread/" + data["thread"], hooks.enrollment(pub)),
                 ("archive/v1/last", data["item"]), (sender.CHAT_GRANT, "")])
         return "verified"
 

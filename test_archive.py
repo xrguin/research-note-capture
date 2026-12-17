@@ -74,6 +74,10 @@ class Archive(unittest.TestCase):
         if action=="auto-check":
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
             return dict(version=data["version"],since=self.since)
+        if action == "upload":
+            before()
+            self.summary = data
+            return dict(path=data["path"], sha=relay.blob_id(data["content"].encode()))
         if action == "attachment":
             before()
             bundle = {k:v for k,v in data.items() if k not in ("version","project")}
@@ -197,6 +201,47 @@ class Archive(unittest.TestCase):
         with patch.object(sys, "stdin", Terminal(typed+"\n")), patch.object(sys, "stdout", out):
             relay.automatic_consent(self.root,mode)
         return json.loads(out.getvalue()) if mode=="status" else out.getvalue()
+
+    def note(self, client="claude"):
+        self.env["CLAUDE_CODE_SESSION_ID"]="fictional-chat-id"
+        self.python(fixtures.fixtures.NOTE, "question", "--auto-chat", client,
+                    payload=dict(title="Fictional bridge", question="Which materials?", idea="Try two.",
+                                 finding="Open.", next="Compare.", source="Private memo",
+                                 url="https://example.invalid/local"))
+
+    def test_summary_links_only_the_matching_consented_client_outside_github(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.pair()
+        self.note()
+        result = self.tick(1400)
+        self.assertEqual(result["verified"], 1)
+        self.assertEqual(result["auto_verified"], 1)
+        markdown, = self.items.values()
+        thread = markdown.split()[3]
+        self.assertEqual(self.summary["source"], dict(client="claude", thread=thread))
+        self.assertNotIn(thread, self.summary["content"])
+        self.assertNotIn("fictional-chat-id", str(self.summary))
+        self.assertNotIn("claude-", str(self.summary))
+        self.assertNotIn("Why repeat?", self.summary["content"])
+
+    def test_unshared_session_cannot_create_a_summary_link(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.emit("claude", fixtures.ASK, "Why repeat?", session="other-fictional-id")
+        self.note()
+        self.assertEqual(self.tick(1400)["verified"], 1)
+        self.assertNotIn("source", self.summary)
+
+    def test_manual_receipt_allows_only_its_thread(self):
+        self.archive = 1
+        self.pair()
+        self.review()
+        self.tick(1000)
+        self.note()
+        self.assertEqual(self.tick(1400)["verified"], 1)
+        markdown, = self.items.values()
+        self.assertEqual(self.summary["source"]["thread"], markdown.split()[3])
 
     def test_auto_two_clients_no_backfill_and_loss(self):
         self.pair("Before consent")

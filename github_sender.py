@@ -266,7 +266,7 @@ def change(pub, host, prefix, baseline, slot, rev, discussion, standard_only=Fal
     return key, f"incoming/v1/{account}/{alias}/{origin}/{ref}.json", raw, [number, signature, blob_id(raw)]
 
 
-def process(account, row, inbox, *, standard_only=False):
+def process(account, row, inbox, *, standard_only=False, source_for=None):
     alias, folder, label, origin, encoded, discussion = row
     prefix = account, alias, origin
     baseline = json.loads(encoded)
@@ -313,7 +313,14 @@ def process(account, row, inbox, *, standard_only=False):
                 pub.set_control(key, encode(mark + ["pending"]))
 
             try:
-                if inbox.deliver(path, raw, guard, before_create) != mark[2]:
+                # The optional relay envelope never changes the GitHub bytes or their receipt.
+                options = {}
+                if source_for and not standard_only and discussion and slot not in baseline:
+                    if "question" in json.loads(raw).get("fields", {}):
+                        source = source_for(pub, slot, rev)
+                        if source:
+                            options["source"] = source
+                if inbox.deliver(path, raw, guard, before_create, **options) != mark[2]:
                     raise DeliveryError("Unconfirmed transfer")
                 guard()
                 pub.set_control(key, encode(mark + ["verified"]))

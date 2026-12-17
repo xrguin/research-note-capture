@@ -97,6 +97,12 @@ Refresh the dashboard. The plain command above links metadata only. New routes c
 
 This command does not install or start a timer. Check the existing user timer and the shared checkout path separately. If the sender is absent, report that automatic delivery is inactive. The host receiver requires separate enrollment for structured notes.
 
+## Reading linked conversations
+
+The dashboard can open a conversation across dates, search shared text by client and day, and download a private HTML copy. A download remains readable even if sharing is stopped later.
+
+For new detailed summary revisions attributed to an eligible hook session, the HTTPS relay envelope can carry the client and a workspace-specific opaque thread ID. This requires synchronized automatic sharing or a previously verified individual exchange for that thread. The relay keeps the association in private metadata and offers a link only when an exchange exists. GitHub receives the same summary JSON as before. No native session ID, local label or chat body is added. Older, basic and unattributed summaries may have no link. Dates alone never establish a match. Updating the shared checkout does not backfill or start sharing.
+
 ## Automatic conversation uploads
 
 Only use this option with informed permission for **all future eligible prompts and final answers** from the enabled clients in this folder. Administrators can read the exact text. There is no per-exchange approval in this mode. Filters cannot identify every secret. Do not enter sensitive material. Local storage is plaintext. A private mark such as `[private]` suppresses the pair. Stop the hooks for private work. No tool messages, old transcripts or earlier local turns are imported.
