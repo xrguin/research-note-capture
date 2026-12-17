@@ -75,6 +75,10 @@ git -C "$HELPER" pull --ff-only origin main
 
 Only known, intact managed blocks can migrate. Stop on a conflict or edited helper. Keep surrounding project instructions and staged work intact. Compare the offline sender counts and registration before and after for an already registered project. Do not unregister, re-register, resume a pause, pair, sync settings or send. For mixed Claude Code and Codex projects include --claude on both preview and update when requested. It adds .claude/rules/project-monitor.md without changing CLAUDE.md. Existing conversations should reload the rules once. New primary agents should use --auto-chat claude or --auto-chat codex. Do not inspect session IDs. See [the two-chat check](README.md#two-conversations-in-one-project). Use only `--check` for a requested validation in an ongoing project.
 
+### Optional local conversation capture
+
+Use [native hooks](README.md#optional-native-hooks) only on explicit consent for plaintext recording of future questions and final replies in this research project. Approval for structured notes or sharing alone does not cover this. Preview first. Restrict to the selected client with `--hook-client` if appropriate. Preserve unrelated client settings. Leave hook trust to the user in each client. Never authorize a hook for them. Verify with `--hooks status` and report counts only. Do not print `--hooks latest` unless the user has asked to see that private content. Do not import prior conversation histories or share this database. Only the researcher may approve an individual exchange in a private terminal. Never automate an approval or use the review command to read conversation text. See [review one exchange](README.md#review-one-exchange). Use `--hooks disable` to stop local hook capture only.
+
 ## 5. Register projects only on request
 
 Capture and updates work offline without a sender. Use one shared checkout per local login. Register only the folders the user identified. Never scan for other projects. Use a distinct, non-sensitive project ID for each folder. The ID will appear in the private inbox path. Avoid real names.

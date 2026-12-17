@@ -43,11 +43,16 @@ def conversation_label(agent=None):
         if len(available) != 1:
             raise CaptureConflict("Missing or ambiguous session. Use --auto-chat claude or --auto-chat codex.")
         agent = available[0]
-    native = ids.get(agent)
-    if not native or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", native):
+    return session_label(STATE, agent, ids.get(agent))
+
+
+def session_label(state, agent, native):
+    """Give a native hook and the corresponding structured notes the same local label."""
+    if (agent not in ("claude", "codex") or not isinstance(native, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", native)):
         raise CaptureConflict("Agent session ID unavailable. Check this client's shell support.")
     # Never propagate the native ID to the note, helper output or any sender field.
-    scope = json.dumps(["local-chat-v1", str(STATE), agent, native]).encode()
+    scope = json.dumps(["local-chat-v1", str(state), agent, native]).encode()
     return agent + "-" + hashlib.sha256(scope).hexdigest()[:16]
 
 

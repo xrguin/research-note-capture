@@ -2,6 +2,8 @@
 
 Capture the questions a researcher asked, ideas they discussed, unresolved issues and next steps, even before there is a result. Each project has private local notes. One optional sender serves the projects registered under a computer login. Installation starts no timers or transfers.
 
+For automatic local copies of future prompts and final replies, see [optional native hooks](#optional-native-hooks). These are off by default and require separate approval.
+
 **Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
 
 **Already paired and verified one upload?** If this login has one registered project, [enable the optional five-minute timer](#optional-five-minute-desktop-timer) in one step. Leave the research project and existing chats open.
@@ -45,6 +47,48 @@ The same Python command works wherever the agent can read the project rule and r
 For Claude Code, add `--claude` to the installer preview and install commands or the update preview and update commands. This creates a small project rule at `.claude/rules/project-monitor.md` without editing any CLAUDE.md files. Existing customized rules are never replaced. It points to the managed block in the active AGENTS file. When both files load, apply the rule once. Antigravity users should check their workspace instructions and use a distinct manual label.
 
 **Verify before relying on capture.** In a fresh session ask the agent which file contains the local capture rule and how it handles a question without a result. Ask it to run only the local status check. Try the [fictional question](#optional-zip-installation) in a disposable, unregistered project. Confirm the note reference and test a follow-up using that reference. The Python workflow was tested on Linux. Live Claude Code and Antigravity sessions have not been tested. Agent execution policies can prevent a save. Choose one agent to record each investigation.
+
+## Optional native hooks
+
+The [Codex hooks](https://developers.openai.com/codex/hooks/) and [Claude Code hooks](https://code.claude.com/docs/en/hooks) can run a short Python command on each submitted prompt and final reply. Only enable this on a trusted private machine with consent for **plaintext recording** in this project. Even ordinary turns can contain pasted material. The hooks do not retrieve old chats, watch other folders, collect intermediate messages, read attachments or call a model. Sharing an individual exchange needs a separate [review](#review-one-exchange) on this computer and an administrator-enabled archive. Structured note drafting and sharing continue independently.
+
+From the exact root of an installed research project, use the same trusted interpreter and a stable path to this installer. For older installations, preview and complete [the update](#update) first. The hook requires the updated recording pause guard. To configure just one client add `--hook-client claude` or `--hook-client codex` to each command. Leaving the option out selects both.
+
+```sh
+python3 -I -B ~/research-note-capture/install_capture.py --hooks preview
+python3 -I -B ~/research-note-capture/install_capture.py --hooks enable
+```
+
+Review the preview before enabling. This adds two project settings in each selected client, `UserPromptSubmit` and `Stop`. Existing unrelated groups are preserved. The files are `.claude/settings.local.json` and `.codex/hooks.json`. In a Git repository the installer checks for tracked files, adds missing settings exclusions to the local `.git/info/exclude` and leaves those exclusions in place on disable. Keep the helper at its reviewed location. A change of interpreter or installer path needs a fresh enable and client review. No global hook settings change.
+
+Review these exact commands in each client, using `/hooks` or **Settings → Hooks** where available. Start a fresh local chat at the project root. Test with an innocuous question in a disposable, unregistered folder. Then check counts.
+
+```sh
+python3 -I -B ~/research-note-capture/install_capture.py --hooks status
+```
+
+`configured` checks the local settings and consent record. Only increased counts confirm a real client sent events. In a private terminal, `--hooks latest --hook-client claude` or `--hooks latest --hook-client codex` prints the latest complete pair **including its text**. Do not paste the result into logs or another chat. The owner-only database is `.project-monitor/conversations.sqlite`. It is separate from all notes, digests and transfer queues. The hook only accepts the exact configured project root. Other working directories, worktrees, cloud sessions, policy overrides, missing payload fields and timeouts can cause gaps. Codex uses a turn ID. Claude pairs a final answer with the latest open prompt in its session, so interruptions and overlapping prompts in one session may cause incomplete or ambiguous pairs.
+
+For private work disable hooks before submitting text. The hook also suppresses common credential patterns and prompts marked `[private]`, but filtering cannot detect every secret. Avoid submitting secrets. Oversize input is skipped. To stop future hook capture use the following command.
+
+```sh
+python3 -I -B ~/research-note-capture/install_capture.py --hooks disable
+```
+
+This preserves existing local history. A recording [pause](#pause-and-resume) also blocks new hook records. Stopping sharing alone keeps local recording on. Ordinary structured notes, summaries and GitHub transfers never include these records. A separate, expressly approved conversation transfer is described below.
+
+## Review one exchange
+
+This optional feature sends **one explicitly approved prompt and reply** to a separate private archive on the paired HTTPS relay. Administrators with archive access can read it. The feature is independent of notes and disabled by default. Keep it off unless all participants approve. Do not use a public terminal or run the review through a coding agent, screen recorder or logging wrapper.
+
+Use a trusted local interactive terminal in the installed project. The helper must already be paired, registered for discussion and recording through the selected native hooks. Only complete pairs captured after registration with matching consent are eligible. There is no automatic export of chat history. A first pilot should use only a disposable fictional project.
+
+- `python3 -I -B ~/research-note-capture/install_capture.py --archive-exchange status` shows whether an exchange is queued and whether any exchange was previously verified. Compare `verified_count` before and after each approval. It counts distinct local delivery receipts, even if the viewer is subsequently closed. This command reads no chat text.
+- In your own private terminal at the project root, use `python3 -I -B ~/research-note-capture/install_capture.py --archive-exchange claude` or replace `claude` with `codex` to review the most recently answered exchange from that client. Check the exact text each time. Wait for verification of the first before approving the second. If you continue chatting, the latest exchange may change.
+- `python3 -I -B ~/research-note-capture/install_capture.py --archive-exchange latest` previews the newest complete pair privately, with the destination, project and exact fields. To select an individual exchange by local sequence number replace `latest` with that number. Never share secrets or private pasted material. Press Enter to cancel. Only typing `SHARE` at this prompt queues that reviewed exchange. No network request is made by the review command.
+- `python3 -I -B ~/research-note-capture/install_capture.py --archive-exchange cancel` cancels the local approval. It cannot recall a request that has already left the computer.
+
+With an existing approved sender, the next due pass checks the current project policy and the separate archive switch. An off switch leaves a reviewed item waiting locally. A later switch-on may transmit it. To prevent that, cancel locally. Approval binds the destination, enrollment and exact content. A local stop or disabling the hooks clears the queue. Pausing invalidates outstanding approval. Cancel and review again after resuming. The transfer limit is 64 KiB of formatted Markdown and 96 KiB of request data. Oversize text is refused without truncation. A verified receipt covers remote storage, not whether a person read the exchange. Closing the web archive retains prior files.
 
 ## Two conversations in one project
 
@@ -256,6 +300,8 @@ To maintain the helper, edit the source files here in a **separate checkout**. R
 ```sh
 python3 -I -B build.py
 python3 -I -B test_capture_install.py -v
+python3 -I -B test_conversation_hooks.py -v
+python3 -I -B test_archive.py -v
 python3 -I -B test_sender.py -v
 ```
 

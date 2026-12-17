@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 FILES = ("codex_note.py", "single_user.py", "DRAFTING_RULE.md", "labpilot/__init__.py",
          "labpilot/engine.py", "labpilot/notes.py", "labpilot/render.py", "labpilot/localgit.py")
-SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py")
+SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py", "conversation_hooks.py")
 FOLDER = ".project-monitor"
 MANIFEST = "installed-sha256.json"
 SOURCE = None if Path(__file__).name == "__main__.py" else Path(__file__).resolve().parent
@@ -252,6 +252,18 @@ def run(args):
     from labpilot.localgit import offline_only
     if not (args.send or relay):
         sys.addaudithook(offline_only)
+    if args.archive_exchange is not None:
+        import relay_sender
+        return relay_sender.review_exchange(root, args.archive_exchange)
+    if args.hooks or args.receive_hook:
+        import conversation_hooks
+        if args.receive_hook:
+            return conversation_hooks.receive(root, *args.receive_hook)
+        if args.hooks in ("preview", "enable"):
+            name = "labpilot/engine.py"
+            if conversation_hooks.regular(root / FOLDER / name).read_bytes() != payload()[name]:
+                raise SystemExit("Review --preview-update and update the installed pause guard first.")
+        return conversation_hooks.manage(root, args.hooks, args.hook_client, replace_checked)
     if global_action or args.unregister_sender or args.register_sender is not None or args.sharing:
         import github_sender
     if global_action:
@@ -366,6 +378,12 @@ if __name__ == "__main__":
     mode.add_argument("--install", action="store_true", help="apply the setup in this project")
     mode.add_argument("--preview-update", action="store_true", help="check the update and list affected files")
     mode.add_argument("--update", action="store_true", help="update intact helper files and the managed rule")
+    mode.add_argument("--hooks", choices=("preview", "enable", "status", "latest", "disable"),
+                      help="manage optional, project-local recording of submitted prompts and replies")
+    mode.add_argument("--receive-hook", nargs=2, help=argparse.SUPPRESS)
+    mode.add_argument("--archive-exchange", metavar="claude|codex|latest|NUMBER|status|cancel",
+                      help="privately review one hook exchange for a future delivery, or check/cancel it")
+    parser.add_argument("--hook-client", choices=("claude", "codex"), help="limit --hooks to one client")
     mode.add_argument("--sender-status", action="store_true", help="offline counts across all registered projects")
     mode.add_argument("--stop-sharing", dest="sharing", action="store_const", const="stop",
                       help="stop this folder's uploads locally, keeping capture and registration")
@@ -387,6 +405,11 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
     parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
+    if args.hook_client and not args.hooks:
+        parser.error("--hook-client requires --hooks")
+    if (args.hooks or args.receive_hook or args.archive_exchange is not None) and (args.claude or args.project is not None or
+            args.register_sender is not None or args.include_discussion or args.include_pending):
+        parser.error("Hook commands are standalone")
     if args.sharing and (args.register_sender is not None or args.project is not None or
                          args.claude or args.include_discussion):
         parser.error("Use sharing controls alone in the registered project root")
@@ -411,6 +434,13 @@ if __name__ == "__main__":
     except ZoneInfoNotFoundError:
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        if args.archive_exchange is not None:
+            parser.exit(1, "Archive review stopped. Check local consent, pairing, pending work and selection.\n")
+        if args.receive_hook:
+            parser.exit(1, "Local capture skipped. Check project hook status.\n")
+        if args.hooks:
+            parser.exit(1, "Hook setup or access stopped. Check the installation, recording state, "
+                        "local Git exclusions and native hook settings.\n")
         if args.sharing:
             parser.exit(1, "Sharing state unconfirmed. Check this folder's registration and workspace. "
                         "If a send or save is in progress, retry after it finishes.\n")

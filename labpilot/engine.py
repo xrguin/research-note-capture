@@ -93,7 +93,12 @@ class Publisher:
             self.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (key, value))
 
     def pause(self, active=True):
-        self.set_control("paused", "yes" if active else "no")
+        # An answer after resume must never complete a prompt from before a pause.
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO controls VALUES ('paused',?)",
+                            ("yes" if active else "no",))
+            if active:
+                self.db.execute("INSERT OR REPLACE INTO controls VALUES ('pause-epoch',hex(randomblob(16)))")
 
     def exclude(self, day, key):
         self.set_control(notes.day_key(day) + "/" + notes.slug(key), "excluded")
