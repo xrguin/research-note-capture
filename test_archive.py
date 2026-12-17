@@ -75,7 +75,10 @@ class Archive(unittest.TestCase):
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
             return dict(version=data["version"],since=self.since)
         if action == "history-check":
-            self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
+            expected = dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"])
+            if getattr(self, "admin_history", False):
+                expected["admin_history"] = True
+            self.assertEqual(data, expected)
             return self.job or {"job": None}
         if action == "history-progress":
             self.assertEqual(data["job"],self.job["job"])
@@ -216,10 +219,10 @@ class Archive(unittest.TestCase):
             relay.automatic_consent(self.root,mode)
         return json.loads(out.getvalue()) if mode=="status" else out.getvalue()
 
-    def note(self, client="claude"):
+    def note(self, client="claude", title="Fictional bridge"):
         self.env["CLAUDE_CODE_SESSION_ID"]="fictional-chat-id"
         self.python(fixtures.fixtures.NOTE, "question", "--auto-chat", client,
-                    payload=dict(title="Fictional bridge", question="Which materials?", idea="Try two.",
+                    payload=dict(title=title, question="Which materials?", idea="Try two.",
                                  finding="Open.", next="Compare.", source="Private memo",
                                  url="https://example.invalid/local"))
 
@@ -447,6 +450,50 @@ class Archive(unittest.TestCase):
             relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex",allow_history=True)
         self.assertTrue(self.auto()["history_allowed"])
 
+    def test_admin_history_requires_fresh_consent_and_preserves_legacy_owner_grants(self):
+        self.pair()
+        self.history_grant()
+        self.assertFalse(self.auto()["admin_history_allowed"])
+        self.job["job"] = "admin-" + "b"*32
+        # A mistaken response from the server cannot broaden a desktop grant.
+        self.assertTrue(self.tick(1000)["unconfirmed"])
+        self.assertNotIn("history-chat", self.requests)
+        with patch.object(sys, "stdout", Terminal()):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex")
+        self.assertFalse(self.auto()["admin_history_allowed"])
+        with patch.object(sys, "stdout", Terminal()):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex",allow_admin_history=True)
+        self.admin_history = True
+        self.assertTrue(self.auto()["admin_history_allowed"])
+        self.assertTrue(self.auto()["history_allowed"])
+        self.assertEqual(self.tick(1300)["history"]["verified"], 1)
+        self.job = dict(job="a"*32,start=0,cutoff=4102444800000)
+        self.assertEqual(self.tick(1600)["history"]["existing"], 1)
+        self.history_grant()
+        self.assertFalse(self.auto()["admin_history_allowed"])
+        self.admin_history = False
+        self.assertEqual(self.tick(1900)["history"]["existing"], 1)
+        self.auto("disable")
+        self.assertFalse(self.auto()["history_allowed"])
+
+    def test_admin_history_rechecks_the_grant_before_sending(self):
+        self.pair()
+        with patch.object(sys, "stdout", Terminal()):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex",allow_admin_history=True)
+        self.admin_history = True
+        self.job = dict(job="admin-"+"c"*32,start=0,cutoff=4102444800000)
+        def cancel(url,action,token,data,before=None):
+            response = self.endpoint(url,action,token,data,before)
+            if action == "history-check":
+                self.job = None
+            return response
+        with patch.object(relay,"request",side_effect=cancel):
+            self.assertTrue(self.tick(1000)["unconfirmed"])
+        self.assertFalse(self.items)
+        self.assertNotIn("history-chat",self.requests)
+        self.python(fixtures.SOURCE,"--stop-sharing")
+        self.assertFalse(self.auto()["admin_history_allowed"])
+
     def test_history_pages_restart_duplicate_receipts_and_ineligible_pairs(self):
         for _ in range(6):
             self.pair()
@@ -524,6 +571,33 @@ class Archive(unittest.TestCase):
             self.assertTrue(self.tick(1300)["unconfirmed"])
         self.assertFalse(self.items)
         self.assertNotIn("history-chat",self.requests)
+
+    def test_dashboard_can_choose_detail_later_without_turning_on_chat_uploads(self):
+        self.policy.update(minutes=60, detail=0)
+        self.since=0
+        out=Terminal()
+        with patch.object(sys,"stdout",out):
+            relay.follow_chat_settings(self.root,"https://relay.invalid","Bridges","claude,codex",allow_history=True)
+        self.assertFalse(json.loads(out.getvalue())["synchronized"])
+        self.pair()
+        self.note()
+        self.assertEqual(self.tick(1000)["verified"],1)
+        self.assertEqual(set(json.loads(self.summary["content"])["fields"]),set(sender.FIELDS))
+        self.assertNotIn("auto-check",self.requests)
+        self.assertFalse(self.items)
+        initial_path=self.summary["path"]
+        self.policy.update(version=2, detail=1)
+        self.note(title="Fictional tower")
+        result=self.tick(4600)
+        self.assertEqual(result["verified"],1,result)
+        self.assertNotEqual(self.summary["path"],initial_path)
+        self.assertEqual(self.requests.count("upload"),2)
+        fields=json.loads(self.summary["content"])["fields"]
+        self.assertEqual(fields["question"],"Which materials?")
+        self.assertEqual(fields["idea"],"Try two.")
+        self.assertNotIn("source",self.summary)
+        self.assertFalse(self.items)
+        self.assertFalse(self.auto()["synchronized"])
 
     def test_setup_grant_syncs_only_the_pinned_folder_and_follows_web_without_backfill(self):
         def setup():

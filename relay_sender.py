@@ -575,8 +575,9 @@ def automatic_consent(root, choice):
                             pending, = history.execute("SELECT count(*) FROM controls WHERE key GLOB ?",
                                                       ("auto-pending/"+stamp+"/*",)).fetchone()
                     count, = pub.db.execute("SELECT count(*) FROM controls WHERE key GLOB 'archive/v2/receipt/*'").fetchone()
+                    access = history_access(pub) if armed else None
                     print(json.dumps(dict(project=project[0], consent=armed, synchronized=bool(stamp),
-                                          history_allowed=armed and pub.control(HISTORY_PERMISSION) == _sha(pub.control(sender.AUTO_GRANT)),
+                                          history_allowed=bool(access), admin_history_allowed=access == "admins",
                                           pending=pending, verified_count=count)))
                     return
                 require(sys.stdin.isatty() and sys.stdout.isatty() and not pub.control(sender.CHAT_GRANT))
@@ -632,30 +633,46 @@ HISTORY_PERMISSION = "archive/history/permission"
 HISTORY_PROGRESS = "archive/history/progress"
 
 
+def history_access(pub):
+    """An untagged grant predates administrator requests and stays owner-only."""
+    grant = pub.control(sender.AUTO_GRANT)
+    permission = pub.control(HISTORY_PERMISSION)
+    if grant and permission:
+        digest = _sha(grant)
+        if permission == digest:
+            return "owner"
+        if permission == "admins/" + digest:
+            return "admins"
+    return None
+
+
 def deliver_history(project, account, origin, token, version):
-    """Process one bounded page of an owner request. Never inspect native app logs."""
+    """Process one bounded page of an authorized history request. Never inspect native app logs."""
     import conversation_hooks as hooks
     root = Path(project[1])
     scope = dict(project=project[0], workspace=project[3], version=version)
     with sender.workspace(root / sender.STATE) as (pub, host):
         grant = pub.control(sender.AUTO_GRANT)
-        if not grant or pub.control(HISTORY_PERMISSION) != _sha(grant):
+        access = history_access(pub)
+        if not access:
             return None
+        check_scope = dict(scope, admin_history=True) if access == "admins" else scope
         stamp = hooks.automatic_stamp(pub)
 
         def ready():
             identity, clients = auto_identity(pub, host, account, project, origin)
             require(grant.startswith(identity + "/") and pub.control(sender.AUTO_GRANT) == grant and
-                    pub.control(HISTORY_PERMISSION) == _sha(grant) and stamp and
+                    history_access(pub) == access and stamp and
                     hooks.automatic_stamp(pub) == stamp and not pub.control(sender.CHAT_GRANT))
             return clients
 
         clients = ready()
-        job = request(origin, "history-check", token, scope)
+        job = request(origin, "history-check", token, check_scope)
         if job == {"job": None}:
             return None
         require(set(job) == {"job", "start", "cutoff"} and isinstance(job["job"], str) and
-                re.fullmatch("[a-f0-9]{32}", job["job"]) and type(job["start"]) is int and
+                re.fullmatch(r"(?:admin-)?[a-f0-9]{32}", job["job"]) and
+                (access == "admins" or not job["job"].startswith("admin-")) and type(job["start"]) is int and
                 type(job["cutoff"]) is int and 0 <= job["start"] < job["cutoff"] < 253402300799999 and
                 job["start"] in (0, job["cutoff"] - 604800000))
         key = hooks.fingerprint(job, stamp, scope)
@@ -697,7 +714,7 @@ def deliver_history(project, account, origin, token, version):
                     require(seen == expected)
                     progress["existing"] += 1
                 else:
-                    require(request(origin, "history-check", token, scope) == job)
+                    require(request(origin, "history-check", token, check_scope) == job)
                     def recheck():
                         require(checked()[0] == approval)
                     result = request(origin, "history-chat", token, dict(data, version=version, job=job["job"]), recheck)
@@ -808,9 +825,10 @@ def connect_project(root, origin, *, join_timer=False):
               "No notes or conversations sent. Refresh the dashboard.")
 
 
-def follow_chat_settings(root, origin, alias, clients, *, allow_history=False):
+def follow_chat_settings(root, origin, alias, clients, *, allow_history=False, allow_admin_history=False):
     """Explicit per-folder Setup grant. Sync only this policy. No enrollment, send or timer."""
     validate(origin)
+    require(not (allow_history and allow_admin_history))
     require(clients in ("claude", "codex", "claude,codex"))
     with sender.registry() as db:
         require(db is not None)
@@ -841,9 +859,10 @@ def follow_chat_settings(root, origin, alias, clients, *, allow_history=False):
             with pub.db:
                 pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
                                    [(sender.AUTO_GRANT, grant), (sender.AUTO_WINDOW, str(since) if since else "")])
-                if allow_history or fresh:
-                    pub.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)",
-                                   (HISTORY_PERMISSION, _sha(grant) if allow_history else ""))
+                if allow_history or allow_admin_history or fresh:
+                    permission = "admins/" + _sha(grant) if allow_admin_history else _sha(grant) if allow_history else ""
+                    pub.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (HISTORY_PERMISSION, permission))
+            access = history_access(pub)
             print(json.dumps(dict(project=alias, clients=installed, consent=True,
-                                  history_allowed=pub.control(HISTORY_PERMISSION) == _sha(grant),
+                                  history_allowed=bool(access), admin_history_allowed=access == "admins",
                                   synchronized=bool(since), version=version)))
