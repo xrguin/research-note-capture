@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -29,6 +30,25 @@ OPEN = {"method": "No test yet.", "evidence": "No observations yet.",
 
 class CaptureConflict(ValueError):
     """Only fixed messages without note contents are safe to display."""
+
+
+def conversation_label(agent=None):
+    """Use only process-provided IDs. Missing or ambiguous IDs cannot establish ownership."""
+    ids = {"claude": os.environ.get("CLAUDE_CODE_SESSION_ID"),
+           "codex": os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")}
+    if agent in (None, "detect"):
+        available = [name for name, value in ids.items() if value]
+        if not available and agent is None:
+            return None  # Backwards-compatible CLI use outside an agent.
+        if len(available) != 1:
+            raise CaptureConflict("Missing or ambiguous session. Use --auto-chat claude or --auto-chat codex.")
+        agent = available[0]
+    native = ids.get(agent)
+    if not native or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", native):
+        raise CaptureConflict("Agent session ID unavailable. Check this client's shell support.")
+    # Never propagate the native ID to the note, helper output or any sender field.
+    scope = json.dumps(["local-chat-v1", str(STATE), agent, native]).encode()
+    return agent + "-" + hashlib.sha256(scope).hexdigest()[:16]
 
 
 def _chat(value):
@@ -209,7 +229,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("init", "status", *EVENTS))
     parser.add_argument("--update", metavar="DATE/ID/rN")
-    parser.add_argument("--chat", help="local non-sensitive conversation label, e.g. pipeline")
+    labels = parser.add_mutually_exclusive_group()
+    labels.add_argument("--chat", help="manual label for continuing older investigations")
+    labels.add_argument("--auto-chat", choices=("detect", "claude", "codex"),
+                        help="require a local session label for status or a capture")
     parser.add_argument("--check", action="store_true", help="validate a proposed note without saving")
     parser.add_argument("--summary", action="store_true", help="show local capture counts with status")
     args = parser.parse_args()
@@ -217,9 +240,17 @@ def main():
         parser.error("Use --update, --chat and --check only with a milestone")
     if args.summary and args.action != "status":
         parser.error("Use --summary only with status")
+    if args.auto_chat and (args.action == "init" or args.summary):
+        parser.error("Use --auto-chat with a milestone or plain status")
     try:
         init = ("Researcher", "Project-monitor") if args.action == "init" else None
         # Never wait for a writer's stdin while holding the exclusive lock.
+        chat = args.chat
+        if args.action in EVENTS or args.auto_chat:
+            if chat is None:
+                chat = conversation_label(args.auto_chat)
+            elif re.fullmatch(r"(?:claude|codex)-[0-9a-f]{16}", chat):
+                raise CaptureConflict("Use --auto-chat for an automatic label, never copy one.")
         if args.action in EVENTS:
             stream = io.BytesIO(sys.stdin.buffer.read(notes.MAX_BYTES + 1))
         with workspace(STATE, initialize=init, lock_timeout=0 if init else LOCK_WAIT) as (pub, host):
@@ -227,10 +258,15 @@ def main():
                 pub.set_control(ENROLLMENT, "enabled")
             if args.action in ("init", "status"):
                 _ready(pub, host)
-                print(json.dumps(summary(pub), sort_keys=True) if args.summary else "Ready for offline notes")
+                if args.summary:
+                    print(json.dumps(summary(pub), sort_keys=True))
+                elif args.auto_chat:
+                    print("Ready for offline notes. Local label:", chat)
+                else:
+                    print("Ready for offline notes")
             else:
                 print(capture(pub, host, args.action, args.update, stream, _now(),
-                              chat=args.chat, check=args.check))
+                              chat=chat, check=args.check))
     except WorkspaceBusy:
         parser.exit(2, "Workspace busy. Nothing saved. Retry the same request after the other writer finishes.\n")
     except CaptureConflict as exc:

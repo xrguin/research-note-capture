@@ -40,19 +40,31 @@ The same Python command works wherever the agent can read the project rule and r
 | [Claude Code](https://code.claude.com/docs/en/memory) | Check `/context all`. Claude may skip `AGENTS.md` when Claude-specific instructions exist, depending on version and settings. If needed, review the file first and import it with `@AGENTS.md` on its own line in the adjacent `CLAUDE.md`, or use the narrow rule below. |
 | [Google Antigravity](https://antigravity.google/docs/rules/) | Open the individual research folder as the workspace. Check the loaded rules in Customizations. Antigravity supports `AGENTS.md` and `GEMINI.md` at the workspace root. |
 
-For Claude Code and Antigravity, do not rely on `AGENTS.override.md` loading automatically. Older installs may also name Codex explicitly. The installer leaves `CLAUDE.md` and `GEMINI.md` alone, and updates preserve project instructions. When needed and approved, add this rule once to a project instruction file the active agent actually loads. Preserve all existing text and avoid duplicate rules.
-
-> Only the primary research agent in this project should record a meaningful new question, explanation, discussion, technical decision or correction. Include pipeline work. Use only this turn and a stable local --chat label. Follow .project-monitor/DRAFTING_RULE.md from the project root before saving. Reuse this chat's latest reference for follow-ups. Skip read-only, diagnostic-only, routine, private, excluded or delegated work and skip logging if paused or unavailable. Never read other chats, transfer notes, resume capture or run a background job.
+For Claude Code, add `--claude` to the installer preview and install commands or the update preview and update commands. This creates a small project rule at `.claude/rules/project-monitor.md` without editing any CLAUDE.md files. Existing customized rules are never replaced. It points to the managed block in the active AGENTS file. When both files load, apply the rule once. Antigravity users should check their workspace instructions and use a distinct manual label.
 
 **Verify before relying on capture.** In a fresh session ask the agent which file contains the local capture rule and how it handles a question without a result. Ask it to run only the local status check. Try the [fictional question](#optional-zip-installation) in a disposable, unregistered project. Confirm the note reference and test a follow-up using that reference. The Python workflow was tested on Linux. Live Claude Code and Antigravity sessions have not been tested. Agent execution policies can prevent a save. Choose one agent to record each investigation.
 
 ## Two conversations in one project
 
-Update once per folder. In each open conversation, ask the primary agent to reread the active managed rule and `.project-monitor/DRAFTING_RULE.md`. Use a different short, non-sensitive label in each. For example, send the following to the pipeline chat and substitute `research` for the science chat.
+Update once per folder. For a mixed Codex and Claude Code project run the following from the research root using the updated shared checkout. Review the preview before applying.
 
-> Reread this project's Local research notes block and .project-monitor/DRAFTING_RULE.md now. Use --chat pipeline for future substantive turns in this conversation. Retain only this chat's own latest references for follow-ups. Do not record this setup turn, backfill, send, pair or schedule anything. Confirm the label and how you would record a technical explanation.
+```sh
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --preview-update --claude
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --update --claude
+```
 
-The agent checks each turn. There is no monitor of chat histories or file changes. Give a fork a different label for new investigations and keep follow-ups with their original writer. A label describes a topic chosen by the agent or researcher. It cannot authenticate who is typing. For old unlabeled investigations, use the correct current reference. The next substantive, labeled revision starts attribution without claiming prior work. Legacy callers can still create unlabeled notes. Once a note has a label, updates must supply that label. Labels remain in local SQLite controls and never enter notes, digests or sender messages.
+New conversations in this folder should load the capture rule without a setup prompt. Ask already open conversations to reload it once. The primary agent records meaningful turns through its own shell. No background process watches chat histories or files. Managed policies, missing rules, unavailable session IDs and denied shell operations can prevent capture.
+
+For a read-only check run one command **inside the corresponding agent's shell**. A normal terminal may lack a session ID.
+
+```sh
+python3 -I -B .project-monitor/codex_note.py status --auto-chat claude
+python3 -I -B .project-monitor/codex_note.py status --auto-chat codex
+```
+
+The helper uses `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` (falling back to `CODEX_SESSION_ID`). It hashes the agent, installation path and session ID into a short local label. The identifier itself is never written by the helper. An automatic label stays local and does not authenticate a person. A new ID gives a distinct label. A resumed session with the same ID retains its label. A fork must not edit its parent's investigation. If both clients' IDs are present, use the explicit client flag. Missing or invalid IDs with a required client stop the operation. Outside agent sessions, an unflagged command can still create an unlabeled note for backwards compatibility.
+
+Use `--chat LABEL` only to continue a previously manual investigation or for a client without native session support. Do not copy automatic labels. Existing unlabeled investigations are attributed only from the next substantive labeled revision. After the update, check one genuine milestone in each fresh chat, then ensure that the next follow-up in each increments only its own revision.
 
 To see counts without printing any research text, run this from the project root.
 
@@ -68,7 +80,7 @@ python3 -I -B .project-monitor/codex_note.py question --check --chat pipeline <<
 JSON
 ```
 
-Expect **Valid draft. Nothing saved.** Recheck counts afterwards. Keep all fictional writes in disposable projects. For a real follow-up the agent can send only the new point in `idea` using `discussion --chat pipeline --update DATE/ID/rN`. This preserves earlier discussion and the question. A repeated last point causes no extra revision. An overlong update is rejected without truncation.
+Expect **Valid draft. Nothing saved.** Recheck counts afterwards. Keep all fictional writes in disposable projects. For a real follow-up the agent can send only the new point in `idea` using `discussion --auto-chat codex --update DATE/ID/rN`. This preserves earlier discussion and the question. A repeated last point causes no extra revision. An overlong update is rejected without truncation.
 
 Writers wait up to five seconds for the workspace. A busy timeout happens before writing. Retry the same request once after the other writer finishes. Stop on a stale reference, different label or uncertain save. Review the current revision with its original writer. Two matching titles and questions on the same date identify one investigation across chats. Never evade a conflict by changing a title. An instruction cannot guarantee that an agent notices every milestone.
 
@@ -238,6 +250,14 @@ python3 -I -B test_sender.py -v
 The builder includes only the files listed in `install_capture.py` and the installer itself. The tests use temporary folders and fictional records. Keep real project data out of this repository.
 
 ## HTTPS delivery
+
+Pairing is a separate, explicit operation on the research computer. It requires Linux Secret Service, an unlocked keyring and Python access to gi.repository.Secret. For first pairing with an operator who accepts request fingerprints, run this in your own interactive terminal after checking the exact approved HTTPS origin and local sender.
+
+```sh
+python3 -I -B "$HOME/research-note-capture/install_capture.py" --pair-relay "$RELAY_ORIGIN"
+```
+
+Leave the terminal open. Give only the displayed request fingerprint to the verified operator for your previously registered sender. The one-time invitation stays in memory. After the operator confirms the matching fingerprint was registered, type PAIR in the same terminal. No notes are sent. For a lost enrollment reply, use the existing --enroll-relay command to verify the same origin. Never paste a secret or keyring item into chat.
 
 For a deployment with a trusted HTTPS relay, researchers need no GitHub account, repository access or private destination file. Use one shared helper and one pairing per local login. The operator must first approve the registered sender, project and workspace IDs. The shared sender cannot switch an already bound destination. Existing offline registration and capture need no new dependencies.
 

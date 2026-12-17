@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import ssl
+import sys
 import warnings
 import time
 from contextlib import suppress
@@ -102,18 +103,48 @@ def destination(origin, account):
     return ("relay-v1", validate(origin), account)
 
 
-def enroll(origin):
+def pair(origin):
+    """Desktop-initiated enrollment. Only a digest crosses the manual approval channel."""
+    validate(origin)
+    require(sys.stdin.isatty() and sys.stdout.isatty())
+    with sender.registry() as db:
+        require(db is not None and db.execute("SELECT 1 FROM projects LIMIT 1").fetchone())
+        account = sender.sender_id(db)
+        tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "destination" in tables:
+            require(db.execute("SELECT pin FROM destination").fetchall() in
+                    ([], [(encode(destination(origin, account)),)]))
+        if "relay" in tables:
+            require(db.execute("SELECT 1 FROM relay LIMIT 1").fetchone() is None)
+    # No database lock during the operator's review. Never print the invitation.
+    code = secrets.token_hex(24)
+    fingerprint = hashlib.sha256(code.encode("ascii")).hexdigest()
+    print("Relay:", origin, "Sender:", account)
+    print("Pairing request fingerprint:", fingerprint)
+    try:
+        answer = input("After the operator approves this fingerprint, type PAIR to continue: ")
+    except (EOFError, KeyboardInterrupt):
+        raise DeliveryError("Pairing cancelled") from None
+    require(answer == "PAIR")
+    enroll(origin, pairing=(account, code))
+
+
+def enroll(origin, *, pairing=None):
     """Bind only the registered login. A lost response can be checked without a second invitation."""
     validate(origin)
     with sender.registry() as db:
         require(db is not None and db.execute("SELECT 1 FROM projects LIMIT 1").fetchone())
         account = sender.sender_id(db)
+        if pairing:
+            require(account == pairing[0])
         pin = encode(destination(origin, account))
         db.execute("CREATE TABLE IF NOT EXISTS destination (id INTEGER PRIMARY KEY, pin TEXT NOT NULL)")
         require(db.execute("SELECT pin FROM destination").fetchall() in ([], [(pin,)]))
         db.execute("CREATE TABLE IF NOT EXISTS relay (id INTEGER PRIMARY KEY, origin TEXT NOT NULL, "
                    "fingerprint TEXT NOT NULL, confirmed INTEGER NOT NULL)")
         previous = db.execute("SELECT origin,fingerprint,confirmed FROM relay WHERE id=1").fetchone()
+        if pairing:
+            require(previous is None)
         if previous:
             require(previous[0] == origin)
             token = keyring(origin, account, previous[1])
@@ -123,7 +154,7 @@ def enroll(origin):
                 db.execute("UPDATE relay SET confirmed=1 WHERE id=1")
                 db.execute("INSERT OR IGNORE INTO destination VALUES (1,?)", (pin,))
                 return
-        code = prompt()
+        code = pairing[1] if pairing else prompt()
         token = secrets.token_hex(32)
         fingerprint = digest(token)
         require(keyring(origin, account, fingerprint, save=token) == token)

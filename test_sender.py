@@ -1,5 +1,6 @@
 """Fictional workspaces, temporary HOME, local Git and an in-memory GitHub API."""
 import base64
+import hashlib
 import io
 import json
 import os
@@ -93,6 +94,8 @@ class SenderTests(unittest.TestCase):
         home = patch.dict(os.environ, HOME=str(self.home))
         home.start()
         self.addCleanup(home.stop)
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            os.environ.pop(key, None)
         self.a, self.b = self.home / "Project A", self.home / "Project B"
         self.a.mkdir()
         self.b.mkdir()
@@ -206,6 +209,54 @@ class SenderTests(unittest.TestCase):
             sender.run(other)
         self.assertFalse(self.remote.calls)
 
+    def test_first_pairing_only_shows_fingerprint_and_never_sends_notes(self):
+        self.start()
+        origin = "https://example.invalid"
+        invitation, token = "d" * 48, "a" * 64
+        with sender.registry() as db:
+            sender_id = sender.sender_id(db)
+        output = io.StringIO()
+        with patch.object(sys, "stdout", output), patch.object(output, "isatty", return_value=True), \
+                patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(relay.secrets, "token_hex", side_effect=lambda n: {24:invitation, 32:token}[n]), \
+                patch.object(relay, "keyring", return_value=token) as vault, \
+                patch.object(relay, "request", return_value={"sender":sender_id}) as http, \
+                patch("builtins.input", side_effect=["no", "PAIR"]), \
+                patch.object(sys, "argv", [str(INSTALL), "--pair-relay", origin]):
+            with self.assertRaises(RuntimeError):
+                relay.pair(origin)
+            vault.assert_not_called()
+            http.assert_not_called()
+            runpy.run_path(str(INSTALL), run_name="__main__")
+            with self.assertRaises(RuntimeError):
+                relay.pair(origin)
+            http.assert_called_once_with(origin, "enroll", invitation,
+                                         {"sender":sender_id,"token_hash":relay.digest(token)})
+        self.assertIn(hashlib.sha256(invitation.encode()).hexdigest(), output.getvalue())
+        self.assertIn("No notes sent", output.getvalue())
+        dbbytes = (self.home / ".project-monitor-sender/registry.sqlite").read_bytes()
+        for secret in (invitation, token):
+            self.assertNotIn(secret, output.getvalue())
+            self.assertNotIn(secret.encode(), dbbytes)
+        self.assertEqual(sender.run()["Alpha"]["pending"], 1)
+
+    def test_pairing_refuses_noninteractive_or_changed_sender(self):
+        self.start()
+        origin = "https://example.invalid"
+        self.command(self.a, INSTALL, "--pair-relay", origin, fail=True)
+        def changed_sender(_):
+            with sender.registry() as db:
+                db.execute("UPDATE sender SET id=?", ("d" * 24,))
+            return "PAIR"
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True), patch("builtins.print"), \
+                patch("builtins.input", side_effect=changed_sender), \
+                patch.object(relay, "request") as http, patch.object(relay, "keyring") as vault:
+            with self.assertRaises(RuntimeError):
+                relay.pair(origin)
+            vault.assert_not_called()
+            http.assert_not_called()
+
     def test_relay_mock_checks_label_privacy_baseline_pause_and_interval(self):
         self.command(self.a, ZIP, "--install")
         ref = self.note(self.a)
@@ -213,9 +264,10 @@ class SenderTests(unittest.TestCase):
         helper = ".project-monitor/codex_note.py"
         self.command(self.a, helper, "correction", "--update", ref, "--chat", "research-local",
                      payload={"finding": "We need a second control."})
-        new = self.command(self.a, helper, "question", "--chat", "pipeline-local",
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "fictional-native-id"
+        new = self.command(self.a, helper, "question", "--auto-chat", "claude",
                            payload={**QUESTION, "title": "Fictional controls"}).split()[0]
-        self.command(self.a, helper, "discussion", "--chat", "pipeline-local", "--update", new,
+        self.command(self.a, helper, "discussion", "--auto-chat", "claude", "--update", new,
                      payload={"idea": "Hold width constant."})
         with sender.registry() as db:
             account = sender.sender_id(db)
@@ -226,7 +278,7 @@ class SenderTests(unittest.TestCase):
         device = "a" * 64
         def respond(method, route, body, headers):
             self.assertEqual(method, "POST")
-            self.assertNotRegex(body.decode(), "research-local|pipeline-local|Private memo")
+            self.assertNotRegex(body.decode(), "research-local|claude-|fictional-native-id|Private memo")
             self.assertEqual(headers["Authorization"], "Bearer " +
                              ("b" * 48 if route == "/v1/enroll" else device))
             calls.append(route)

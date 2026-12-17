@@ -40,7 +40,7 @@ background task, send messages or make network calls for logging.
 """
 EARLY_V1 = V1.replace("primary research agent", "primary Codex agent").replace(
     " Prioritize the question asked, ideas discussed and what remains open.\nFollow", " Follow")
-BLOCK = """<!-- project-monitor-capture-v2 -->
+V2 = """<!-- project-monitor-capture-v2 -->
 ## Local research notes
 
 Before finishing each substantive turn, the primary research agent checks for a new
@@ -56,6 +56,53 @@ Never search chats, initialize or resume capture, transfer notes, start backgrou
 contact services or invoke another model for logging.
 <!-- end-project-monitor-capture-v2 -->
 """
+BLOCK = """<!-- project-monitor-capture-v3 -->
+## Local research notes
+
+Before finishing each substantive turn, the primary research agent checks for a new
+question, explanation, alternative, decision, failure, correction or change of direction.
+Include scientific work and research pipeline design, implementation and debugging.
+Capture useful discussion even without a result. Keep the question and what remains open.
+Follow `.project-monitor/DRAFTING_RULE.md` in this project before saving. Use only
+the current turn and this conversation's latest reference for follow-ups. Save at most
+once per changed investigation per turn.
+New chats start automatically. Use --auto-chat claude in Claude Code or --auto-chat codex
+in Codex for status and saves. Never copy a label or reference from a parent chat.
+Keep a known manual --chat label only for its original investigation.
+Skip read-only, diagnostic-only, private, routine, repeated, delegated and excluded work.
+Skip if paused or unavailable. Report a missed save briefly without exposing note text.
+Never search chats, initialize or resume capture, transfer notes, start background jobs,
+contact services or invoke another model for logging.
+<!-- end-project-monitor-capture-v3 -->
+"""
+CLAUDE_RULE = b"""# Local research notes
+
+Once per substantive turn, follow the Local research notes block in the project root's
+AGENTS.override.md if present, otherwise AGENTS.md, and .project-monitor/DRAFTING_RULE.md.
+Use --auto-chat claude. If the same instructions are already loaded, apply them once.
+Only the primary agent records. Skip private, excluded, read-only and setup turns.
+Do not read other conversations, backfill, send notes or change settings.
+"""
+
+
+def claude_rule(root):
+    """Optional narrow local rule. Never rewrite personal or project CLAUDE.md files."""
+    path = root / ".claude/rules/project-monitor.md"
+    for folder in (path.parent.parent, path.parent):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise ValueError("Expected unlinked Claude rules directories.")
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1
+                                               or path.read_bytes() != CLAUDE_RULE)):
+        raise ValueError("Existing Claude capture rule is customized or linked. Review manually.")
+    return None if path.exists() else path
+
+
+def create_claude_rule(root):
+    path = claude_rule(root)
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(CLAUDE_RULE)
 
 
 def instructions(root):
@@ -105,7 +152,7 @@ def rule_update(root):
         raise ValueError("Missing capture instructions. Review manually.")
     original = active.read_bytes()
     if original.count(marker) == 2:
-        for block in (BLOCK, V1, EARLY_V1):
+        for block in (BLOCK, V2, V1, EARLY_V1):
             for newline in (b"\n", b"\r\n"):
                 old = block.rstrip("\n").encode().replace(b"\n", newline)
                 before, match, after = original.partition(old)
@@ -142,7 +189,7 @@ def replace_checked(path, expected, data):
         temp.unlink(missing_ok=True)
 
 
-def upgrade(target, *, preview=False):
+def upgrade(target, *, preview=False, claude=False):
     from single_user import workspace
 
     if target.is_symlink() or not target.is_dir():
@@ -165,11 +212,14 @@ def upgrade(target, *, preview=False):
                    if data != previous[name]]
         if old != new:
             changes.append((path, old, new))
-        if not changes:
+        extra = claude_rule(target.parent) if claude else None
+        if not changes and not extra:
             print("Capture helper already up to date.")
             return
         for dest, _, _ in changes:
             print("Update:", dest.relative_to(target.parent))
+        if extra:
+            print("Create:", extra.relative_to(target.parent))
         if preview:
             print("Preview only. No changes applied.")
             return
@@ -178,6 +228,8 @@ def upgrade(target, *, preview=False):
             for dest, before, after in changes:
                 replace_checked(dest, before, after)
                 replaced.append((dest, before, after))
+            if extra:
+                create_claude_rule(target.parent)
         except BaseException:
             for dest, before, after in reversed(replaced):
                 replace_checked(dest, after, before)
@@ -187,7 +239,7 @@ def upgrade(target, *, preview=False):
 
 def run(args):
     root = Path.cwd().resolve()
-    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None
+    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None
     global_action = args.sender_status or args.send or relay
     if SOURCE is not None:
         if not global_action and (SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
@@ -205,8 +257,11 @@ def run(args):
     if global_action:
         if relay:
             import relay_sender
-            if args.enroll_relay is not None:
-                relay_sender.enroll(args.enroll_relay)
+            if args.pair_relay is not None or args.enroll_relay is not None:
+                if args.pair_relay is not None:
+                    relay_sender.pair(args.pair_relay)
+                else:
+                    relay_sender.enroll(args.enroll_relay)
                 print("Relay enrollment verified. No notes sent.")
                 return
             results = relay_sender.send_once(settings_only=args.relay_settings)
@@ -226,16 +281,16 @@ def run(args):
         with github_sender.registry(create=True) as db:
             github_sender.available(db, args.register_sender, root)
             if args.install:
-                install(root, args.project or args.register_sender, True)
+                install(root, args.project or args.register_sender, True, claude=args.claude)
             github_sender.register(db, args.register_sender, root, args.include_discussion)
         print("Registered locally. No uploads or schedules started.")
         return
     if args.update or args.preview_update:
-        return upgrade(root / FOLDER, preview=args.preview_update)
-    install(root, args.project or "Study1", args.install)
+        return upgrade(root / FOLDER, preview=args.preview_update, claude=args.claude)
+    install(root, args.project or "Study1", args.install, claude=args.claude)
 
 
-def install(root, label, apply):
+def install(root, label, apply, *, claude=False):
     from codex_note import ENROLLMENT, _ready
     from labpilot.notes import slug
     from single_user import _now, workspace
@@ -244,6 +299,7 @@ def install(root, label, apply):
         if (root / name).is_symlink() or (root / name).exists():
             raise ValueError("Existing capture files found. No new installation.")
     path, original = instructions(root)
+    extra = claude_rule(root) if claude else None
     slug(label)
     _now()  # Verify the Indianapolis clock before creating anything.
     git = shutil.which("git", path=os.defpath) or shutil.which("git")
@@ -254,6 +310,8 @@ def install(root, label, apply):
     if not match or tuple(map(int, match.groups())) < (2, 28):
         raise ValueError("Git 2.28 or newer is required.")
     print(f"Project folder: {root}\nCreate {FOLDER}/ and append a capture rule to {path.name}.")
+    if extra:
+        print("Create:", extra.relative_to(root))
     if not apply:
         print("Preview only. Run again with --install to apply.")
         return
@@ -276,6 +334,17 @@ def install(root, label, apply):
             raise ValueError("Project instructions changed during setup.")
         with path.open("xb" if original is None else "ab") as stream:
             stream.write((b"\n\n" if original else b"") + BLOCK.encode("utf-8"))
+        if extra:
+            try:
+                create_claude_rule(root)
+            except BaseException:
+                expected = (original or b"") + (b"\n\n" if original else b"") + BLOCK.encode()
+                if original is None:
+                    if not path.is_symlink() and path.read_bytes() == expected:
+                        path.unlink()
+                else:
+                    replace_checked(path, expected, original)
+                raise
     except BaseException:
         # Only the private directory created above can be rolled back.
         shutil.rmtree(target)
@@ -292,6 +361,7 @@ if __name__ == "__main__":
     mode.add_argument("--sender-status", action="store_true", help="offline counts across all registered projects")
     mode.add_argument("--send", action="store_true", help="one GitHub delivery pass with a protected provider pipe")
     mode.add_argument("--enroll-relay", metavar="HTTPS_ORIGIN", help="pair this sender with a trusted relay, no notes")
+    mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
     mode.add_argument("--relay-settings", action="store_true", help="check in and show settings without sending notes")
     mode.add_argument("--send-relay", action="store_true", help="one upload pass using the paired relay")
     mode.add_argument("--unregister-sender", action="store_true", help="stop including this folder in sender runs")
@@ -299,10 +369,15 @@ if __name__ == "__main__":
     parser.add_argument("--include-discussion", action="store_true",
                         help="also share the question and short idea summary for new investigations")
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
+    parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
+    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None
+    if args.claude and (args.send or args.sender_status or relay_command or args.unregister_sender or
+            (args.register_sender is not None and not args.install)):
+        parser.error("Use --claude with install, update or their previews")
     if args.preview_update and (args.project is not None or args.register_sender is not None):
         parser.error("Update preview is standalone")
-    if (args.send_relay or args.relay_settings or args.enroll_relay is not None) and (args.register_sender is not None or args.project is not None):
+    if relay_command and (args.register_sender is not None or args.project is not None):
         parser.error("Relay commands are standalone")
     if args.register_sender is not None and (args.update or args.unregister_sender or args.sender_status or args.send):
         parser.error("Use --register-sender alone or with --install")
@@ -315,7 +390,7 @@ if __name__ == "__main__":
     except ZoneInfoNotFoundError:
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
-        if args.enroll_relay is not None or args.send_relay or args.relay_settings:
+        if relay_command:
             parser.exit(1, "Relay unavailable. Check registration, pinned origin, enrollment and keyring.\n")
         if args.send or args.sender_status or args.register_sender is not None or args.unregister_sender:
             parser.exit(1, "Sender stopped. Check registration, unique ID and workspace readiness.\n")

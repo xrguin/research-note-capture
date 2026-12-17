@@ -33,6 +33,8 @@ class CaptureInstall(unittest.TestCase):
         self.root.mkdir()
         self.agents = self.root / "AGENTS.md"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            self.env.pop(key, None)
         self.env.update(HOME=str(self.root.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
 
@@ -245,7 +247,7 @@ class CaptureInstall(unittest.TestCase):
         self.python(KIT, "--install")
         original = self.agents.read_bytes()
         for unsafe in [b"# Removed", original + original, original.replace(b"primary", b"custom"),
-                       original.replace(b"-v2", b"-v9")]:
+                       original.replace(b"-v3", b"-v9")]:
             self.agents.write_bytes(unsafe)
             before = self.snapshot()
             for option in ("--preview-update", "--update"):
@@ -289,6 +291,95 @@ class CaptureInstall(unittest.TestCase):
         self.python(NOTE, *update, r2, "--check", payload=point, fail=True)
         self.python(NOTE, "status", "--summary", fail=True)
         self.assertEqual(self.snapshot(), before)
+
+    def test_native_ids_two_clients_fork_and_resume(self):
+        self.python(KIT, "--install", "--claude")
+        native = "fictional-12345678-aaaa-bbbb-99999999"
+        self.env["CODEX_THREAD_ID"] = native
+        self.env["CODEX_SESSION_ID"] = "fictional-older-session"
+        def identify(client):
+            return self.python(NOTE, "status", "--auto-chat", client).split()[-1]
+        before = self.snapshot()
+        main = identify("codex")
+        self.assertRegex(main, "^codex-[0-9a-f]{16}$")
+        self.assertEqual(main, identify("detect"))
+        self.assertEqual(before, self.snapshot())
+        ref = self.python(NOTE, "question", payload=self.fixture()).split()[0]
+        self.env["CODEX_THREAD_ID"] = "fictional-other-thread"
+        branch = identify("codex")
+        self.assertNotEqual(main, branch)
+        update = ("discussion", "--update", ref)
+        point = {"idea":"Hold width constant."}
+        self.python(NOTE, *update, payload=point, fail=True)
+        self.python(NOTE, *update, "--chat", main, payload=point, fail=True)
+        self.python(NOTE, "question", "--auto-chat", "codex", payload=self.fixture("Fork"))
+        self.env["CLAUDE_CODE_SESSION_ID"] = native
+        self.python(NOTE, "status", "--auto-chat", "detect", fail=True)
+        self.python(NOTE, "question", payload=self.fixture("Ambiguous"), fail=True)
+        other = identify("claude")
+        self.assertRegex(other, "^claude-[0-9a-f]{16}$")
+        self.assertNotEqual(main.split("-")[1], other.split("-")[1])
+        self.python(NOTE, *update, "--auto-chat", "claude", payload=point, fail=True)
+        self.python(NOTE, "question", "--auto-chat", "claude", payload=self.fixture("Controls"))
+        self.env.pop("CODEX_THREAD_ID")
+        self.env.pop("CODEX_SESSION_ID")
+        self.assertEqual(identify("detect"), other)
+        self.env["CLAUDE_CODE_SESSION_ID"] = "fictional-fresh-session"
+        self.assertNotEqual(identify("claude"), other)
+        self.env.pop("CLAUDE_CODE_SESSION_ID")
+        self.env["CODEX_THREAD_ID"] = native
+        self.assertEqual(main, identify("codex"))
+        self.assertIn("/r2 recorded", self.python(NOTE, *update, "--auto-chat", "codex", payload=point))
+        counts = json.loads(self.python(NOTE, "status", "--summary"))
+        self.assertEqual(set(counts["chats"]), {main, branch, other})
+        self.assertEqual(counts["chats"][main]["revisions"], 2)
+        self.assertEqual(counts["unlabeled_revisions"], 0)
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(native.encode(), path.read_bytes())
+
+    def test_missing_malformed_native_ids_and_manual_continuity(self):
+        self.python(KIT, "--install")
+        ref = self.python(NOTE, "question", "--chat", "pipeline", payload=self.fixture()).split()[0]
+        before = self.snapshot()
+        self.python(NOTE, "question", "--auto-chat", "claude", payload=self.fixture("Other"), fail=True)
+        self.env["CLAUDE_CODE_SESSION_ID"] = "invalid / path"
+        self.python(NOTE, "status", "--auto-chat", "claude", fail=True)
+        self.env["CLAUDE_CODE_SESSION_ID"] = "fictional-native-session"
+        self.python(NOTE, "status", "--auto-chat", "codex", fail=True)
+        self.python(NOTE, "discussion", "--update", ref, payload={"idea":"Another point."}, fail=True)
+        self.assertEqual(before, self.snapshot())
+        self.assertIn("/r2 recorded", self.python(NOTE, "discussion", "--update", ref, "--chat",
+                                                  "pipeline", payload={"idea":"Another point."}))
+
+    def test_v2_upgrade_and_project_scoped_claude_rule(self):
+        templates = runpy.run_path(str(HERE / "install_capture.py"))
+        native = self.root / "CLAUDE.md"
+        native.write_bytes(b"Existing instructions")
+        self.python(KIT, "--install")
+        self.agents.write_bytes(b"Before\n" + templates["V2"].encode() + b"After")
+        rule = self.root / ".claude/rules/project-monitor.md"
+        before = self.snapshot()
+        self.assertIn("project-monitor.md", self.python(KIT, "--preview-update", "--claude"))
+        self.assertEqual(before, self.snapshot())
+        self.python(KIT, "--update", "--claude")
+        self.assertEqual(self.agents.read_bytes(), b"Before\n" + templates["BLOCK"].encode() + b"After")
+        self.assertIn("--auto-chat codex", self.agents.read_text())
+        self.assertIn("--auto-chat claude", rule.read_text())
+        self.assertEqual(native.read_bytes(), b"Existing instructions")
+        self.assertIn("up to date", self.python(KIT, "--update", "--claude"))
+        rule.write_bytes(b"custom rule")
+        self.python(KIT, "--update", "--claude", fail=True)
+        self.assertEqual(rule.read_bytes(), b"custom rule")
+
+    def test_native_rule_rejects_linked_folder(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (self.root / ".claude").symlink_to(outside, target_is_directory=True)
+        self.python(KIT, "--install", "--claude", fail=True)
+        self.assertFalse((self.root / ".project-monitor").exists())
+        self.assertFalse(self.agents.exists())
+        self.assertEqual(list(outside.iterdir()), [])
 
     def writer(self, args, payload):
         proc = subprocess.Popen([sys.executable, "-I", "-B", NOTE, *args],

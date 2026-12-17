@@ -49,7 +49,7 @@ Check that the checkout belongs to `xrguin/research-note-capture` and is on a cl
 
 ## 3. Preview, install and verify
 
-For a new installation, run these commands from the research folder. Run each step only if the previous one succeeds. Confirm the preview names the intended project. Replace `Study1` with the user's preferred short local label if supplied.
+For a new mixed Claude Code and Codex installation, include --claude on the preview and install commands to add the project-local rule. For a new installation, run these commands from the research folder. Run each step only if the previous one succeeds. Confirm the preview names the intended project. Replace `Study1` with the user's preferred short local label if supplied.
 
 ```sh
 cd "$PROJECT"
@@ -73,7 +73,7 @@ git -C "$HELPER" pull --ff-only origin main
 "$PY" -I -B .project-monitor/codex_note.py status --summary
 ```
 
-Only known, intact managed blocks can migrate. Stop on a conflict or edited helper. Keep surrounding project instructions and staged work intact. Compare the offline sender counts and registration before and after for an already registered project. Do not unregister, re-register, resume a pause, pair, sync settings or send. Ask each existing conversation to reread the updated project rule and drafting guide and retain a stable, distinct local label such as `pipeline` and `research`. See [the two-chat check](README.md#two-conversations-in-one-project). Use only `--check` for a requested validation in an ongoing project.
+Only known, intact managed blocks can migrate. Stop on a conflict or edited helper. Keep surrounding project instructions and staged work intact. Compare the offline sender counts and registration before and after for an already registered project. Do not unregister, re-register, resume a pause, pair, sync settings or send. For mixed Claude Code and Codex projects include --claude on both preview and update when requested. It adds .claude/rules/project-monitor.md without changing CLAUDE.md. Existing conversations should reload the rules once. New primary agents should use --auto-chat claude or --auto-chat codex. Do not inspect session IDs. See [the two-chat check](README.md#two-conversations-in-one-project). Use only `--check` for a requested validation in an ongoing project.
 
 ## 5. Register projects only on request
 
