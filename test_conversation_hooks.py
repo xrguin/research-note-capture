@@ -121,6 +121,21 @@ class Hooks(unittest.TestCase):
         self.helper("enable", "claude")
         self.assertEqual(json.loads(self.helper("latest", "claude"))["reply"], "Saved")
 
+    def test_task_envelopes_do_not_capture_agent_chatter_or_pair_with_a_previous_question(self):
+        self.prepare()
+        self.emit("claude",ASK,"Open question")
+        for i,text in enumerate(("<task-notification>noise", "  <task notification>noise",
+                                 "<teammate-message id='1'>noise", "<task_board>noise",
+                                 "<subagent_notification>noise","&lt;agent-update&gt;noise")):
+            client="claude" if i%2==0 else "codex"
+            self.emit(client,ASK,text,turn=str(i))
+            self.emit(client,STOP,"Automated response",turn=str(i))
+        self.emit("claude",ASK,"Can we discuss <task-notification> in a report?")
+        self.emit("claude",STOP,"Human-facing explanation")
+        self.assertNotIn(b"noise",self.db.read_bytes())
+        self.assertNotIn(b"Automated response",self.db.read_bytes())
+        self.assertIn(b"Human-facing explanation",self.db.read_bytes())
+
     def test_private_secrets_pauses_and_subagents(self):
         self.prepare()
         self.python(*fixtures.MANAGE, "pause")

@@ -303,9 +303,7 @@ def run(args):
         if relay:
             import relay_sender
             if args.follow_chat_settings is not None:
-                return relay_sender.follow_chat_settings(root, *args.follow_chat_settings,
-                                                         allow_history=args.allow_history_sync,
-                                                         allow_admin_history=args.allow_admin_history_sync)
+                return relay_sender.follow_chat_settings(root, *args.follow_chat_settings)
             if args.connect_project is not None:
                 relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer,
                                              match_github=args.match_github)
@@ -444,11 +442,6 @@ if __name__ == "__main__":
                       help="consent for this folder to automatically share future chats when allowed by the site")
     mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
                       help="link only this registration, pairing once with dashboard approval if needed")
-    history = parser.add_mutually_exclusive_group()
-    history.add_argument("--allow-admin-history-sync", action="store_true",
-                         help="permit confirmed history requests from all dashboard administrators for this registration and approved clients")
-    history.add_argument("--allow-history-sync", action="store_true",
-                        help="also permit owner-confirmed history requests for this registration and approved clients")
     parser.add_argument("--match-github", action="store_true",
                         help="with --connect-project, share a GitHub origin fingerprint for grouping suggestions")
     parser.add_argument("--join-timer", action="store_true",
@@ -463,10 +456,6 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
     parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
-    if args.allow_admin_history_sync and args.follow_chat_settings is None:
-        parser.error("--allow-admin-history-sync requires --follow-chat-settings")
-    if args.allow_history_sync and args.follow_chat_settings is None:
-        parser.error("--allow-history-sync requires --follow-chat-settings")
     if args.match_github and args.connect_project is None:
         parser.error("--match-github requires --connect-project")
     if args.join_timer and args.connect_project is None:

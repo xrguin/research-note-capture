@@ -20,6 +20,9 @@ CONFIG = {"codex": ".codex/hooks.json", "claude": ".claude/settings.local.json"}
 PROMPT, STOP = "UserPromptSubmit", "Stop"
 DB = ".project-monitor/conversations.sqlite"
 MAX_INPUT = 1024 * 1024
+# Match only a machine envelope at the beginning. Keep ordinary questions
+# that quote a tag or discuss tasks. Keep this pattern in sync with the archive viewer.
+NOTICE = re.compile(r"^[\s\ufeff]*(?:<|&lt;)[ \t]*(?:task[-_ ](?:notification|update|board|list|result|status|id)|(?:sub[-_ ]?agent|agent)[-_ ](?:notification|message|update)|teammate[-_ ]message|system[-_ ]reminder|tool[-_ ]result|local-command-(?:stdout|stderr)|command-(?:name|message))(?=[\s/>]|&gt;)", re.I)
 PRIVATE = re.compile(
     r"(?i)\[private\]|\boff the record\b|\b(?:do not|don['’]t|never) "
     r"(?:save|record|capture|log|archive|upload|share|send)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
@@ -261,7 +264,8 @@ def manage(root, mode, selected, replace):
 
 def allowed(body):
     return (isinstance(body, str) and bool(body.strip()) and len(body.encode()) <= 128 * 1024
-            and "\x00" not in body and not CREDENTIAL.search(body) and not PRIVATE.search(body))
+            and "\x00" not in body and not CREDENTIAL.search(body) and not PRIVATE.search(body)
+            and not NOTICE.match(body))
 
 
 def enrollment(pub):

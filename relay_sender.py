@@ -73,8 +73,7 @@ def request(origin, action, secret, data, before=None):
     try:
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
-                           "auto-check", "auto-chat", "history-check", "history-chat", "history-progress",
-                           "native-begin", "native-chat",
+                           "auto-check", "auto-chat",
                            "attachment", "pair-status", "connect-project"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -347,9 +346,6 @@ def send_once(*, settings_only=False, scope=None):
                                 info["archive"] = receipt
                             if automatic:
                                 info["auto_verified"] = deliver_automatic(project, account, origin, token, version)
-                                history = deliver_history(project, account, origin, token, version)
-                                if history is not None:
-                                    info["history"] = history
                         except sender.ERRORS:
                             info["archive"] = "unconfirmed"
                             info["unconfirmed"] = True
@@ -407,6 +403,10 @@ def source_link(pub, project, slot, rev, automatic, origin, token, version):
     return dict(client=client, thread=thread)
 
 
+class AgentNotice(DeliveryError):
+    """A previously sealed exchange contains a machine-generated task notice."""
+
+
 def exchange(pub, host, account, project, origin, selection, *, automatic=None):
     """Resolve only the chosen complete turn, with both locks held by the caller."""
     import conversation_hooks as hooks
@@ -431,6 +431,8 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
                     hooks.fingerprint(automatic, *row))
         require(client in hooks.CONFIG and hooks.configured(db, client) and
                 hooks.configured(db, "registration/" + str(seq)) == hooks.enrollment(pub))
+        if any(isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
+            raise AgentNotice("Automated notification")
         require(hooks.allowed(question) and hooks.allowed(answer))
     def instant(raw):
         value = datetime.fromisoformat(raw)
@@ -563,7 +565,6 @@ def automatic_consent(root, choice):
             with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
                 if choice == "disable":
                     pub.set_control(sender.AUTO_GRANT, "")
-                    pub.set_control(HISTORY_PERMISSION, "")
                     pub.set_control(sender.AUTO_WINDOW, "")
                     pub.set_control(sender.EXTRA_GRANT, "")
                     print("Automatic sharing off. Pending attachment cancelled. Individual chat reviews unchanged.")
@@ -584,9 +585,7 @@ def automatic_consent(root, choice):
                             pending, = history.execute("SELECT count(*) FROM controls WHERE key GLOB ?",
                                                       ("auto-pending/"+stamp+"/*",)).fetchone()
                     count, = pub.db.execute("SELECT count(*) FROM controls WHERE key GLOB 'archive/v2/receipt/*'").fetchone()
-                    access = history_access(pub) if armed else None
                     print(json.dumps(dict(project=project[0], consent=armed, synchronized=bool(stamp),
-                                          history_allowed=bool(access), admin_history_allowed=access == "admins",
                                           pending=pending, verified_count=count)))
                     return
                 require(sys.stdin.isatty() and sys.stdout.isatty() and not pub.control(sender.CHAT_GRANT))
@@ -638,114 +637,6 @@ def sync_automatic(project, account, origin, token, version, enabled):
         return bool(since)
 
 
-HISTORY_PERMISSION = "archive/history/permission"
-HISTORY_PROGRESS = "archive/history/progress"
-
-
-def history_access(pub):
-    """An untagged grant predates administrator requests and stays owner-only."""
-    grant = pub.control(sender.AUTO_GRANT)
-    permission = pub.control(HISTORY_PERMISSION)
-    if grant and permission:
-        digest = _sha(grant)
-        if permission == digest:
-            return "owner"
-        if permission == "admins/" + digest:
-            return "admins"
-    return None
-
-
-def deliver_history(project, account, origin, token, version):
-    """Process one bounded page of an authorized history request. Never inspect native app logs."""
-    import conversation_hooks as hooks
-    root = Path(project[1])
-    scope = dict(project=project[0], workspace=project[3], version=version)
-    with sender.workspace(root / sender.STATE) as (pub, host):
-        grant = pub.control(sender.AUTO_GRANT)
-        access = history_access(pub)
-        if not access:
-            return None
-        check_scope = dict(scope, admin_history=True) if access == "admins" else scope
-        stamp = hooks.automatic_stamp(pub)
-
-        def ready():
-            identity, clients = auto_identity(pub, host, account, project, origin)
-            require(grant.startswith(identity + "/") and pub.control(sender.AUTO_GRANT) == grant and
-                    history_access(pub) == access and stamp and
-                    hooks.automatic_stamp(pub) == stamp and not pub.control(sender.CHAT_GRANT))
-            return clients
-
-        clients = ready()
-        job = request(origin, "history-check", token, check_scope)
-        if job == {"job": None}:
-            return None
-        require(set(job) == {"job", "start", "cutoff"} and isinstance(job["job"], str) and
-                re.fullmatch(r"(?:admin-)?[a-f0-9]{32}", job["job"]) and
-                (access == "admins" or not job["job"].startswith("admin-")) and type(job["start"]) is int and
-                type(job["cutoff"]) is int and 0 <= job["start"] < job["cutoff"] < 253402300799999 and
-                job["start"] in (0, job["cutoff"] - 604800000))
-        key = hooks.fingerprint(job, stamp, scope)
-        progress = json.loads(pub.control(HISTORY_PROGRESS) or "{}")
-        if progress.get("key") != key:
-            progress = dict(key=key, cursor=0, verified=0, existing=0, skipped=0)
-        require(all(type(progress[k]) is int and progress[k] >= 0
-                    for k in ("cursor", "verified", "existing", "skipped")))
-        # Registration and consent epochs exclude old identities, pauses and local stops.
-        # Use the server cutoff for replies as well as prompts, including on restarts.
-        def limit(ms):
-            return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
-        with hooks.store(root) as db:
-            rows = db.execute(
-                "SELECT seq,client FROM turns t JOIN controls r ON r.key='registration/'||t.seq "
-                "WHERE seq>? AND r.value=? AND epoch IS ? AND question IS NOT NULL AND reply IS NOT NULL "
-                "AND substr(asked,1,23)>=? AND substr(answered,1,23)<=? ORDER BY seq LIMIT 101",
-                (progress["cursor"], hooks.enrollment(pub), pub.control("pause-epoch"),
-                 limit(job["start"]), limit(job["cutoff"]))).fetchall()
-        sent = 0
-        for seq, client in rows[:100]:
-            if sent >= 5:
-                break
-            def checked():
-                require(client in ready())
-                return exchange(pub, host, account, project, origin, seq)
-            ready()
-            receipt = None
-            try:
-                approval, data, expected = checked()
-            except DeliveryError:
-                # Policy/identity failures stop the job. An ineligible pair stays local.
-                ready()
-                progress["skipped"] += 1
-            else:
-                item = data["item"]
-                seen = pub.control("archive/v1/receipt/" + item)
-                if seen is not None:
-                    require(seen == expected)
-                    progress["existing"] += 1
-                else:
-                    require(request(origin, "history-check", token, check_scope) == job)
-                    def recheck():
-                        require(checked()[0] == approval)
-                    result = request(origin, "history-chat", token, dict(data, version=version, job=job["job"]), recheck)
-                    recheck()
-                    require(result == {"item": item, "digest": expected})
-                    receipt = [("archive/v1/receipt/" + item, expected),
-                               ("archive/v1/thread/" + data["thread"], hooks.enrollment(pub)),
-                               ("archive/v1/last", item)]
-                    progress["verified"] += 1
-                    sent += 1
-            progress["cursor"] = seq
-            with pub.db:
-                pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
-                                   (receipt or []) + [(HISTORY_PROGRESS, encode(progress))])
-        done = not rows or progress["cursor"] == rows[-1][0]
-        ready()
-        counts = {k: progress[k] for k in ("verified", "existing", "skipped")}
-        ack = request(origin, "history-progress", token, dict(scope, job=job["job"], done=done, **counts))
-        require(ack == {"job": job["job"], "done": done})
-        return dict(counts, done=done)
-
-
 def deliver_automatic(project, account, origin, token, version):
     """Bounded batch. Only sealed turns from the current consent period are candidates."""
     import conversation_hooks as hooks
@@ -768,7 +659,14 @@ def deliver_automatic(project, account, origin, token, version):
                 require(not pub.control(sender.CHAT_GRANT) and hooks.automatic_stamp(pub) == stamp)
                 return exchange(pub, host, account, project, origin, seq, automatic=stamp)
 
-            grant, data, expected = checked()
+            try:
+                grant, data, expected = checked()
+            except AgentNotice:
+                # The seal was verified first. Retire only this queue marker,
+                # leaving the original local record and all delivery receipts untouched.
+                with hooks.store(root) as db, db:
+                    db.execute("DELETE FROM controls WHERE key=?", (key,))
+                continue
             require(int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) >= since)
             item = data["item"]
             receipt = pub.control("archive/v1/receipt/"+item)
@@ -870,10 +768,9 @@ def connect_project(root, origin, *, join_timer=False, match_github=False):
               "No notes or conversations sent. Refresh the dashboard.")
 
 
-def follow_chat_settings(root, origin, alias, clients, *, allow_history=False, allow_admin_history=False):
+def follow_chat_settings(root, origin, alias, clients):
     """Explicit per-folder Setup grant. Sync only this policy. No enrollment, send or timer."""
     validate(origin)
-    require(not (allow_history and allow_admin_history))
     require(clients in ("claude", "codex", "claude,codex"))
     with sender.registry() as db:
         require(db is not None)
@@ -898,16 +795,10 @@ def follow_chat_settings(root, origin, alias, clients, *, allow_history=False, a
             since = auto_policy(project, origin, token, version) if policy["enabled"] and policy["detail"] else 0
             require(auto_identity(pub, host, account, project, origin) == (identity, installed))
             grant = pub.control(sender.AUTO_GRANT) or ""
-            fresh = not grant.startswith(identity+"/")
-            if fresh:
+            if not grant.startswith(identity+"/"):
                 grant = identity+"/"+secrets.token_hex(16)
             with pub.db:
                 pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
                                    [(sender.AUTO_GRANT, grant), (sender.AUTO_WINDOW, str(since) if since else "")])
-                if allow_history or allow_admin_history or fresh:
-                    permission = "admins/" + _sha(grant) if allow_admin_history else _sha(grant) if allow_history else ""
-                    pub.db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (HISTORY_PERMISSION, permission))
-            access = history_access(pub)
             print(json.dumps(dict(project=alias, clients=installed, consent=True,
-                                  history_allowed=bool(access), admin_history_allowed=access == "admins",
                                   synchronized=bool(since), version=version)))

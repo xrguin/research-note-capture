@@ -123,17 +123,9 @@ When the user's Setup prompt explicitly authorizes hourly summaries and joining 
 If requested, guide the researcher through [automatic conversation uploads](README.md#automatic-conversation-uploads). You may check counts with `--auto-archive status`. Only an explicit Setup request consenting to automatic sharing of future prompts and replies with dashboard administrators allows --follow-chat-settings for the named paired origin, exact folder ID and approved clients. Verify status and report whether synchronized. Otherwise leave enablement in a private terminal and the AUTO decision to the researcher. Never simulate a TTY, enter AUTO or SHARE, export history or echo private text. Do not add timers or send manually as part of setup. Preserve the previously active timer when updating a clean helper. Treat a new folder independently.
 
 
-## Local history counts
+## New conversations only
 
-The [optional counts-only preview](README.md#count-earlier-local-chats) reads native app logs. Keep it separate from installation, status, synchronization and ordinary tests. Use it only on an explicit request for this exact registered folder and named project, with permission to read its local history. Report counts and status only. Never use the preview to approve uploads or import chat text. For fictional tests, run `python3 -I -B test_history_preview.py` in the helper checkout.
-
-## Before installation
-
-Only on an explicit dashboard request for this exact registration, follow [Import chats from before installation](README.md#import-chats-from-before-installation). Use the pinned source checkout and the paired Python. Never open logs manually or import during Setup. Run `history_import.py --preview` with the supplied scope. On a reinstall, require the original UTC cutoff from the operator or a trusted dashboard prompt. Use the same `--before` on the preview and approved run. Do not change permissions to make an import work. Report the listed, read, recovered, skipped and eligible counts by client, aggregate skip and filter reasons, Codex current thread status and counts when available, unread index warning, excluded dates, destination, audience and cutoff. Never include paths, session IDs, raw logs or the snapshot fingerprint. If the selection is empty, stop without asking to upload. Do not look for missing sessions outside the helper. Stop for the researcher's explicit approval of that snapshot. Only then use `--approve` with that exact fingerprint and scope. Never infer approval from Setup, hook history permissions, possession of the fingerprint or an import request alone. Do not change other settings or run a general send.
-
-## Recover saved recordings
-
-For `--follow-chat-settings`, add `--allow-admin-history-sync` only when the researcher explicitly permits requests from any dashboard administrator for this registration and approved clients. For owner-confirmed requests only, use `--allow-history-sync` instead. Never broaden an existing grant on update alone. Consent for future chats alone does not cover earlier exchanges. Verify `history_allowed` and `admin_history_allowed` separately from `synchronized`. The sender handles confirmed requests on due passes. Do not open transcripts, read private text or send manually. See [Recover saved recordings](README.md#recover-saved-recordings).
+Use future hook events. Never scan Claude Code or Codex transcript files, import prior conversations or replay old recordings. Do not record agent notifications, task boards or tool messages as milestones. Existing automatic queues continue to use their original authorization and receipts.
 
 ## Optional figures and references
 
