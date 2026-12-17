@@ -122,6 +122,17 @@ This needs one explicit local authorization per folder. With informed permission
 
 The current sender processes up to five new historical pairs per due pass, separately from future chat delivery. It requires this registration and recording period. Incomplete pairs and filtered text stay local. Existing receipts prevent duplicate uploads. A paused or stopped folder cannot send. **Cancel sync** stops remaining work. Changed project settings stop the request, and outstanding requests expire after 14 days. In-flight writes may finish and stored copies remain.
 
+## Import chats from before installation
+
+Where enabled, an administrator can choose **Before installation → Prepare import** for one connected folder. Copy the import prompt into the exact registered folder on the research computer. This feature requires the source checkout, approved hooks, an active pairing and synchronized **Actual chats + summaries**. The existing sender and scheduled hook sync never scan native logs.
+
+1. Run the prompt's `history_import.py` command with `--preview` first. It reads only matching local Claude Code and Codex sessions and reports counts, a conservative UTC cutoff and a snapshot fingerprint. It sends nothing. Expect only completed prompts and final replies from before the current installation. The cutoff uses the original installation files, rounded down to the second, and an earlier hook boundary if present. It is an estimate. Stop if the folder was repurposed, reinstalled or the dates look wrong.
+2. Check both clients' counts. A partial result can miss sessions. Decide whether to share these earlier texts with **all dashboard administrators**. Filters may miss private content. The import omits tool output, reasoning blocks and attachments. It never edits the native logs or adds turns to the hook database.
+3. Only after explicit approval of this preview, repeat the exact command with `--approve SNAPSHOT` in place of `--preview`. Use the printed fingerprint. The helper rechecks the snapshot and sends to the already paired private relay. No new credential is required. A changed selection requires a new preview and approval. Keep the command running. Allow about three seconds per pair plus network time. A job is limited to 10,000 pairs and 128 MiB of selected payloads.
+4. Check progress in **Projects**. **Cancel import** stops further work. In-flight writes can finish and existing uploads are retained. A request expires after 24 hours and changing project settings stops it. An interrupted upload can resume with the same approval and unchanged snapshot. Uploaded text is verified by read-back. Repeated imports with the same identities reuse previously saved records. Conflicting edits stop the import.
+
+**Read chats** shows the results under their original dates. This process is independent of **Sync previous chats** and the counts-only script below. Neither Setup nor an earlier approval for hook recordings authorizes importing app logs.
+
 ## Count earlier local chats
 
 [history_preview.py](history_preview.py) is optional and separate from the installer, hooks and sender. It runs once in a private terminal, on Linux with Python 3.9 or later. It can count earlier Claude Code and Codex exchanges, including ones from before Project Monitor. Only use it on a registered folder with discussion enabled and permission to inspect the client's local history.

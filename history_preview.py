@@ -122,10 +122,15 @@ def claude_text(body):
     return None
 
 
-def events(stream, client, session, root):
-    # Yield only event type, time and a boolean. Never retain or output transcripts.
+def events(stream, client, session, root, *, include_text=False):
+    # The standalone preview yields booleans. Only the separate importer requests text.
+    def extract(body):
+        if not safe_text(body):
+            return False
+        return body if include_text else True
+
     meta, turn, seen = False, None, set()
-    final = None
+    final, prompted = None, False
     while True:
         line = stream.readline(MAX_LINE + 1)
         if not line:
@@ -136,6 +141,7 @@ def events(stream, client, session, root):
         kind = record.get("type")
         if client == "claude":
             check(not record.get("isSidechain") and not record.get("agentId") and record.get("sessionId", session) == session)
+            check(not any(record.get(k) for k in ("parentSessionId", "forkedFrom", "sourceSessionId")))
             if kind not in ("user", "assistant"):
                 continue
             check(record.get("cwd") == root and record.get("sessionId") == session)
@@ -150,10 +156,16 @@ def events(stream, client, session, root):
             if kind == "user":
                 if isinstance(body, list) and body and all(b.get("type") == "tool_result" for b in body):
                     continue
-                real = not (record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult"))
-                yield "ask", instant(record["timestamp"]), real and safe_text(claude_text(body))
+                real = not (record.get("isMeta") or record.get("isCompactSummary") or record.get("toolUseResult")
+                            or record.get("isSynthetic") or record.get("isToolResult"))
+                if include_text and (claude_text(body) or "").lstrip().startswith(("<local-command-", "<command-name>", "<system-reminder>")):
+                    real = False
+                yield "ask", instant(record["timestamp"]), real and extract(claude_text(body))
             elif msg.get("stop_reason") == "end_turn":
-                yield "answer", instant(record["timestamp"]), safe_text(claude_text(body))
+                if isinstance(body, list):
+                    body = [b for b in body if b.get("type") not in ("thinking", "redacted_thinking")]
+                usable = not (record.get("isApiErrorMessage") or record.get("isMeta") or record.get("isSynthetic"))
+                yield "answer", instant(record["timestamp"]), usable and extract(claude_text(body))
             elif msg.get("stop_reason") not in (None, "tool_use"):
                 yield "break", None, False
         else:
@@ -170,8 +182,8 @@ def events(stream, client, session, root):
             if (kind == "response_item" and turn and payload.get("type") == "message"
                     and payload.get("role") == "assistant" and payload.get("phase") == "final_answer"):
                 blocks = payload.get("content")
-                check(final is None and isinstance(blocks, list))
-                final = bool(blocks) and all(b.get("type") == "output_text" for b in blocks) and safe_text(
+                check(final is None and isinstance(blocks, list) and payload.get("turn_id", turn) == turn)
+                final = bool(blocks) and all(b.get("type") == "output_text" for b in blocks) and extract(
                     "\n".join(b["text"] for b in blocks))
             if kind != "event_msg":
                 continue
@@ -180,24 +192,26 @@ def events(stream, client, session, root):
                 turn = payload["turn_id"]
                 check(isinstance(turn, str) and turn and turn not in seen)
                 seen.add(turn)
-                final = None
+                final, prompted = None, False
                 yield "break", None, False
             elif event == "turn_aborted":
                 turn = None
                 yield "break", None, False
             elif event == "user_message":
                 check(turn and payload.get("turn_id", turn) == turn)
-                final = None
-                yield "ask", instant(record["timestamp"]), safe_text(payload.get("message"))
+                check(not include_text or not prompted)
+                final, prompted = None, True
+                yield "ask", instant(record["timestamp"]), extract(payload.get("message"))
             elif event == "task_complete":
                 check(turn and payload["turn_id"] == turn)
                 turn = None
                 answer = payload.get("last_agent_message")
-                yield "answer", instant(record["timestamp"]), bool(final) if answer is None else safe_text(answer)
+                answer = final if answer is None else extract(answer)
+                yield "answer", instant(record["timestamp"]), answer if final is None or answer == final else False
     check(meta)
 
 
-def scan(client, session, path, root, home, first):
+def scan(client, session, path, root, home, first, *, collect=None):
     check(UUID.fullmatch(session))
     if client == "codex":
         parts = path.relative_to(home / ".codex").parts
@@ -206,11 +220,12 @@ def scan(client, session, path, root, home, first):
         check(path.name.startswith("rollout-") and path.name.endswith("-"+session+".jsonl"))
     before = info(path)
     result = Counter(sessions=1)
-    pending = None
+    pending, selected = None, []
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         entry = os.fstat(stream.fileno())
         check((entry.st_dev, entry.st_ino) == before[:2])
-        for event, stamp, valid in events(stream, client, session, str(root)):
+        collected_bytes = 0
+        for event, stamp, valid in events(stream, client, session, str(root), include_text=collect is not None):
             if event == "answer" and pending:
                 asked, ok = pending
                 check(asked <= stamp)
@@ -218,6 +233,10 @@ def scan(client, session, path, root, home, first):
                     result["complete_pairs"] += 1
                     if first and stamp < first:
                         result["before_first_hook"] += 1
+                        if collect is not None:
+                            collected_bytes += len(ok.encode()) + len(valid.encode())
+                            check(collected_bytes <= 128*1024*1024 and len(selected) < 10000)
+                            selected.append((asked, stamp, ok, valid))
                 else:
                     result["excluded_pairs"] += 1
                 pending = None
@@ -228,6 +247,9 @@ def scan(client, session, path, root, home, first):
     check(before == info(path))
     if pending:
         result["incomplete"] += 1
+    # Never release even the first pair if a later line changes folder or session.
+    if collect is not None:
+        collect.extend(selected)
     return result
 
 

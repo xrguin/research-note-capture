@@ -127,6 +127,10 @@ If requested, guide the researcher through [automatic conversation uploads](READ
 
 The [optional counts-only preview](README.md#count-earlier-local-chats) reads native app logs. Keep it separate from installation, status, synchronization and ordinary tests. Use it only on an explicit request for this exact registered folder and named project, with permission to read its local history. Report counts and status only. Never use the preview to approve uploads or import chat text. For fictional tests, run `python3 -I -B test_history_preview.py` in the helper checkout.
 
+## Before installation
+
+Only on an explicit dashboard request for this exact registration, follow [Import chats from before installation](README.md#import-chats-from-before-installation). Use the pinned source checkout and the paired Python. Never open logs manually or import during Setup. Run `history_import.py --preview` with the supplied scope. Report counts, clients, coverage gaps, destination, audience and cutoff without chat text. Stop for the researcher's explicit approval of that snapshot. Only then use `--approve` with that exact fingerprint and scope. Never infer approval from Setup, hook history permissions, possession of the fingerprint or an import request alone. Do not change other settings or run a general send.
+
 ## Sync previous chats
 
 For `--follow-chat-settings`, add `--allow-admin-history-sync` only when the researcher explicitly permits requests from any dashboard administrator for this registration and approved clients. For owner-confirmed requests only, use `--allow-history-sync` instead. Never broaden an existing grant on update alone. Consent for future chats alone does not cover earlier exchanges. Verify `history_allowed` and `admin_history_allowed` separately from `synchronized`. The sender handles confirmed requests on due passes. Do not open transcripts, read private text or send manually. See [Sync previous chats](README.md#sync-previous-chats).

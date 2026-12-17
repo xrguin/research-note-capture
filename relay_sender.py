@@ -72,6 +72,7 @@ def request(origin, action, secret, data, before=None):
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
                            "auto-check", "auto-chat", "history-check", "history-chat", "history-progress",
+                           "native-begin", "native-chat",
                            "attachment", "pair-status", "connect-project"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -439,6 +440,13 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
         require(not re.search(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", body))
     thread = thread_id(workspace, chat)
     item = _sha(encode(["exchange-v1", workspace, thread, seq, asked]))
+    payload, checksum = chat_payload(workspace, alias, thread, item, client, asked, answered, question, answer)
+    approval = _sha(encode([account, origin, payload, hooks.enrollment(pub), pub.control("pause-epoch")]))
+    return [seq, approval], payload, checksum
+
+
+def chat_payload(workspace, alias, thread, item, client, asked, answered, question, answer):
+    """The private viewer and both local sources use the same canonical Markdown."""
     payload = dict(workspace=workspace, project=alias, thread=thread, item=item, client=client,
                    asked=asked, answered=answered, question=question, answer=answer)
     def indent(value):
@@ -446,8 +454,7 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
     markdown = (f"# {client} · {thread}\n\n## Question · {asked}\n\n" + indent(question)
                 + f"\n\n## Answer · {answered}\n\n" + indent(answer) + "\n")
     require(len(markdown.encode()) <= 65536 and len(encode(payload).encode()) <= 98000)
-    approval = _sha(encode([account, origin, payload, hooks.enrollment(pub), pub.control("pause-epoch")]))
-    return [seq, approval], payload, _sha(markdown)
+    return payload, _sha(markdown)
 
 
 def review_exchange(root, choice):
