@@ -122,6 +122,20 @@ This needs one explicit local authorization per folder. With informed permission
 
 The current sender processes up to five new historical pairs per due pass, separately from future chat delivery. It requires this registration and recording period. Incomplete pairs and filtered text stay local. Existing receipts prevent duplicate uploads. A paused or stopped folder cannot send. **Cancel sync** stops remaining work. Changed project settings stop the request, and outstanding requests expire after 14 days. In-flight writes may finish and stored copies remain.
 
+## Count earlier local chats
+
+[history_preview.py](history_preview.py) is optional and separate from the installer, hooks and sender. It runs once in a private terminal, on Linux with Python 3.9 or later. It can count earlier Claude Code and Codex exchanges, including ones from before Project Monitor. Only use it on a registered folder with discussion enabled and permission to inspect the client's local history.
+
+Save the file in Downloads or use the copy in this checkout. Open a private terminal in the registered project root. Replace `Paper-Bridge` with the exact project ID.
+
+```bash
+/usr/bin/python3 -I -B ~/Downloads/history_preview.py --counts-only --project Paper-Bridge
+```
+
+The script reads matching logs locally and prints counts and status codes. It does not print text, save results, import history, make network requests or change the sender. Existing timers operate independently. The separate **Sync previous chats** button only requests recordings already made by Project Monitor.
+
+`complete_pairs` counts recognized prompts and final answers across dates. `before_first_hook` is the subset completed before the earliest retained hook event in this project. A missing boundary produces `null`. These estimates can include exchanges unavailable for upload. A `partial` result means some logs or recent index updates may be missing. An unavailable index, disabled hooks or no matching files cannot establish that no prior chats exist. The preview supports standard local client paths and selected JSONL formats. It skips ambiguous files and never walks the global Codex session directories.
+
 ## Review one exchange
 
 This optional feature sends **one explicitly approved prompt and reply** to a separate private archive on the paired HTTPS relay. Administrators with archive access can read it. The feature is independent of notes and disabled by default. Keep it off unless all participants approve. Do not use a public terminal or run the review through a coding agent, screen recorder or logging wrapper.

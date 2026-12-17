@@ -123,6 +123,10 @@ When the user's Setup prompt explicitly authorizes hourly summaries and joining 
 If requested, guide the researcher through [automatic conversation uploads](README.md#automatic-conversation-uploads). You may check counts with `--auto-archive status`. Only an explicit Setup request consenting to automatic sharing of future prompts and replies with dashboard administrators allows --follow-chat-settings for the named paired origin, exact folder ID and approved clients. Verify status and report whether synchronized. Otherwise leave enablement in a private terminal and the AUTO decision to the researcher. Never simulate a TTY, enter AUTO or SHARE, export history or echo private text. Do not add timers or send manually as part of setup. Preserve the previously active timer when updating a clean helper. Treat a new folder independently.
 
 
+## Local history counts
+
+The [optional counts-only preview](README.md#count-earlier-local-chats) reads native app logs. Keep it separate from installation, status, synchronization and ordinary tests. Use it only on an explicit request for this exact registered folder and named project, with permission to read its local history. Report counts and status only. Never use the preview to approve uploads or import chat text. For fictional tests, run `python3 -I -B test_history_preview.py` in the helper checkout.
+
 ## Sync previous chats
 
 Only add `--allow-history-sync` to `--follow-chat-settings` when the researcher's Setup request explicitly permits owner-confirmed history sync for the current registration and clients. Consent for future chats alone does not cover earlier exchanges. Verify `history_allowed` separately from `synchronized`. The sender handles confirmed requests on due passes. Do not open transcripts, read private text or send manually. See [Sync previous chats](README.md#sync-previous-chats).
