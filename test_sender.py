@@ -346,6 +346,18 @@ class SenderTests(unittest.TestCase):
             self.assertFalse(invoke("--send-relay")["due"])
             clock.return_value = 1300
             self.assertEqual(invoke("--send-relay")["pending"], 0)
+            # The next settings check acknowledges an hours-long interval immediately.
+            # Delivery is timed from the previous pass, not from the acknowledgment.
+            policy.update(version=3, minutes=120)
+            clock.return_value = 1600
+            before = len(calls)
+            changed = invoke("--send-relay")
+            self.assertEqual((changed["minutes"], changed["version"], changed["due"]), (120, 3, False))
+            self.assertEqual(calls[before:], ["/v1/settings", "/v1/ack"])
+            clock.return_value = 8499
+            self.assertFalse(invoke("--send-relay")["due"])
+            clock.return_value = 8500
+            self.assertTrue(invoke("--send-relay")["due"])
             self.assertEqual(calls.count("/v1/upload"), 2)
 
     def test_stop_sharing_preserves_capture_pending_and_other_projects(self):
@@ -503,6 +515,112 @@ class SenderTests(unittest.TestCase):
             self.assertEqual(len(uploads), 2)
             self.assertEqual(sender.run()["Beta"]["pending"], 1)
             self.assertEqual(sender.run()["Alpha"]["pending"], 0)
+
+    def test_setup_joins_only_selected_folders_with_independent_intervals(self):
+        self.start()
+        third = self.home / "Unselected"
+        third.mkdir()
+        for root, alias in ((self.b, "Beta"), (third, "Other")):
+            self.command(root, INSTALL, "--install", "--register-sender", alias)
+        invalid = subprocess.run([sys.executable, "-I", "-B", INSTALL, "--join-timer"],
+                                 cwd=self.b, capture_output=True, text=True, timeout=15)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("requires --connect-project", invalid.stderr)
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            ids = dict(db.execute("SELECT alias,origin FROM projects"))
+        origin = "https://relay.invalid"
+        scope = (origin, account, "Alpha", ids["Alpha"])
+        routes = {name:dict(project=name, workspace=workspace, enabled=1, minutes=60, version=1, detail=0)
+                  for name, workspace in ids.items()}
+        routes["Alpha"]["minutes"] = 5
+        checks, sent = [], []
+        fail_ack = set()
+
+        def respond(url, action, token, data, before=None):
+            self.assertEqual(url, origin)
+            if action == "enroll":
+                return {"sender": account}
+            if action == "settings":
+                return {"sender": account, "routes": list(routes.values())}
+            if action == "connect-project":
+                self.assertEqual(data, dict(project="Beta", workspace=ids["Beta"], discussion=0, start_hourly=1))
+                return dict(project="Beta", workspace=ids["Beta"], discussion=0, enabled=routes["Beta"]["enabled"])
+            if action == "ack":
+                name = data["project"]
+                checks.append(name)
+                if name in fail_ack:
+                    raise relay.DeliveryError("Unconfirmed settings")
+                self.assertEqual(data["workspace"], ids[name])
+                return dict(version=routes[name]["version"])
+            self.assertEqual(action, "upload")
+            before()
+            sent.append(json.loads(data["content"])["project"])
+            return dict(path=data["path"], sha=blob_id(data["content"].encode()))
+
+        def join():
+            with patch.object(sys, "stdout", io.StringIO()):
+                relay.connect_project(self.b, origin, join_timer=True)
+
+        with patch.object(relay, "request", side_effect=respond), \
+                patch.object(relay, "keyring", return_value="0" * 64), \
+                patch.object(relay, "prompt", return_value="fake"), \
+                patch.object(relay.time, "time", return_value=1000) as clock:
+            with patch.object(relay.secrets, "token_hex", return_value="0" * 64):
+                relay.enroll(origin)
+            routes.pop("Other")
+            beta = routes.pop("Beta")
+            relay.send_once()
+            timer.check_first_upload(scope)
+            routes.update(Beta=beta, Other=dict(beta, project="Other", workspace=ids["Other"]))
+            self.note(third)
+            checks.clear()
+            fail_ack.add("Beta")
+            with self.assertRaises(relay.DeliveryError):
+                join()
+            fail_ack.clear()
+            timer.tick(scope)
+            self.assertEqual(checks, ["Beta", "Alpha"])
+            join()
+            join()
+            self.assertEqual(sent, ["Alpha"])
+            beta_ref = self.note(self.b)
+            checks.clear()
+            clock.return_value = 1300
+            timer.tick(scope)
+            self.assertEqual(checks, ["Alpha", "Beta"])
+            self.assertEqual(sent, ["Alpha", "Beta"])
+            self.note(self.b, beta_ref, {"finding": "The strips folded differently."})
+            self.assertEqual(sender.run()["Beta"]["pending"], 1)
+            join()
+            clock.return_value = 4899
+            timer.tick(scope)
+            self.assertEqual(sent, ["Alpha", "Beta"])
+            clock.return_value = 4900
+            beta.update(enabled=0, version=2)
+            join()
+            timer.tick(scope)
+            self.assertEqual(sent, ["Alpha", "Beta"])
+            beta.update(enabled=1, version=3)
+            self.command(self.b, INSTALL, "--stop-sharing")
+            checks.clear()
+            timer.tick(scope)
+            self.assertEqual(checks, ["Alpha"])
+            self.command(self.b, INSTALL, "--resume-sharing", "--include-pending")
+            beta["workspace"] = ids["Other"]
+            with self.assertRaises(relay.DeliveryError):
+                timer.tick(scope)
+            beta["workspace"] = ids["Beta"]
+            fail_ack.add("Alpha")
+            with self.assertRaises(relay.DeliveryError):
+                timer.tick(scope)
+            self.assertEqual(sent, ["Alpha", "Beta", "Beta"])
+            fail_ack.clear()
+            sender.unregister(self.b)
+            self.command(self.b, INSTALL, "--register-sender", "Beta")
+            checks.clear()
+            timer.tick(scope)
+            self.assertEqual(checks, ["Alpha"])
 
     def test_one_step_enable_checks_units_and_aborts_on_overrides(self):
         scope = ("https://relay.invalid", "a"*24, "Alpha", "b"*24)

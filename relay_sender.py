@@ -238,6 +238,43 @@ def scoped_project(db, scope):
     return project
 
 
+def timer_identity(project, origin, account, fingerprint):
+    alias, root, label, workspace, _, discussion = project
+    return encode([destination(origin, account), fingerprint, alias, root, label, workspace, discussion])
+
+
+def timer_projects(db, scope):
+    """Keep the installed unit's original pin. Add only explicit grants on the same pairing."""
+    first = scoped_project(db, scope)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_projects'").fetchone():
+        return [first]
+    origin, account, _, workspace = scope
+    fingerprint, = db.execute("SELECT fingerprint FROM relay WHERE id=1").fetchone()
+    rows = db.execute("SELECT p.alias,p.root,p.label,p.origin,p.baseline,p.discussion,t.identity "
+                      "FROM timer_projects t JOIN projects p ON p.origin=t.workspace "
+                      "WHERE t.workspace<>? ORDER BY p.alias", (workspace,))
+    return [first] + [row[:-1] for row in rows
+                      if row[-1] == timer_identity(row[:-1], origin, account, fingerprint)]
+
+
+def acknowledge(db, project, policy, origin, token):
+    """Confirm just the settings version. Never count a check-in as a delivery."""
+    name, _, _, workspace, _, consent = project
+    require(policy and policy["project"] == name and policy["workspace"] == workspace)
+    db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
+               "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
+    version = policy["version"]
+    old_version, last = db.execute("SELECT version,last_pass FROM relay_schedule WHERE workspace=?",
+                                   (workspace,)).fetchone() or (0, 0)
+    require(version >= old_version and consent in (0, 1))
+    discussion = bool(consent and policy["detail"])
+    ack = dict(project=name, workspace=workspace, version=version, effective=int(discussion))
+    require(request(origin, "ack", token, ack) == {"version": version})
+    db.execute("INSERT OR REPLACE INTO relay_schedule VALUES (?,?,?)", (workspace, version, last))
+    return dict(enabled=bool(policy["enabled"]), minutes=policy["minutes"], discussion=discussion,
+                version=version, due=last == 0 or time.time() >= last + 60 * policy["minutes"])
+
+
 def send_once(*, settings_only=False, scope=None):
     """One outbound check. A local launcher controls whether and when this runs."""
     results = {}
@@ -245,7 +282,7 @@ def send_once(*, settings_only=False, scope=None):
         require(db is not None)
         account = sender.sender_id(db)
         if scope is not None:
-            projects = [scoped_project(db, scope)]
+            projects = timer_projects(db, scope)
         else:
             projects = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias")
         # The registry lock excludes local stop/resume changes until the pass ends.
@@ -269,25 +306,14 @@ def send_once(*, settings_only=False, scope=None):
         require(db.execute("SELECT pin FROM destination").fetchall() == [(pin,)])
         token = keyring(origin, account, fingerprint)
         routes = policies(request(origin, "settings", token, {}), account)
-        db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
-                   "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
         for project in active:
-            name, _, _, workspace, _, consent = project
-            policy = routes.get(name)
-            if not policy or policy["workspace"] != workspace:
+            name, workspace = project[0], project[3]
+            try:
+                info = acknowledge(db, project, routes.get(name), origin, token)
+            except sender.ERRORS:
                 results[name] = {"unavailable": True}
                 continue
-            version = policy["version"]
-            old_version, last = db.execute("SELECT version,last_pass FROM relay_schedule WHERE workspace=?",
-                                           (workspace,)).fetchone() or (0, 0)
-            require(version >= old_version and consent in (0, 1))
-            discussion = bool(consent and policy["detail"])
-            ack = dict(project=name, workspace=workspace, version=version, effective=int(discussion))
-            require(request(origin, "ack", token, ack) == {"version": version})
-            db.execute("INSERT OR REPLACE INTO relay_schedule VALUES (?,?,?)", (workspace, version, last))
-            due = time.time() >= last + 60 * policy["minutes"]
-            info = dict(enabled=bool(policy["enabled"]), minutes=policy["minutes"],
-                        discussion=discussion, version=version, due=due)
+            version, discussion = info["version"], info["discussion"]
             results[name] = info
             try:
                 automatic = sync_automatic(project, account, origin, token, version,
@@ -297,7 +323,7 @@ def send_once(*, settings_only=False, scope=None):
             except sender.ERRORS:
                 automatic = False
                 info["automatic"] = "unavailable"
-            if settings_only or not info["enabled"] or not due:
+            if settings_only or not info["enabled"] or not info["due"]:
                 continue
             try:
                 inbox = Relay(origin, account, fingerprint, version)
@@ -597,8 +623,8 @@ def deliver_automatic(project, account, origin, token, version):
     return sent
 
 
-def connect_project(root, origin):
-    """Send registration metadata only. Never change an existing route or a timer."""
+def connect_project(root, origin, *, join_timer=False):
+    """Register metadata. Setup can also join this folder to an existing timer."""
     validate(origin)
     def lookup(db):
         require(db is not None)
@@ -623,9 +649,22 @@ def connect_project(root, origin):
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
         key, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
         data = dict(project=row[0],workspace=row[3],discussion=row[5])
-        result = request(origin, "connect-project", keyring(origin, account, key), data)
+        token = keyring(origin, account, key)
+        result = request(origin, "connect-project", token, dict(data, start_hourly=1) if join_timer else data)
         require(type(result.get("enabled")) is int and result["enabled"] in (0,1) and
                 result == dict(data, enabled=result["enabled"]))
+        if join_timer:
+            policy = policies(request(origin, "settings", token, {}), account).get(row[0])
+            require(lookup(db) == (account, row))
+            info = acknowledge(db, row, policy, origin, token)
+            db.execute("CREATE TABLE IF NOT EXISTS timer_projects (workspace TEXT PRIMARY KEY, identity TEXT NOT NULL)")
+            db.execute("INSERT OR REPLACE INTO timer_projects VALUES (?,?)",
+                       (row[3], timer_identity(row, origin, account, key)))
+    if join_timer:
+        print("Dashboard registration verified. Joined the desktop sender. No timer started.",
+              "Interval:", info["minutes"], "minutes. Sharing", "on." if info["enabled"] else "off.",
+              "No notes or conversations sent.")
+    else:
         print("Dashboard registration verified. Uploads", "already on." if result["enabled"] else "off.",
               "No notes or conversations sent. Refresh the dashboard.")
 

@@ -305,7 +305,7 @@ def run(args):
             if args.follow_chat_settings is not None:
                 return relay_sender.follow_chat_settings(root, *args.follow_chat_settings)
             if args.connect_project is not None:
-                relay_sender.connect_project(root, args.connect_project)
+                relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer)
                 return
             if args.pair_relay is not None or args.enroll_relay is not None:
                 if args.pair_relay is not None:
@@ -441,6 +441,8 @@ if __name__ == "__main__":
                       help="consent for this folder to automatically share future chats when allowed by the site")
     mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
                       help="link only this registration, pairing once with dashboard approval if needed")
+    parser.add_argument("--join-timer", action="store_true",
+                        help="with --connect-project, join this login's sender and start new routes with hourly summaries")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
     mode.add_argument("--relay-settings", action="store_true", help="check in and show settings without sending notes")
     mode.add_argument("--send-relay", action="store_true", help="one upload pass using the paired relay")
@@ -451,6 +453,8 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
     parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
+    if args.join_timer and args.connect_project is None:
+        parser.error("--join-timer requires --connect-project")
     if args.hook_client and not args.hooks:
         parser.error("--hook-client requires --hooks")
     if (args.hooks or args.receive_hook or args.auto_archive or args.archive_exchange is not None or

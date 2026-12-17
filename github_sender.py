@@ -216,7 +216,12 @@ def register(db, alias, root, discussion=False):
 
 def unregister(root):
     with registry() as db:
-        if db is None or db.execute("DELETE FROM projects WHERE root=?", (str(root),)).rowcount != 1:
+        if db is None:
+            raise ValueError("This folder is not registered")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_projects'").fetchone():
+            db.execute("DELETE FROM timer_projects WHERE workspace IN (SELECT origin FROM projects WHERE root=?)",
+                       (str(root),))
+        if db.execute("DELETE FROM projects WHERE root=?", (str(root),)).rowcount != 1:
             raise ValueError("This folder is not registered")
 
 

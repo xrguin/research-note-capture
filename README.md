@@ -6,6 +6,8 @@ With permission, [native hooks](#optional-native-hooks) are the primary record o
 
 **Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
 
+**Already running the sender?** Use the dashboard Setup prompt in each additional folder. It joins that folder to the existing timer and starts a new dashboard project with hourly summaries. Actual chat remains a separate choice.
+
 **Already paired and verified one upload?** If this login has one registered project, [enable the optional five-minute timer](#optional-five-minute-desktop-timer) in one step. Leave the research project and existing chats open.
 
 ## Research computer
@@ -89,7 +91,11 @@ After approval to share registration metadata, run the following at the research
 
 A paired login reuses its bound relay. Only the current project ID, workspace ID and discussion permission go in the registration body. For a first computer, run in your own terminal. Open the trusted dashboard yourself, choose **Pair computer**, paste the one displayed sender and fingerprint code, and approve within 15 minutes. The terminal waits for approval. It then saves a new device credential in the Linux login keyring through the existing enrollment process. Never paste a token or invitation secret into a chat. Do not overwrite a conflicting device or destination. Run the same command again if registration was interrupted after successful pairing.
 
-Refresh the dashboard. A new route starts with uploads off. An existing route retains its choices. A matching name with another workspace on the same login is a conflict. Registration does not start a timer or add the route to an existing timer. The host receiver requires separate enrollment for structured notes.
+Refresh the dashboard. The plain command above links metadata only. New routes created that way have uploads off and do not join a timer. A matching name with another workspace on the same login is a conflict.
+
+**Dashboard Setup** adds `--join-timer` to the command above with explicit permission for this folder. A new dashboard route starts with hourly basic or detailed summaries according to the local registration. This option sends a start flag, checks the saved interval and acknowledges the settings immediately. It records only this registration in the private desktop registry. Reconnecting preserves the current switch, interval, chat permissions and delivery history, even if sharing is off. No note or conversation is sent during setup. A running sender can send eligible pending summaries on its next due pass. Local stops and pauses still apply. The first pass is eligible at the next check. Unregistering removes this additional timer enrollment.
+
+This command does not install or start a timer. Check the existing user timer and the shared checkout path separately. If the sender is absent, report that automatic delivery is inactive. The host receiver requires separate enrollment for structured notes.
 
 ## Automatic conversation uploads
 
@@ -371,7 +377,7 @@ Only after reviewing all registrations and approving delivery, run `python3 -I -
 
 ## Optional five-minute desktop timer
 
-Use the source checkout on Linux with systemd user services. Keep the checkout in its trusted location. This timer serves one exact pairing and folder. A second enrollment will never join it automatically. Existing manual commands are unchanged. No project reinstall is needed.
+Use the source checkout on Linux with systemd user services. Keep the checkout in its trusted location. The original verified folder pins this timer to its pairing. It also checks folders explicitly joined through dashboard Setup on the same login. A local registration alone never joins. Keep the original folder registered while its timer is in use. Existing manual commands are unchanged. No project reinstall is needed.
 
 First confirm a successful manual upload with a verified receipt and a successful host import. Resolve pending or blocked items before setup. Use the Python that completed pairing. Run only with explicit approval to automate this project.
 
@@ -383,7 +389,7 @@ First confirm a successful manual upload with a verified receipt and a successfu
 
 The helper reuses the pairing, discovers the single project, checks the verified receipt, prepares the units, checks for conflicts and enables the user timer. No ID, password or code needs to be typed. The command stops if multiple folders are registered. After a restart, log in and unlock the keyring normally.
 
-**Multiple registered folders or manual preparation** — choose the one folder to automate. Verify the approved origin and three enrollment IDs. The following assumes the four named shell variables contain those values.
+**Multiple registered folders or manual preparation** — choose the verified folder to pin the timer to. Verify the approved origin and three enrollment IDs. The following assumes the four named shell variables contain those values.
 
 ```sh
 cd "$HOME/research-note-capture"
@@ -400,6 +406,6 @@ systemctl --user list-timers project-monitor-send.timer
 systemctl --user show project-monitor-send.service -p Result -p ExecMainStatus -p ExecMainExitTimestamp
 ```
 
-The first check is due about 30 seconds after activation. Further checks run five minutes after each pass finishes. Each check fetches current settings and acknowledges only the selected folder. Longer dashboard intervals delay sending. Shorter ones still wait for the next check. Sleeping, logging out, a locked keyring or a paused folder can delay delivery. Check status after the first tick. A successful check with nothing due creates no upload. The timer cannot create notes, run a model or send messages. Routine service output is discarded. Use manual status checks for diagnostics.
+The first check is due about 30 seconds after activation. Further checks run five minutes after each pass finishes. Each check fetches settings once, then acknowledges and evaluates each included folder independently. The saved interval runs from that folder’s last successful pass, including an empty pass. No new file is written for an unchanged exchange. Longer dashboard intervals delay sending. Shorter ones still wait for the next check. Sleeping, logging out, a locked keyring or a paused folder can delay delivery. Check status after the first tick. A successful check with nothing due creates no upload. The timer cannot create notes, run a model or send messages. Routine service output is discarded. Use manual status checks for diagnostics.
 
 To stop future checks, run `systemctl --user disable --now project-monitor-send.timer`. A request in progress may finish. Stop the timer before updating the shared checkout and verify the reviewed release before restarting it.

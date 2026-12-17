@@ -1,4 +1,4 @@
-"""Enable a per-login systemd timer for one previously verified HTTPS route."""
+"""One per-login timer for a verified route and folders explicitly joined in Setup."""
 import argparse
 import json
 import os
@@ -92,8 +92,9 @@ def check_first_upload(scope):
 
 
 def tick(scope):
-    result = relay.send_once(scope=scope)[scope[2]]
-    require(not any(result.get(key) for key in ("unavailable", "unconfirmed", "blocked", "pending")))
+    results = relay.send_once(scope=scope)
+    require(scope[2] in results and not any(result.get(key) for result in results.values()
+            for key in ("unavailable", "unconfirmed", "blocked", "pending")))
 
 
 def single_route():
