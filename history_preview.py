@@ -45,9 +45,55 @@ def instant(value):
     return stamp.astimezone(timezone.utc)
 
 
-def info(path, folder=False):
+def private_group(uid, gid, passwd, groups, nss):
+    """Conservative local user-private group check. Never query a directory service."""
+    sources = {}
+    for line in nss.splitlines():
+        key, _, value = line.partition("#")[0].partition(":")
+        if key.strip() in ("passwd", "group", "initgroups"):
+            if key.strip() in sources or value.split() not in (["files"], ["files", "systemd"]):
+                return False
+            sources[key.strip()] = True
+    if not {"passwd", "group"} <= sources.keys() or uid < 1000 or gid < 1000:
+        return False
+    users = [line.split(":") for line in passwd.splitlines() if line and not line.startswith("#")]
+    entries = [line.split(":") for line in groups.splitlines() if line and not line.startswith("#")]
+    if any(len(u) != 7 or not u[2].isdigit() or not u[3].isdigit() for u in users):
+        return False
+    if any(len(g) != 4 or not g[2].isdigit() for g in entries):
+        return False
+    owners = [u for u in users if int(u[2]) == uid or int(u[3]) == gid]
+    if len(owners) != 1 or int(owners[0][2]) != uid or int(owners[0][3]) != gid:
+        return False
+    name = owners[0][0]
+    same = [g for g in entries if g[0] == name or int(g[2]) == gid]
+    return (bool(name) and len(same) == 1 and same[0][0] == name and int(same[0][2]) == gid and
+            same[0][3] in ("", name) and sum(u[0] == name for u in users) == 1)
+
+
+def private_group_write(path, s):
+    if not sys.platform.startswith("linux") or s.st_gid != os.getgid():
+        return False
+    try:
+        if "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False):
+            return False
+        return private_group(s.st_uid, s.st_gid, *(Path("/etc", f).read_text(encoding="utf-8")
+                             for f in ("passwd", "group", "nsswitch.conf")))
+    except (OSError, AttributeError, UnicodeError, ValueError):
+        return False
+
+
+def info(path, folder=False, *, marker_root=None, source=False):
     s = path.lstat()
-    check(path.is_absolute() and path.resolve() == path and s.st_uid == os.getuid() and not s.st_mode & 0o022)
+    check(path.is_absolute() and path.resolve() == path and s.st_uid == os.getuid() and not s.st_mode & 0o002)
+    if s.st_mode & 0o020:
+        if marker_root is not None:
+            # The three integrity-checked markers can inherit umask 0002 under a 0700 root.
+            check(marker_root.name == ".project-monitor" and marker_root in path.parents)
+            info(marker_root, True)
+            check(not marker_root.lstat().st_mode & 0o077)
+        else:
+            check(source and private_group_write(path, s))
     check(stat.S_ISDIR(s.st_mode) if folder else stat.S_ISREG(s.st_mode) and s.st_nlink == 1)
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
 
@@ -55,7 +101,7 @@ def info(path, folder=False):
 def query(path, sql, params=(), index=False):
     # Immutable avoids journal recovery and new SQLite sidecars. Ignore a live index WAL
     # only for discovery, flagging incomplete results. Never ignore pending monitor writes.
-    before = info(path)
+    before = info(path, source=index)
     check(not os.path.lexists(str(path)+"-journal"))
     check(index or not os.path.lexists(str(path)+"-wal"))
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
@@ -63,7 +109,7 @@ def query(path, sql, params=(), index=False):
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
         rows = db.execute(sql, params).fetchall()
-    check(info(path) == before and not os.path.lexists(str(path)+"-journal"))
+    check(info(path, source=index) == before and not os.path.lexists(str(path)+"-journal"))
     return rows
 
 
@@ -97,16 +143,17 @@ def scope(root, home, alias):
 def sources(root, home, client):
     if client == "claude":
         folder = home / ".claude/projects" / re.sub("[^a-zA-Z0-9]", "-", str(root))
-        info(folder, True)
+        for parent in (home / ".claude", folder.parent, folder):
+            info(parent, True, source=True)
         return [(p.stem, p) for p in folder.iterdir() if p.suffix == ".jsonl"], False
     folder = home / ".codex"
-    info(folder, True)
+    info(folder, True, source=True)
     indexes = [p for p in folder.glob("state_*.sqlite") if re.fullmatch(r"state_\d+\.sqlite", p.name)]
     index, = indexes
     # Never walk the global Codex session directories. Request paths for this cwd only.
     found = query(index, "SELECT id,rollout_path FROM threads WHERE cwd COLLATE BINARY=?", (str(root),), index=True)
     wal = Path(str(index)+"-wal")
-    return [(i, Path(p)) for i, p in found], wal.exists() and info(wal)[2] > 0
+    return [(i, Path(p)) for i, p in found], wal.exists() and info(wal, source=True)[2] > 0
 
 
 def safe_text(body):
@@ -217,8 +264,12 @@ def scan(client, session, path, root, home, first, *, collect=None):
         parts = path.relative_to(home / ".codex").parts
         check((len(parts) == 5 and parts[0] == "sessions" and all(x.isdigit() for x in parts[1:4]))
               or (len(parts) == 2 and parts[0] == "archived_sessions"))
+        for parent in path.parents:
+            if parent == home / ".codex":
+                break
+            info(parent, True, source=True)
         check(path.name.startswith("rollout-") and path.name.endswith("-"+session+".jsonl"))
-    before = info(path)
+    before = info(path, source=True)
     result = Counter(sessions=1)
     pending, selected = None, []
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -244,7 +295,7 @@ def scan(client, session, path, root, home, first, *, collect=None):
                 if pending:
                     result["incomplete"] += 1
                 pending = (stamp, valid) if event == "ask" else None
-    check(before == info(path))
+    check(before == info(path, source=True))
     if pending:
         result["incomplete"] += 1
     # Never release even the first pair if a later line changes folder or session.

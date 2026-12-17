@@ -4,10 +4,12 @@ from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import ssl
+import subprocess
 import sys
 import warnings
 import time
@@ -786,7 +788,37 @@ def deliver_automatic(project, account, origin, token, version):
     return sent
 
 
-def connect_project(root, origin, *, join_timer=False):
+def github_fingerprint(root):
+    """A grouping hint only. Read the exact checkout's local origin, without contacting GitHub."""
+    if not (root / ".git").exists() or (root / ".git").is_symlink():
+        return None
+    env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5).stdout
+    try:
+        if git("rev-parse", "--show-toplevel") != os.fsencode(root) + b"\n":
+            return None
+        raw = git("config", "--local", "--no-includes", "--null", "--get-all", "remote.origin.url")
+        if raw.count(b"\0") != 1 or not raw.endswith(b"\0"):
+            return None
+        url = raw[:-1].decode("ascii").lower()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com(?::22)?/)"
+                         r"([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)/([a-z0-9._-]{1,104})/?", url)
+    if not match:
+        return None
+    owner, repo = match.groups()
+    repo = repo.removesuffix(".git")
+    if not repo or repo in (".", "..") or len(repo) > 100 or "--" in owner:
+        return None
+    return hashlib.sha256(f"project-monitor:github:v1:{owner}/{repo}".encode("ascii")).hexdigest()
+
+
+def connect_project(root, origin, *, join_timer=False, match_github=False):
     """Register metadata. Setup can also join this folder to an existing timer."""
     validate(origin)
     def lookup(db):
@@ -812,8 +844,11 @@ def connect_project(root, origin, *, join_timer=False):
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
         key, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
         data = dict(project=row[0],workspace=row[3],discussion=row[5])
+        registration = dict(data, start_hourly=1) if join_timer else dict(data)
+        if match_github:
+            registration["github_fingerprint"] = github_fingerprint(root)
         token = keyring(origin, account, key)
-        result = request(origin, "connect-project", token, dict(data, start_hourly=1) if join_timer else data)
+        result = request(origin, "connect-project", token, registration)
         require(type(result.get("enabled")) is int and result["enabled"] in (0,1) and
                 result == dict(data, enabled=result["enabled"]))
         if join_timer:
@@ -823,6 +858,9 @@ def connect_project(root, origin, *, join_timer=False):
             db.execute("CREATE TABLE IF NOT EXISTS timer_projects (workspace TEXT PRIMARY KEY, identity TEXT NOT NULL)")
             db.execute("INSERT OR REPLACE INTO timer_projects VALUES (?,?)",
                        (row[3], timer_identity(row, origin, account, key)))
+    if match_github:
+        print("GitHub matching hint registered. Grouping needs administrator review." if
+              registration["github_fingerprint"] else "GitHub matching unavailable. Use manual grouping.")
     if join_timer:
         print("Dashboard registration verified. Joined the desktop sender. No timer started.",
               "Interval:", info["minutes"], "minutes. Sharing", "on." if info["enabled"] else "off.",

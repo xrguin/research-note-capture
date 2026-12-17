@@ -88,6 +88,71 @@ class Import(unittest.TestCase):
         self.options.approve = snapshot[0]["snapshot"]
         return snapshot
 
+    def test_group_writable_markers_under_private_root_and_private_sources(self):
+        folder = self.root / ".project-monitor"
+        repo = folder / ".research-notes/entries.git"
+        markers = [folder / ".gitignore", repo / "labpilot-store", repo / "config"]
+        for path in markers:
+            path.chmod(0o664)
+        report = json.loads(self.python(SCRIPT, *self.flags, "--preview"))
+        self.assertEqual(report["total"], 2)
+        for directory in (self.folder, self.home / ".codex"):
+            directory.chmod(0o775)
+        for logfile in (self.cl, self.cx, self.index):
+            logfile.chmod(0o664)
+        with patch.object(native.local, "private_group_write", return_value=True):
+            self.assertEqual(self.load()[0]["total"], 2)
+            self.cl.chmod(0o666)
+            self.assertEqual(self.load()[0]["total"], 1)
+            markers[0].chmod(0o666)
+            with self.assertRaises(ValueError):
+                self.load()
+            markers[0].chmod(0o664)
+            folder.chmod(0o750)
+            with self.assertRaises(ValueError):
+                self.load()
+            folder.chmod(0o700)
+        with patch.object(native.local, "private_group_write", return_value=False):
+            result = self.load()[0]
+            self.assertEqual(result["total"], 0)
+            self.assertEqual({c["status"] for c in result["clients"].values()}, {"source_unavailable"})
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
+    def test_private_user_groups_exclude_shared_or_unknown_identities(self):
+        passwd = "pat:x:1001:1002:Pat:/home/pat:/bin/sh"
+        group = "pat:x:1002:"
+        nss = "passwd: files systemd\ngroup: files systemd"
+        private = native.local.private_group
+        self.assertTrue(private(1001, 1002, passwd, group, nss))
+        for users, groups, services in [(passwd, group+"someone", nss), (passwd, "staff:x:1002:", nss),
+                (passwd+"\nother:x:1003:1002::/:/", group, nss), (passwd, group, nss+" ldap"),
+                (passwd, group+"\nother:x:1002:", nss), (passwd, group, ""), ("broken",group,nss)]:
+            self.assertFalse(private(1001,1002,users,groups,services))
+        with patch.object(native.local.os, "listxattr", return_value=["system.posix_acl_access"]), \
+                patch.object(native.local, "private_group", return_value=True) as inspect:
+            self.assertFalse(native.local.private_group_write(self.cl,self.cl.stat()))
+            inspect.assert_not_called()
+
+    def test_reinstall_bound_only_narrows_selection_and_changes_approval(self):
+        initial = self.approve()
+        self.options.before = "2099-01-01T00:00:00Z"
+        self.assertEqual(self.load()[0], initial[0])
+        self.options.before = "2020-03-02T10:12:31Z"
+        revised = self.load()
+        self.assertEqual(revised[0]["total"], 2)
+        self.assertNotEqual(initial[0]["snapshot"], revised[0]["snapshot"])
+        with self.assertRaises(relay.DeliveryError):
+            native.upload(self.root,self.options,*revised)
+        report = json.loads(self.python(SCRIPT,*self.flags,"--before","2020-03-02T10:12:30Z","--preview"))
+        self.assertEqual(report["total"], 0)
+        self.assertEqual(report["before_utc"], "2020-03-02T10:12:30.000Z")
+        self.options.before = "2020-03-02"
+        with self.assertRaises(relay.DeliveryError):
+            self.load()
+        self.assertFalse(self.requests)
+        self.key.assert_not_called()
+
     def test_offline_preview_both_clients_then_exact_approval(self):
         self.cl_answer["message"]["content"].insert(0,dict(type="thinking",thinking="fictional thinking"))
         self.write(self.cl,self.cl_user,self.cl_answer)

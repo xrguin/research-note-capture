@@ -36,7 +36,7 @@ def boundary(root, first):
     folder = root / ".project-monitor"
     repo = root / sender.STATE / "entries.git"
     markers = [folder / ".gitignore", repo / "config", repo / "labpilot-store"]
-    times = [local.info(p)[3] for p in markers]
+    times = [local.info(p, marker_root=folder)[3] for p in markers]
     require(markers[0].read_bytes() == b"*\n" and times[0] <= times[1] <= times[2])
     require(times[2] - times[0] < 300 * 10**9)
     require(markers[-1].read_bytes() == f"labpilot-v1\n{repo}\n".encode() +
@@ -68,7 +68,12 @@ def folder_identity(root, options):
     require(controls[sender.AUTO_GRANT].startswith(identity + "/") and int(controls[sender.AUTO_WINDOW]) > 0)
     stamp = hooks.fingerprint(controls[sender.AUTO_GRANT], controls[sender.AUTO_WINDOW], enrollment,
                               controls.get("pause-epoch"))
-    return account, stamp, sorted(clients), boundary(root, first)
+    cutoff = boundary(root, first)
+    before = getattr(options, "before", None)
+    if before is not None:
+        require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", before))
+        cutoff = min(cutoff, local.instant(before))
+    return account, stamp, sorted(clients), cutoff
 
 
 def build_pair(root, options, client, session, row):
@@ -190,6 +195,7 @@ def main():
     for field in ("project", "workspace", "origin", "job"):
         parser.add_argument("--"+field, required=True)
     parser.add_argument("--version", type=int, required=True)
+    parser.add_argument("--before", help="earlier exclusive UTC ceiling for a verified original installation")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preview", action="store_true", help="offline counts and snapshot fingerprint only")
     mode.add_argument("--approve", metavar="SNAPSHOT", help="send exactly the reviewed snapshot for this one job")

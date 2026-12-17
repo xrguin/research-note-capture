@@ -307,7 +307,8 @@ def run(args):
                                                          allow_history=args.allow_history_sync,
                                                          allow_admin_history=args.allow_admin_history_sync)
             if args.connect_project is not None:
-                relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer)
+                relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer,
+                                             match_github=args.match_github)
                 return
             if args.pair_relay is not None or args.enroll_relay is not None:
                 if args.pair_relay is not None:
@@ -448,6 +449,8 @@ if __name__ == "__main__":
                          help="permit confirmed history requests from all dashboard administrators for this registration and approved clients")
     history.add_argument("--allow-history-sync", action="store_true",
                         help="also permit owner-confirmed history requests for this registration and approved clients")
+    parser.add_argument("--match-github", action="store_true",
+                        help="with --connect-project, share a GitHub origin fingerprint for grouping suggestions")
     parser.add_argument("--join-timer", action="store_true",
                         help="with --connect-project, join this login's sender and start new routes with hourly summaries")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
@@ -464,6 +467,8 @@ if __name__ == "__main__":
         parser.error("--allow-admin-history-sync requires --follow-chat-settings")
     if args.allow_history_sync and args.follow_chat_settings is None:
         parser.error("--allow-history-sync requires --follow-chat-settings")
+    if args.match_github and args.connect_project is None:
+        parser.error("--match-github requires --connect-project")
     if args.join_timer and args.connect_project is None:
         parser.error("--join-timer requires --connect-project")
     if args.hook_client and not args.hooks:

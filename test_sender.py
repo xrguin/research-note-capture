@@ -516,6 +516,69 @@ class SenderTests(unittest.TestCase):
             self.assertEqual(sender.run()["Beta"]["pending"], 1)
             self.assertEqual(sender.run()["Alpha"]["pending"], 0)
 
+    def test_match_github_reads_one_local_origin_only(self):
+        self.assertIsNone(relay.github_fingerprint(self.a))
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.a, capture_output=True, check=True)
+        git("init", "-q")
+        self.assertIsNone(relay.github_fingerprint(self.a))
+        expected = hashlib.sha256(b"project-monitor:github:v1:alpha-lab/bridge.study").hexdigest()
+        for url in ("https://GitHub.com/Alpha-Lab/BRIDGE.study.git/", "git@github.com:alpha-lab/Bridge.Study.git",
+                    "ssh://git@github.com:22/alpha-lab/bridge.study", "https://github.com/alpha-lab/bridge.study"):
+            git("config", "remote.origin.url", url)
+            self.assertEqual(relay.github_fingerprint(self.a), expected)
+        sub = self.a / "sub"
+        sub.mkdir()
+        self.assertIsNone(relay.github_fingerprint(sub))
+        self.assertIsNone(relay.github_fingerprint(self.b))
+        git("config", "--add", "remote.origin.url", "https://github.com/unrelated/bridge.study")
+        self.assertIsNone(relay.github_fingerprint(self.a))
+        git("config", "--replace-all", "remote.origin.url", "https://github.com/fork/bridge.study")
+        self.assertNotEqual(relay.github_fingerprint(self.a), expected)
+        for url in ("https://github.com.attacker.invalid/a/b", "https://name:secret@github.com/a/b",
+                    "https://github.com/a/b?q=secret", "git@github.com:a/b#tip", "https://github.com/a/b/c",
+                    "http://github.com/a/b", "https://github.com/a/../", "file:///path", "ext::echo bad",
+                    "https://github.com/a/b\n", "https://github.com/a/é", "ssh://other@github.com/a/b"):
+            git("config", "remote.origin.url", url)
+            self.assertIsNone(relay.github_fingerprint(self.a))
+        with patch.object(relay.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(relay.github_fingerprint(self.a))
+        failed = subprocess.run([sys.executable, "-I", "-B", INSTALL, "--match-github", "--sender-status"],
+                                cwd=self.a, capture_output=True, text=True)
+        self.assertIn("--match-github requires --connect-project", failed.stderr)
+
+    def test_matching_registration_opt_in_and_scope(self):
+        self.start()
+        origin = "https://relay.invalid"
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            workspace, = db.execute("SELECT origin FROM projects WHERE alias='Alpha'").fetchone()
+        expected = dict(project="Alpha", workspace=workspace, discussion=0)
+        bodies = []
+        def respond(url, action, token, data, before=None):
+            if action == "enroll":
+                return {"sender": account}
+            self.assertEqual(action, "connect-project")
+            bodies.append(data)
+            return dict(expected, enabled=0)
+        with patch.object(relay, "request", side_effect=respond), patch.object(relay, "prompt", return_value="fake"), \
+                patch.object(relay, "keyring", return_value="0" * 64), patch.object(sys, "stdout", io.StringIO()) as out, \
+                patch.object(relay, "github_fingerprint", side_effect=["a" * 64, None]) as detect:
+            with patch.object(relay.secrets, "token_hex", return_value="0" * 64):
+                relay.enroll(origin)
+            relay.connect_project(self.a, origin)
+            detect.assert_not_called()
+            relay.connect_project(self.a, origin, match_github=True)
+            relay.connect_project(self.a, origin, match_github=True)
+            detect.assert_called_with(self.a)
+            self.assertEqual(bodies, [expected, dict(expected, github_fingerprint="a" * 64),
+                                      dict(expected, github_fingerprint=None)])
+            self.assertNotIn("a" * 64, out.getvalue())
+            self.command(self.a, INSTALL, "--stop-sharing")
+            with self.assertRaises(relay.DeliveryError):
+                relay.connect_project(self.a, origin, match_github=True)
+            self.assertEqual(detect.call_count, 2)
+
     def test_setup_joins_only_selected_folders_with_independent_intervals(self):
         self.start()
         third = self.home / "Unselected"
