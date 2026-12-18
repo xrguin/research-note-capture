@@ -42,7 +42,7 @@ class Archive(unittest.TestCase):
             self.account = sender.sender_id(db)
             workspace, = db.execute("SELECT origin FROM projects").fetchone()
         self.policy = dict(project="Bridges", workspace=workspace, version=1, enabled=1, minutes=5, detail=1)
-        self.requests, self.items = [], {}
+        self.requests, self.items, self.status_reports = [], {}, []
         self.archive, self.lost = 0, False
         self.since = 1234
         self.enterContext(patch.object(relay, "keyring", return_value="a" * 64))
@@ -74,6 +74,15 @@ class Archive(unittest.TestCase):
         if action=="auto-check":
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],version=self.policy["version"]))
             return dict(version=data["version"],since=self.since)
+        if action == "chat-status":
+            before()
+            self.assertEqual(set(data), {"version","project","workspace","since","captured","oldest","pending","state"})
+            if data["since"] != self.since:
+                raise ValueError("stale status")
+            self.assertEqual((data["workspace"],data["project"],data["since"]),
+                             (self.policy["workspace"],self.policy["project"],self.since))
+            self.status_reports.append(data)
+            return dict(version=data["version"])
         if action == "upload":
             before()
             self.summary = data
@@ -271,6 +280,167 @@ class Archive(unittest.TestCase):
         self.assertEqual(self.requests.count("auto-chat"),3)
         self.assertEqual(len(self.items),2)
         self.assertEqual(json.loads(self.python(fixtures.SOURCE,"--auto-archive","status"))["verified_count"],2)
+
+    def queue_pairs(self, count, *, question="Why repeat?"):
+        import conversation_hooks as hooks
+        with sender.workspace(self.root/sender.STATE) as (pub,_), hooks.store(self.root) as db, db:
+            for _ in range(count):
+                for event in (dict(hook_event_name=hooks.PROMPT,prompt=question),
+                              dict(hook_event_name=hooks.STOP,last_assistant_message="A support moved. 雪")):
+                    hooks.record(db,"claude","claude-"+"b"*16,event,pub.control("pause-epoch"),
+                                 hooks.enrollment(pub),hooks.automatic_stamp(pub))
+
+    def test_entire_due_queue_goes_once_and_new_arrivals_keep_the_web_interval(self):
+        self.policy.update(minutes=120)
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(13)
+        self.assertFalse(self.tick(8199)["due"])
+        self.assertFalse(self.items)
+        self.assertEqual(self.status_reports[-1]["pending"],13)
+        self.assertEqual(self.status_reports[-1]["state"],"waiting")
+        def arriving(url,action,token,data,before=None):
+            if action=="auto-chat" and not self.items:
+                self.queue_pairs(1)  # An active hook can record during HTTPS.
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=arriving):
+            result=self.tick(8200)
+        self.assertEqual((result["auto_verified"],result["chat_pending"]),(13,1))
+        self.assertEqual(len(self.items),13)
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertEqual(self.status_reports[-1]["pending"],1)
+        self.assertTrue(self.status_reports[-1]["captured"])
+        self.assertFalse(self.tick(15399)["due"])
+        self.assertEqual(self.tick(15400)["auto_verified"],1)
+        self.assertEqual(self.status_reports[-1]["pending"],0)
+        self.assertIsNone(self.status_reports[-1]["oldest"])
+        self.assertEqual(len(self.items),14)
+        self.assertEqual(self.auto()["verified_count"],14)
+
+    def test_lost_reply_in_second_page_resumes_only_unfinished_work_on_next_check(self):
+        self.policy.update(minutes=300)
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(8)
+        def lost_once(url,action,token,data,before=None):
+            if action=="auto-chat":
+                self.lost=len(self.items)==6
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=lost_once):
+            self.assertTrue(self.tick(19000)["unconfirmed"])
+        self.assertEqual(len(self.items),7)
+        self.assertEqual(self.status_reports[-1]["state"],"delayed")
+        self.lost=False
+        self.queue_pairs(1)
+        self.assertEqual(self.auto()["pending"],3)
+        self.assertNotIn("auto_verified",relay.send_once(settings_only=True)["Bridges"])
+        restart=self.tick(19300)
+        self.assertFalse(restart["due"])
+        self.assertEqual(restart["auto_verified"],2)
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertEqual(self.requests.count("auto-chat"),9)
+        self.assertEqual(self.tick(37000)["auto_verified"],1)
+        self.assertEqual(len(self.items),9)
+
+    def test_fair_rounds_continue_across_busy_windows_but_bound_stalls(self):
+        order = []
+        class Queue:
+            def __init__(self, name, length):
+                self.name, self.remaining = name, length
+                self.info = dict(auto_verified=0)
+            def page(self, scope, deadline):
+                order.append(self.name)
+                if self.remaining == -1:
+                    raise relay.ChatThrottled("stalled")
+                self.remaining -= 1
+                self.info["auto_verified"] += 1
+                if self.name == "A" and self.remaining:
+                    raise relay.ChatThrottled("busy")
+                return self.remaining > 0
+            def delay(self, scope):
+                self.delayed = True
+        a,b,stuck = Queue("A",5),Queue("B",2),Queue("C",-1)
+        with patch.object(relay.time, "sleep") as sleep:
+            relay.drain_chats([a,b],None,float("inf"))
+            self.assertEqual(order, list("ABABAAA"))
+            self.assertEqual(sleep.call_count,4)
+            relay.drain_chats([stuck],None,float("inf"))
+            self.assertTrue(stuck.delayed)
+            self.assertEqual(sleep.call_count,6)
+
+    def test_429_yields_registry_and_rechecks_scope_and_policy(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(7)
+        limited=[]
+        def throttle(url,action,token,data,before=None):
+            if action=="auto-chat" and not limited and len(self.items)==5:
+                limited.append(True)
+                raise relay.ChatThrottled("fictional throttle")
+            return self.endpoint(url,action,token,data,before)
+        def switch_off(seconds):
+            with sender.registry() as db:
+                self.assertEqual(sender.sender_id(db),self.account)
+            self.since=0
+        with patch.object(relay,"request",side_effect=throttle), patch.object(relay.time,"sleep",side_effect=switch_off):
+            self.assertTrue(self.tick(1300)["unconfirmed"])
+        self.assertEqual(len(self.items),5)
+        self.assertEqual(self.auto()["pending"],2)
+        self.tick(1600)
+        self.assertFalse(self.auto()["synchronized"])
+        self.assertEqual(len(self.items),5)
+
+    def test_timer_continuation_keeps_original_pin_and_handles_throttle(self):
+        self.policy.update(minutes=120)
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(11)
+        scope=("https://relay.invalid",self.account,"Bridges",self.policy["workspace"])
+        self.clock.return_value=8200
+        limited=[]
+        def throttle(url,action,token,data,before=None):
+            if action=="auto-chat" and not limited:
+                limited.append(True)
+                raise relay.ChatThrottled("fictional throttle")
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=throttle), patch.object(relay.time,"sleep") as sleep:
+            self.assertEqual(relay.send_once(scope=scope)["Bridges"]["auto_verified"],11)
+            sleep.assert_called_once()
+        self.assertEqual(len(self.items),11)
+        self.queue_pairs(6)
+        self.clock.return_value=15400
+        with patch.object(relay.time,"monotonic",side_effect=lambda: 200 if len(self.items)>=16 else 0):
+            self.assertTrue(relay.send_once(scope=scope)["Bridges"]["unconfirmed"])
+        self.assertEqual(self.auto()["pending"],1)
+        self.clock.return_value=15700
+        self.assertEqual(relay.send_once(scope=scope)["Bridges"]["auto_verified"],1)
+        self.assertEqual(len(self.items),17)
+
+    def test_oversized_chat_remains_pending_while_next_eligible_items_are_delivered(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(1,question="x"*68000)
+        self.queue_pairs(6)
+        result=self.tick(1300)
+        self.assertTrue(result["unconfirmed"])
+        self.assertEqual(result["auto_verified"],6)
+        self.assertEqual(self.status_reports[-1]["state"],"blocked")
+        self.assertEqual(self.status_reports[-1]["pending"],1)
+        self.assertEqual(self.auto()["verified_count"],6)
+
+    def test_status_outage_does_not_change_a_delivery_receipt(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(2)
+        def unavailable(url,action,token,data,before=None):
+            if action=="chat-status":
+                raise relay.DeliveryError("status unavailable")
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=unavailable):
+            result=self.tick(1300)
+        self.assertTrue(result["chat_status_unconfirmed"])
+        self.assertEqual(result["auto_verified"],2)
+        self.assertEqual(self.auto()["pending"],0)
 
     def test_auto_off_reopened_and_local_disable(self):
         self.auto("enable")

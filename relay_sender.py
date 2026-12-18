@@ -13,7 +13,7 @@ import subprocess
 import sys
 import warnings
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 import codex_note
 import github_sender as sender
@@ -68,12 +68,16 @@ def prompt():
     return code
 
 
+class ChatThrottled(DeliveryError):
+    """The relay refused the write before acquiring the device lease."""
+
+
 def request(origin, action, secret, data, before=None):
     connection = None
     try:
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
-                           "auto-check", "auto-chat",
+                           "auto-check", "auto-chat", "chat-status",
                            "attachment", "pair-status", "connect-project"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -90,6 +94,8 @@ def request(origin, action, secret, data, before=None):
         response = connection.getresponse()
         if action == "check" and response.status == 403:
             return None
+        if action == "auto-chat" and response.status == 429:
+            raise ChatThrottled("Chat delivery rate limited")
         require(response.status == 200)
         limit = 32768 if action == "settings" else 1024
         raw = response.read(limit + 1)
@@ -97,6 +103,8 @@ def request(origin, action, secret, data, before=None):
         result = json.loads(raw, object_pairs_hook=codex_note._unique)
         require(isinstance(result, dict))
         return result
+    except ChatThrottled:
+        raise
     except Exception:
         raise DeliveryError("Relay request unavailable or unconfirmed") from None
     finally:
@@ -282,6 +290,10 @@ def acknowledge(db, project, policy, origin, token):
 def send_once(*, settings_only=False, scope=None):
     """One outbound check. A local launcher controls whether and when this runs."""
     results = {}
+    drains = []
+    # Existing desktop services have a four-minute timeout. Leave headroom
+    # for an in-flight HTTPS request and persist unfinished work across ticks.
+    deadline = time.monotonic() + 165 if scope is not None else float("inf")
     with sender.registry() as db:
         require(db is not None)
         account = sender.sender_id(db)
@@ -327,7 +339,11 @@ def send_once(*, settings_only=False, scope=None):
             except sender.ERRORS:
                 automatic = False
                 info["automatic"] = "unavailable"
-            if settings_only or not info["enabled"] or not info["due"]:
+            if settings_only or not info["enabled"]:
+                continue
+            if not info["due"]:
+                if automatic:
+                    plan_chats(db, drains, project, account, origin, token, info, start=False)
                 continue
             try:
                 inbox = Relay(origin, account, fingerprint, version)
@@ -336,16 +352,14 @@ def send_once(*, settings_only=False, scope=None):
                 stats = sender.process(account, project, inbox, standard_only=not discussion, source_for=source_for)
                 stats.pop("discussion")
                 info.update(stats)
-                if not (stats["blocked"] or stats.get("unconfirmed")):
+                if not (stats["blocked"] or stats.get("unconfirmed") or stats.get("pending")):
                     db.execute("UPDATE relay_schedule SET last_pass=? WHERE workspace=?",
                                (int(time.time()), workspace))
-                    if discussion and not stats.get("pending"):
+                    if discussion:
                         try:
                             receipt = deliver_exchange(project, account, origin, token, version)
                             if receipt:
                                 info["archive"] = receipt
-                            if automatic:
-                                info["auto_verified"] = deliver_automatic(project, account, origin, token, version)
                         except sender.ERRORS:
                             info["archive"] = "unconfirmed"
                             info["unconfirmed"] = True
@@ -360,6 +374,12 @@ def send_once(*, settings_only=False, scope=None):
                                 info["unconfirmed"] = True
             except sender.ERRORS:
                 info["unavailable"] = True
+            if automatic:
+                held = any(info.get(k) for k in ("pending", "blocked", "unavailable", "unconfirmed"))
+                plan_chats(db, drains, project, account, origin, token, info, start=not held, held=held)
+    # Release the registry between pages, especially while waiting for the
+    # device rate window. Every continuation rechecks the original pins.
+    drain_chats(drains, scope, deadline)
     return results
 
 
@@ -405,6 +425,10 @@ def source_link(pub, project, slot, rev, automatic, origin, token, version):
 
 class AgentNotice(DeliveryError):
     """A previously sealed exchange contains a machine-generated task notice."""
+
+
+class ChatTooLarge(DeliveryError):
+    """Keep a sealed oversized item locally without starving later turns."""
 
 
 def exchange(pub, host, account, project, origin, selection, *, automatic=None):
@@ -457,7 +481,8 @@ def chat_payload(workspace, alias, thread, item, client, asked, answered, questi
         return "    " + value.replace("\n", "\n    ")
     markdown = (f"# {client} · {thread}\n\n## Question · {asked}\n\n" + indent(question)
                 + f"\n\n## Answer · {answered}\n\n" + indent(answer) + "\n")
-    require(len(markdown.encode()) <= 65536 and len(encode(payload).encode()) <= 98000)
+    if len(markdown.encode()) > 65536 or len(encode(payload).encode()) > 98000:
+        raise ChatTooLarge("Chat exceeds the archive limit")
     return payload, _sha(markdown)
 
 
@@ -637,53 +662,212 @@ def sync_automatic(project, account, origin, token, version, enabled):
         return bool(since)
 
 
-def deliver_automatic(project, account, origin, token, version):
-    """Bounded batch. Only sealed turns from the current consent period are candidates."""
-    import conversation_hooks as hooks
-    root = Path(project[1])
-    sent = 0
-    with sender.workspace(root / sender.STATE) as (pub, host):
-        stamp = hooks.automatic_stamp(pub)
-        require(stamp and not pub.control(sender.CHAT_GRANT))
-        since = int(pub.control(sender.AUTO_WINDOW))
-        prefix = "auto-pending/"+stamp+"/"
-        with hooks.store(root) as db:
-            candidates = db.execute("SELECT key FROM controls WHERE key GLOB ? ORDER BY rowid LIMIT 5",
-                                    (prefix+"*",)).fetchall()
-        for key, in candidates:
-            seq = int(key[len(prefix):])
+CHAT_PAGE = 5
+BOUNDARY = "auto-delivery-boundary"
 
-            def checked():
-                identity, _ = auto_identity(pub, host, account, project, origin)
-                require((pub.control(sender.AUTO_GRANT) or "").startswith(identity+"/"))
-                require(not pub.control(sender.CHAT_GRANT) and hooks.automatic_stamp(pub) == stamp)
-                return exchange(pub, host, account, project, origin, seq, automatic=stamp)
 
+class ChatDrain:
+    """One project's due, consent-bound snapshot. Never enumerate native logs."""
+
+    def __init__(self, project, account, origin, token, info, last):
+        self.project, self.account, self.origin, self.token = project, account, origin, token
+        self.root = Path(project[1])
+        self.info, self.last, self.version = info, last, info["version"]
+        self.cursor = 0
+        self.oversized = False
+        self.stamp = None
+
+    @contextmanager
+    def local(self):
+        import conversation_hooks as hooks
+        with sender.workspace(self.root / sender.STATE, lock_timeout=3) as (pub, host):
+            identity, _ = auto_identity(pub, host, self.account, self.project, self.origin)
+            require((pub.control(sender.AUTO_GRANT) or "").startswith(identity+"/"))
+            stamp = hooks.automatic_stamp(pub)
+            require(stamp and not pub.control(sender.CHAT_GRANT))
+            if self.stamp is None:
+                self.stamp = stamp
+                self.since = int(pub.control(sender.AUTO_WINDOW))
+                self.prefix = "auto-pending/" + stamp + "/"
+                self.cycle = hooks.fingerprint(stamp, self.version, self.last)
+            require(stamp == self.stamp)
+            yield pub, host
+
+    def snapshot(self, start=False):
+        """Use a durable row boundary. Hooks arriving mid-pass stay on their own interval."""
+        import conversation_hooks as hooks
+        with self.local(), hooks.store(self.root) as db, db:
+            pattern = self.prefix+"*"
+            if start:
+                db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (BOUNDARY, self.cycle))
+            boundary = db.execute("SELECT rowid FROM controls WHERE key=? AND value=?",
+                                  (BOUNDARY, self.cycle)).fetchone()
+            page = []
+            if boundary:
+                page = db.execute("SELECT rowid,key FROM controls WHERE key GLOB ? AND rowid>? AND rowid<? "
+                                  "ORDER BY rowid LIMIT ?", (pattern,self.cursor,boundary[0],CHAT_PAGE)).fetchall()
+                if not page and not self.oversized:
+                    db.execute("DELETE FROM controls WHERE key=? AND value=?", (BOUNDARY, self.cycle))
+            count, oldest, newest = db.execute(
+                "SELECT count(*),min(t.answered),max(t.answered) FROM controls c LEFT JOIN turns t "
+                "ON t.seq=CAST(substr(c.key,?) AS INTEGER) WHERE c.key GLOB ?",
+                (len(self.prefix)+1, pattern)).fetchone()
+            def millis(value):
+                return int(datetime.fromisoformat(value).timestamp()*1000) if value else None
+            # Remember the newest eligible completion even once its marker has
+            # been retired. Never include turns from another consent window.
+            latest_key = "auto-latest/"+self.stamp
+            captured = hooks.configured(db, latest_key)
+            if newest and (not captured or newest > captured):
+                captured = newest
+                db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (latest_key, captured))
+            self.status = dict(project=self.project[0], workspace=self.project[3], version=self.version,
+                               since=self.since, pending=count, oldest=millis(oldest), captured=millis(captured))
+            self.info["chat_pending"] = count
+            return page
+
+    def report(self, state):
+        # Optional telemetry must not change delivery, issue receipts or make
+        # a new helper dependent on the deployment order of the Worker.
+        try:
+            def check():
+                with self.local():
+                    pass
+            require(request(self.origin, "chat-status", self.token, dict(self.status, state=state), check)
+                    == {"version": self.version})
+        except sender.ERRORS:
+            self.info["chat_status_unconfirmed"] = True
+
+    def pinned(self, db, scope):
+        require(db is not None and sender.sender_id(db) == self.account)
+        require(db.execute("SELECT origin,fingerprint,confirmed FROM relay WHERE id=1").fetchone()
+                == (self.origin, digest(self.token), 1))
+        require(db.execute("SELECT pin FROM destination").fetchall() ==
+                [(encode(destination(self.origin, self.account)),)])
+        require(db.execute("SELECT version,last_pass FROM relay_schedule WHERE workspace=?",
+                           (self.project[3],)).fetchone() == (self.version, self.last))
+        if scope is not None:
+            require(self.project in timer_projects(db, scope))
+        else:
+            require(db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE alias=?",
+                               (self.project[0],)).fetchone() == self.project)
+
+    def send_item(self, key):
+        import conversation_hooks as hooks
+        seq = int(key[len(self.prefix):])
+        def checked(pub, host):
+            return exchange(pub, host, self.account, self.project, self.origin, seq, automatic=self.stamp)
+
+        def retire():
+            with hooks.store(self.root) as db, db:
+                require(db.execute("DELETE FROM controls WHERE key=?", (key,)).rowcount == 1)
+
+        with self.local() as (pub, host):
             try:
-                grant, data, expected = checked()
+                grant, data, expected = checked(pub, host)
             except AgentNotice:
-                # The seal was verified first. Retire only this queue marker,
-                # leaving the original local record and all delivery receipts untouched.
-                with hooks.store(root) as db, db:
-                    db.execute("DELETE FROM controls WHERE key=?", (key,))
-                continue
-            require(int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) >= since)
+                retire()  # Only after validation of the original seal.
+                return
+            require(int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) >= self.since)
             item = data["item"]
             receipt = pub.control("archive/v1/receipt/"+item)
-            if receipt is None:
-                require(auto_policy(project, origin, token, version) == since)
-                result = request(origin, "auto-chat", token, dict(data, version=version), checked)
-                require(checked()[0] == grant and result == {"item": item, "digest": expected})
-                with pub.db:
-                    pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)", [
-                        ("archive/v1/receipt/"+item, expected), ("archive/v2/receipt/"+item, expected),
-                        ("archive/v1/last", item)])
-                sent += 1
-            else:
+            if receipt is not None:
                 require(receipt == expected)
-            with hooks.store(root) as db, db:
-                db.execute("DELETE FROM controls WHERE key=?", (key,))
-    return sent
+                retire()
+                return
+
+        # Let hooks record while HTTPS is in flight. Reopen the workspace
+        # immediately before dispatch and before acknowledging this exact seal.
+        def before():
+            with self.local() as (pub, host):
+                require(checked(pub, host)[0] == grant and not pub.control("archive/v1/receipt/"+item))
+        require(auto_policy(self.project, self.origin, self.token, self.version) == self.since)
+        result = request(self.origin, "auto-chat", self.token, dict(data, version=self.version), before)
+        require(result == {"item": item, "digest": expected})
+        with self.local() as (pub, host):
+            require(checked(pub, host)[0] == grant)
+            with pub.db:
+                pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)", [
+                    ("archive/v1/receipt/"+item, expected), ("archive/v2/receipt/"+item, expected),
+                    ("archive/v1/last", item)])
+            retire()
+            self.info["auto_verified"] += 1
+
+    def page(self, scope, deadline):
+        with sender.registry() as db:
+            self.pinned(db, scope)
+            # A previous page may have yielded to a stop or a new local note.
+            notes = sender.process(self.account, self.project, None)
+            require(not any(notes.get(k) for k in ("blocked", "pending", "sharing_stopped", "unconfirmed")))
+            for rowid, key in self.snapshot():
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    self.send_item(key)
+                except ChatTooLarge:
+                    self.oversized = True
+                    self.info["unconfirmed"] = True
+                self.cursor = rowid
+            more = bool(self.snapshot())
+            self.report("blocked" if self.oversized else "sending" if more else "waiting")
+            return more
+
+    def delay(self, scope):
+        self.info["unconfirmed"] = True
+        with suppress(*sender.ERRORS):
+            with sender.registry() as db:
+                self.pinned(db, scope)
+                self.snapshot()
+                self.report("delayed")
+
+
+def plan_chats(db, drains, project, account, origin, token, info, *, start, held=False):
+    try:
+        last, = db.execute("SELECT last_pass FROM relay_schedule WHERE workspace=?", (project[3],)).fetchone()
+        task = ChatDrain(project, account, origin, token, info, last)
+        more = bool(task.snapshot(start))
+        task.report("blocked" if held else "sending" if more else "waiting")
+        if not held and (start or more):
+            info["auto_verified"] = 0
+            if more:
+                drains.append(task)
+    except sender.ERRORS:
+        info["unconfirmed"] = True
+
+
+def drain_chats(drains, scope, deadline):
+    """Round-robin among due projects. Only an explicit 429 is retried here."""
+    retries = 0
+    tasks = tuple(drains)
+    previous = 0
+    while drains:
+        current, drains = drains, []
+        for index, task in enumerate(current):
+            if time.monotonic() >= deadline:
+                for rest in current[index:] + drains:
+                    rest.delay(scope)
+                return
+            try:
+                if task.page(scope, deadline):
+                    drains.append(task)
+            except ChatThrottled:
+                # Shared device budget resets at the next UTC minute. Never
+                # sleep with a project or registry locked. Bound repeated 429s.
+                delivered = sum(t.info["auto_verified"] for t in tasks)
+                if delivered > previous:
+                    retries = 0
+                    previous = delivered
+                wait = 62 - time.time() % 60
+                drains = current[index+1:] + drains + [task]
+                if retries >= 2 or time.monotonic()+wait >= deadline:
+                    for rest in drains:
+                        rest.delay(scope)
+                    return
+                retries += 1
+                time.sleep(wait)
+                break
+            except sender.ERRORS:
+                task.delay(scope)
 
 
 def github_fingerprint(root):
