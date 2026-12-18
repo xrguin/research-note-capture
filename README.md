@@ -1,14 +1,14 @@
 # Research Note Capture
 
-With permission, [native hooks](#optional-native-hooks) are the primary record of future prompts and final replies. Python captures eligible exchanges with no extra model calls. Hooks start off. Installation starts no timers or transfers. Check both clients after setup. A missing or filtered exchange creates a gap and never triggers automatic backfill.
+With permission, [native hooks](#optional-native-hooks) are the primary record of future prompts and final replies. Python captures eligible exchanges with no extra model calls. Hooks start off. Local capture installation alone starts no timers or transfers. Check both clients after setup. A missing or filtered exchange creates a gap and never triggers automatic backfill.
 
 **Short summaries are for important milestones only.** The active agent records a consequential finding, decision, correction, change of direction, failure or evidence that changes what to do next. Skip ordinary questions, comparisons, explanations and progress. The same rule applies if hooks are off. Reload the updated instructions in ongoing conversations. The [optional figure and references](#optional-figure-and-references) require separate local selection. No file is collected from a chat link.
 
 **Agents setting this up** should read [AGENTS.md](AGENTS.md) first. Follow the user's requested scope. This README describes both machines. The installer belongs on research computers. The optional receiver is separate and is not included in this repository.
 
-**Already running the sender?** Use the dashboard Setup prompt in each additional folder. It joins that folder to the existing timer and starts a new dashboard project with hourly summaries. Actual chat remains a separate choice.
+**Use the dashboard Setup prompt once per folder.** It installs and enables the Linux desktop sender on first use and reuses it for later folders. New projects start with hourly basic summaries. Actual chat remains a separate choice.
 
-**Already paired and verified one upload?** If this login has one registered project, [enable the optional five-minute timer](#optional-five-minute-desktop-timer) in one step. Leave the research project and existing chats open.
+**Paired but missing a sender?** Repeat Setup in the registered folder. [Five-minute checks](#optional-five-minute-desktop-timer) can start before any uploads. No reinstall or new pairing is required.
 
 ## Research computer
 
@@ -99,9 +99,9 @@ Refresh the dashboard. The plain command above links metadata only. New routes c
 
 In **Projects**, an administrator reviews matching folders and confirms **Group selected**. Check the folder identities before combining them. Local Git configuration can be edited, so a match cannot establish ownership or grant access. Each clone keeps its own registration, permissions, schedule and history. Existing groups stay in place until an administrator changes them. Manual grouping remains available.
 
-**Dashboard Setup** adds `--join-timer` to the command above with explicit permission for this folder. With the current dashboard, new projects start with hourly basic summaries and actual chats off. The current Setup prompt authorizes discussion for new investigations in both new and existing registrations. An investigation first sent as Basic stays Basic. Updating the software or using a plain connection alone keeps the previous limit. This option sends a start flag, checks the saved interval and acknowledges the settings immediately. It records only this registration in the private desktop registry. Reconnecting preserves the current switch, interval, chat permissions and delivery history, even if sharing is off. No note or conversation is sent during setup. A running sender can send eligible pending summaries on its next due pass. Local stops and pauses still apply. The first pass is eligible at the next check. Unregistering removes this additional timer enrollment.
+**Dashboard Setup** adds `--join-timer` to the command above with explicit permission for this folder. With the current dashboard, new projects start with hourly basic summaries and actual chats off. The current Setup prompt authorizes discussion for new investigations in both new and existing registrations. An investigation first sent as Basic stays Basic. Updating the software or using a plain connection alone keeps the previous limit. This option sends a start flag, checks the saved interval and acknowledges the settings immediately. It records only this registration in the private desktop registry. Reconnecting preserves the current switch, interval, chat permissions and delivery history, even if sharing is off. The connection command sends only metadata. A running sender can send eligible pending summaries on its next due pass. Local stops and pauses still apply. The first pass is eligible at the next check. Unregistering removes this additional timer enrollment.
 
-This command does not install or start a timer. Check the existing user timer and the shared checkout path separately. If the sender is absent, report that automatic delivery is inactive. The host receiver requires separate enrollment for structured notes.
+Only the explicitly authorized Setup option `--ensure-sender` installs and starts the user timer or verifies the existing one. Alone, `--join-timer` still enrolls the folder without installing a timer. The host receiver requires separate enrollment for structured notes.
 
 ## Reading linked conversations
 
@@ -411,17 +411,17 @@ Only after reviewing all registrations and approving delivery, run `python3 -I -
 
 ## Optional five-minute desktop timer
 
-Use the source checkout on Linux with systemd user services. Keep the checkout in its trusted location. The original verified folder pins this timer to its pairing. It also checks folders explicitly joined through dashboard Setup on the same login. A local registration alone never joins. Keep the original folder registered while its timer is in use. Existing manual commands are unchanged. No project reinstall is needed.
+Use the trusted source checkout on Linux with a running systemd user session, the paired Python and an unlocked login keyring. Paste the dashboard Setup prompt in the project folder. It pairs a new login once, checks the saved settings and automatically installs and enables one user timer. No previous summary, chat delivery or host import is needed. The first eligible work can leave this computer on the first scheduled check. Use this option only with approval for automatic delivery.
 
-First confirm a successful manual upload with a verified receipt and a successful host import. Resolve pending or blocked items before setup. Use the Python that completed pairing. Run only with explicit approval to automate this project.
-
-**One registered folder** — from any directory, run this once using the current reviewed helper.
+The Setup agent runs the following from the exact research root with the approved HTTPS origin and registered ID. Discussion permission here covers new investigations. The website controls whether it is used.
 
 ```sh
-/usr/bin/python3 -I -B ~/research-note-capture/project_timer.py --enable
+/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --connect-project "$RELAY_ORIGIN" --join-timer --setup-future-discussion "$PROJECT_ID" --ensure-sender
 ```
 
-The helper reuses the pairing, discovers the single project, checks the verified receipt, prepares the units, checks for conflicts and enables the user timer. No ID, password or code needs to be typed. The command stops if multiple folders are registered. After a restart, log in and unlock the keyring normally.
+Setup verifies both unit files, the active timer and the pairing. A running sender keeps its original folder and adds only explicitly joined folders. Keep that first folder registered. The helper refuses conflicting units, local overrides and a stopped timer anchored to another folder. If Setup stops, resolve the reported problem and rerun the same prompt. Do not unregister. Verify the service exit and the next scheduled check on this computer. Check website receipts separately. The timer does not start while logged out.
+
+**Manual alternatives.** For a sole registered folder, `project_timer.py --enable` checks the Setup enrollment or a verified legacy delivery before starting the same user timer. Local installation, plain connection and older prompts without `--ensure-sender` never start the timer by themselves.
 
 **Multiple registered folders or manual preparation** — choose the verified folder to pin the timer to. Verify the approved origin and three enrollment IDs. The following assumes the four named shell variables contain those values.
 
@@ -430,7 +430,7 @@ cd "$HOME/research-note-capture"
 python3 -I -B project_timer.py --prepare "$RELAY_ORIGIN" "$SENDER_ID" "$PROJECT_ID" "$WORKSPACE_ID"
 ```
 
-Preparation checks the local registration, pairing, previous pass and receipt offline. It writes two inactive files below `~/.config/systemd/user`. It rejects conflicting files. Inspect the units and existing overrides before activation. Do not replace another timer. After successful preparation and approval, run the following.
+Preparation checks the local registration, pairing and Setup enrollment or legacy receipt offline. It writes two inactive files below `~/.config/systemd/user`. It rejects conflicting files. Inspect the units and existing overrides before activation. Do not replace another timer. After successful preparation and approval, run the following.
 
 ```sh
 systemctl --user daemon-reload

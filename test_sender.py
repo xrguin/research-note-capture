@@ -33,6 +33,37 @@ QUESTION = dict(title="Fictional strips", question="How many coins fit?", idea="
 FICTIONAL = ("example-owner/fictional-inbox", 101, 202)
 
 
+class UserManager:
+    """Model only the two user units. Never contact the real user manager."""
+    def __init__(self, home):
+        self.folder = home / ".config/systemd/user"
+        self.actions = []
+        self.active = self.enabled = False
+        self.override = ""
+        self.external = ""
+
+    def __call__(self, cmd, *args):
+        self.actions.append(cmd)
+        if cmd == "list-unit-files":
+            assert "timers.target" in args
+            return "timers.target static -\n" + self.external
+        if cmd == "is-active":
+            return "active" if self.active or args == ("timers.target",) else "inactive"
+        if cmd == "is-enabled":
+            return "enabled" if self.enabled else "disabled"
+        if cmd == "daemon-reload":
+            return ""
+        if cmd == "show":
+            if "ActiveState" in args:
+                return "active" if self.active else "inactive"
+            assert (self.folder / args[0]).is_file()
+            return (f"FragmentPath={self.folder / args[0]}\nLoadState=loaded\n"
+                    f"DropInPaths={self.override}\nNeedDaemonReload=no")
+        assert (cmd, *args) == ("enable", "--now", "project-monitor-send.timer")
+        self.active = self.enabled = True
+        return ""
+
+
 class FakeGitHub:
     def __init__(self, destination=FICTIONAL):
         name, repo_id, owner_id = destination
@@ -416,7 +447,7 @@ class SenderTests(unittest.TestCase):
         self.remote.provider.assert_not_called()
 
     def test_timer_scope_first_delivery_pause_and_lost_response(self):
-        # Register with no notes so an empty successful pass cannot unlock setup.
+        # A legacy registration without an explicit join still requires a verified delivery.
         self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha")
         with sender.registry() as db:
             account = sender.sender_id(db)
@@ -454,17 +485,17 @@ class SenderTests(unittest.TestCase):
             relay.enroll(url)
             self.assertEqual(relay.send_once()["Alpha"]["verified"], 0)
             with self.assertRaises(RuntimeError):
-                timer.check_first_upload(scope)
+                timer.check_timer_ready(scope)
             ref = self.note(self.a)
             clock.return_value = 1300
             self.assertEqual(relay.send_once()["Alpha"]["verified"], 1)
             network.reset_mock()
             vault.reset_mock()
             self.assertEqual(timer.single_route(), scope)
-            timer.check_first_upload(scope)
+            timer.check_timer_ready(scope)
             self.command(self.a, INSTALL, "--stop-sharing")
             with self.assertRaises(RuntimeError):
-                timer.check_first_upload(scope)
+                timer.check_timer_ready(scope)
             self.assertTrue(relay.send_once(settings_only=True)["Alpha"]["sharing_stopped"])
             self.assertTrue(relay.send_once()["Alpha"]["sharing_stopped"])
             timer.tick(scope)
@@ -951,7 +982,7 @@ class SenderTests(unittest.TestCase):
             routes.pop("Other")
             beta = routes.pop("Beta")
             relay.send_once()
-            timer.check_first_upload(scope)
+            timer.check_timer_ready(scope)
             routes.update(Beta=beta, Other=dict(beta, project="Other", workspace=ids["Other"]))
             self.note(third)
             checks.clear()
@@ -1002,17 +1033,146 @@ class SenderTests(unittest.TestCase):
             timer.tick(scope)
             self.assertEqual(checks, ["Alpha"])
 
+    def test_setup_fresh_login_adds_only_joined_folders_without_a_prior_send(self):
+        self.url = "https://relay.invalid"
+        self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha", "--include-discussion")
+        self.command(self.b, INSTALL, "--install", "--register-sender", "Beta", "--include-discussion")
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            ids = dict(db.execute("SELECT alias,origin FROM projects"))
+        scope = (self.url, account, "Alpha", ids["Alpha"])
+        routes = {alias: dict(project=alias, workspace=ws, enabled=1, detail=0, version=1, minutes=60)
+                  for alias, ws in ids.items()}
+        manager = UserManager(self.home)
+        sent, checks = [], []
+        def response(url, action, token, data, before=None):
+            self.assertEqual(url, self.url)
+            if action == "pair-status":
+                return dict(ready=True)
+            if action == "enroll":
+                return dict(sender=account)
+            if action == "settings":
+                return dict(sender=account, routes=list(routes.values()))
+            if action == "connect-project":
+                self.assertEqual(data["start_hourly"], 1)
+                return dict(project=data["project"], workspace=data["workspace"], discussion=1, enabled=1)
+            if action == "ack":
+                checks.append(data["project"])
+                return dict(version=1)
+            self.assertEqual(action, "upload")
+            before()
+            sent.append(json.loads(data["content"])["project"])
+            return dict(path=data["path"], sha=blob_id(data["content"].encode()))
+
+        def setup(root, alias):
+            args = [str(INSTALL), "--connect-project", self.url, "--join-timer",
+                    "--setup-future-discussion", alias, "--ensure-sender"]
+            with patch.object(Path, "cwd", return_value=root), patch.object(sys, "path", sys.path[:]), \
+                    patch.object(sys, "argv", args), patch.object(sys, "stdout", io.StringIO()) as output, \
+                    patch.object(output, "isatty", return_value=True), patch.object(sys.stdin, "isatty", return_value=True):
+                runpy.run_path(str(INSTALL), run_name="__main__")
+            return output.getvalue()
+
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")), \
+                patch.object(timer, "systemctl", side_effect=manager), \
+                patch.object(relay, "request", side_effect=response), \
+                patch.object(relay, "keyring", return_value="0" * 64), \
+                patch.object(relay.secrets, "token_hex", side_effect=lambda n: "0" * (2*n)), \
+                patch.object(relay.time, "time", return_value=1000) as clock:
+            self.command(self.a, INSTALL, "--ensure-sender", fail=2)
+            self.assertIn("Sender enabled.", setup(self.a, "Alpha"))
+            self.assertTrue(manager.enabled and manager.active)
+            self.assertEqual(sent, [])
+            timer.check_timer_ready(scope)
+            service = manager.folder / "project-monitor-send.service"
+            original = service.read_bytes()
+            self.assertIn(b'"--tick"', original)
+            self.assertNotIn(b"0"*64, original)
+            self.assertNotIn(b'--send-relay', original)
+            self.assertIn("Existing sender verified.", setup(self.a, "Alpha"))
+            self.note(self.a)
+            self.note(self.b)
+            checks.clear()
+            timer.tick(scope)
+            self.assertEqual((checks, sent), (["Alpha"], ["Alpha"]))
+            self.assertIn("Existing sender verified.", setup(self.b, "Beta"))
+            self.assertEqual(service.read_bytes(), original)
+            self.assertEqual(manager.actions.count("enable"), 1)
+            self.assertEqual(manager.actions.count("daemon-reload"), 1)
+            self.assertEqual(sent, ["Alpha"])
+            clock.return_value += 300
+            timer.tick(scope)
+            self.assertEqual(sent, ["Alpha", "Beta"])
+            self.command(self.a, INSTALL, "--stop-sharing")
+            with self.assertRaises(SystemExit), patch.object(sys, "stderr", io.StringIO()):
+                setup(self.a, "Alpha")
+            manager.active = False
+            with self.assertRaises(SystemExit):
+                setup(self.b, "Beta")
+            self.assertEqual(manager.actions.count("enable"), 1)
+
+    def test_setup_rejects_unit_conflicts_unchanged_and_forged_first_tick(self):
+        self.command(self.a, INSTALL, "--install", "--register-sender", "Alpha", "--include-discussion")
+        manager = UserManager(self.home)
+        url = "https://relay.invalid"
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            ws, = db.execute("SELECT origin FROM projects").fetchone()
+        scope = (url, account, "Alpha", ws)
+        policy = dict(project="Alpha", workspace=ws, version=2, enabled=0, detail=0, minutes=120)
+        def response(origin, action, token, data):
+            return {"enroll":dict(sender=account), "settings":dict(sender=account, routes=[policy]),
+                    "connect-project":dict(project="Alpha", workspace=ws, enabled=0, discussion=1),
+                    "ack":dict(version=2)}[action]
+        def setup():
+            relay.connect_project(self.a, url, join_timer=True, setup_discussion="Alpha", ensure_sender=True)
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")), \
+                patch.object(timer, "systemctl", side_effect=manager), patch("builtins.print"), \
+                patch.object(relay, "request", side_effect=response) as api, \
+                patch.object(relay, "keyring", return_value="0"*64), \
+                patch.object(relay.secrets, "token_hex", return_value="0"*64), \
+                patch.object(relay, "prompt", return_value="fake"):
+            relay.enroll(url)
+            relay.send_once(settings_only=True)
+            api.reset_mock()
+            with self.assertRaises(relay.DeliveryError):
+                timer.tick(scope)
+            api.assert_not_called()
+            manager.external = "project-monitor-send.service masked -"
+            with self.assertRaises(SystemExit):
+                setup()
+            self.assertFalse(manager.folder.exists())
+            manager.external = ""
+            manager.override = "unexpected.conf"
+            with self.assertRaises(SystemExit):
+                setup()
+            self.assertNotIn("enable", manager.actions)
+            manager.override = ""
+            setup()
+            timer.tick(scope)
+            self.assertNotIn("upload", [c.args[1] for c in api.call_args_list])
+            with sender.registry() as db:
+                db.execute("UPDATE timer_projects SET identity='mismatch'")
+            with self.assertRaises(relay.DeliveryError):
+                timer.tick(scope)
+            service = manager.folder / "project-monitor-send.service"
+            service.write_text("local customization")
+            with self.assertRaises(SystemExit):
+                setup()
+            self.assertEqual(service.read_text(), "local customization")
+            self.assertEqual(manager.actions.count("enable"), 1)
+
     def test_one_step_enable_checks_units_and_aborts_on_overrides(self):
         scope = ("https://relay.invalid", "a"*24, "Alpha", "b"*24)
         folder = self.home / ".config/systemd/user"
         override = ""
         def systemctl(*args):
             if args[0] == "show":
-                return f"FragmentPath={folder / args[1]}\nLoadState=loaded\nDropInPaths={override}"
+                return f"FragmentPath={folder / args[1]}\nLoadState=loaded\nDropInPaths={override}\nNeedDaemonReload=no"
             return {"is-enabled": "enabled", "is-active": "active"}.get(args[0], "")
         with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")), \
                 patch.object(timer, "single_route", return_value=scope) as selected, \
-                patch.object(timer, "check_first_upload") as verify, \
+                patch.object(timer, "check_timer_ready") as verify, \
                 patch.object(timer, "systemctl", side_effect=systemctl) as manager:
             self.assertEqual(timer.enable(), "Alpha")
             verify.assert_called_once_with(scope)

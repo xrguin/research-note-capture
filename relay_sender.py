@@ -252,14 +252,27 @@ def scoped_project(db, scope):
     project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE alias=?",
                          (sender.notes.slug(alias),)).fetchone()
     require(project and (project[0], project[3]) == (alias, workspace))
-    schedule = db.execute("SELECT last_pass FROM relay_schedule WHERE workspace=?", (workspace,)).fetchone()
-    require(schedule and type(schedule[0]) is int and schedule[0] > 0)
+    schedule = db.execute("SELECT version,last_pass FROM relay_schedule WHERE workspace=?", (workspace,)).fetchone()
+    require(schedule and all(type(n) is int for n in schedule) and schedule[0] > 0 and schedule[1] >= 0)
+    # Acknowledging settings creates a schedule with last_pass=0. This is
+    # immediately due, but only an explicit join can authorize the first tick.
+    if schedule[1] == 0:
+        require(joined(db, project, url, account))
     return project
 
 
 def timer_identity(project, origin, account, fingerprint):
     alias, root, label, workspace, _, discussion = project
     return encode([destination(origin, account), fingerprint, alias, root, label, workspace, discussion])
+
+
+def joined(db, project, origin, account):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_projects'").fetchone():
+        return False
+    fingerprint, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?",
+                              (origin,)).fetchone()
+    return db.execute("SELECT identity FROM timer_projects WHERE workspace=?", (project[3],)).fetchone() == (
+        timer_identity(project, origin, account, fingerprint),)
 
 
 def timer_projects(db, scope):
@@ -980,9 +993,11 @@ def _connect_route(origin, token, row, join_timer, match_github=False):
     return registration, result
 
 
-def connect_project(root, origin, *, join_timer=False, match_github=False, setup_discussion=None):
-    """Register metadata. Setup can also join this folder to an existing timer."""
+def connect_project(root, origin, *, join_timer=False, match_github=False, setup_discussion=None,
+                    ensure_sender=False):
+    """Register metadata. Only an explicit Setup request may start the sender."""
     validate(origin)
+    require(not ensure_sender or (join_timer and setup_discussion is not None))
     def lookup(db):
         require(db is not None)
         account = sender.sender_id(db)
@@ -1021,11 +1036,21 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
             db.execute("CREATE TABLE IF NOT EXISTS timer_projects (workspace TEXT PRIMARY KEY, identity TEXT NOT NULL)")
             db.execute("INSERT OR REPLACE INTO timer_projects VALUES (?,?)",
                        (row[3], timer_identity(row, origin, account, key)))
+            if ensure_sender:
+                import project_timer
+                require(lookup(db) == (account, row))
+                try:
+                    timer_status = project_timer.ensure_sender(db, (origin, account, row[0], row[3]))
+                except sender.ERRORS:
+                    raise SystemExit("Sender setup incomplete. Check the Linux user systemd session, paired Python, "
+                                     "checkout and existing project-monitor-send units. Retry Setup without "
+                                     "unregistering. No manual send was attempted.") from None
     if match_github:
         print("GitHub matching hint registered. Grouping needs administrator review." if
               registration["github_fingerprint"] else "GitHub matching unavailable. Use manual grouping.")
     if join_timer:
-        print("Dashboard registration verified. Joined the desktop sender. No timer started.",
+        print("Dashboard registration verified.", timer_status if ensure_sender else
+              "Joined the desktop sender. No timer started.",
               "Interval:", info["minutes"], "minutes. Sharing", "on." if info["enabled"] else "off.",
               "No notes or conversations sent.")
     else:

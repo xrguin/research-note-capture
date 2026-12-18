@@ -315,7 +315,8 @@ def run(args):
             if args.connect_project is not None:
                 relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer,
                                              match_github=args.match_github,
-                                             setup_discussion=args.setup_future_discussion)
+                                             setup_discussion=args.setup_future_discussion,
+                                             ensure_sender=args.ensure_sender)
                 return
             if args.pair_relay is not None or args.enroll_relay is not None:
                 if args.pair_relay is not None:
@@ -460,6 +461,8 @@ if __name__ == "__main__":
                         help="with --connect-project, share a GitHub origin fingerprint for grouping suggestions")
     parser.add_argument("--join-timer", action="store_true",
                         help="with --connect-project, join this login's sender and start new routes with hourly summaries")
+    parser.add_argument("--ensure-sender", action="store_true",
+                        help="during dashboard Setup, install and enable the user sender or verify the existing one")
     mode.add_argument("--pair-relay", metavar="HTTPS_ORIGIN", help="request first pairing by fingerprint in a private terminal")
     mode.add_argument("--relay-settings", action="store_true", help="check in and show settings without sending notes")
     mode.add_argument("--send-relay", action="store_true", help="one upload pass using the paired relay")
@@ -476,6 +479,13 @@ if __name__ == "__main__":
         parser.error("--match-github requires --connect-project")
     if args.join_timer and args.connect_project is None:
         parser.error("--join-timer requires --connect-project")
+    if args.ensure_sender and (not args.join_timer or args.setup_future_discussion is None or SOURCE is None):
+        parser.error("--ensure-sender requires the source checkout, --connect-project, --join-timer "
+                     "and --setup-future-discussion ID")
+    if args.ensure_sender:
+        timer_script = SOURCE / "project_timer.py"
+        if timer_script.resolve() != timer_script or not timer_script.is_file() or timer_script.stat().st_nlink != 1:
+            parser.error("Expected project_timer.py in the shared checkout")
     if args.hook_client and not args.hooks:
         parser.error("--hook-client requires --hooks")
     if (args.hooks or args.receive_hook or args.auto_archive or args.archive_exchange is not None or

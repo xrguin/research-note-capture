@@ -1,4 +1,4 @@
-"""One per-login timer for a verified route and folders explicitly joined in Setup."""
+"""One per-login timer for a paired route and folders explicitly joined in Setup."""
 import argparse
 import json
 import os
@@ -50,12 +50,17 @@ WantedBy=timers.target
 """}
 
 
-def stage(files):
-    """Install inactive definitions only. Never overwrite a local customization."""
+def unit_folder():
     home = Path.home()
     folder = home / ".config/systemd/user"
     require(folder.resolve() == folder)
     require(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") == home / ".config")
+    return folder
+
+
+def stage(files):
+    """Install inactive definitions only. Never overwrite a local customization."""
+    folder = unit_folder()
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o022)
     missing = []
@@ -74,11 +79,18 @@ def stage(files):
             unit.write(content)
 
 
-def check_first_upload(scope):
+def check_timer_ready(scope):
     with sender.registry() as db:
         require(db is not None)
         project = relay.scoped_project(db, scope)
-        _, account, alias, origin = scope
+        url, account, alias, origin = scope
+        if relay.joined(db, project, url, account):
+            with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
+                sender.ready(pub, host, project[2], origin)
+                require(not sender.sharing_stopped(pub, account, project))
+            return
+        # Legacy manual registrations never granted a Setup join. Preserve
+        # the original offline preparation checks for those folders.
         status = sender.process(account, project, None)
         require(not status.get("sharing_stopped") and not status["blocked"] and not status["pending"])
         with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
@@ -114,32 +126,88 @@ def systemctl(*args):
                           check=True, timeout=30).stdout.strip()
 
 
-def enable():
-    scope = single_route()
-    check_first_upload(scope)
-    files = units("project-monitor-send", HERE / "project_timer.py", scope)
-    # Check the manager before writing. Do not start an override or a different unit.
+def activate(files, recheck, *, reuse=False):
+    """Verify both definitions with the manager before permitting an enable."""
     systemctl("is-active", "timers.target")
     stage(files)
-    systemctl("daemon-reload")
+    if not reuse:
+        systemctl("daemon-reload")
     for name, content in files.items():
-        path = Path.home() / ".config/systemd/user" / name
-        output = systemctl("show", name, "-p", "FragmentPath", "-p", "DropInPaths", "-p", "LoadState")
+        path = unit_folder() / name
+        output = systemctl("show", name, "--all", "-p", "FragmentPath", "-p", "DropInPaths", "-p", "LoadState",
+                           "-p", "NeedDaemonReload")
         properties = dict(line.split("=", 1) for line in output.splitlines())
-        require(properties == {"FragmentPath": str(path), "DropInPaths": "", "LoadState": "loaded"})
+        require(properties == {"FragmentPath": str(path), "DropInPaths": "", "LoadState": "loaded",
+                               "NeedDaemonReload": "no"})
         require(path.resolve() == path and path.read_bytes() == content.encode())
-    require(single_route() == scope)
+    recheck()
     timer = "project-monitor-send.timer"
-    systemctl("enable", "--now", timer)
+    if not reuse:
+        systemctl("enable", "--now", timer)
     require(systemctl("is-enabled", timer) == "enabled" and systemctl("is-active", timer) == "active")
+
+
+def ensure_sender(db, scope):
+    """Run under the registration lock after a successful settings acknowledgment."""
+    url, account, _, _ = scope
+    project = relay.scoped_project(db, scope)
+    require(relay.joined(db, project, url, account))
+    folder = unit_folder()
+    service, timer = "project-monitor-send.service", "project-monitor-send.timer"
+    present = [os.path.lexists(folder / name) for name in (service, timer)]
+    require(present[0] == present[1])
+    anchor = scope
+    if present[0]:
+        # Do not parse or execute an arbitrary unit. Match its complete bytes
+        # against this interpreter, this checkout and a registered anchor.
+        path = folder / service
+        require(path.resolve() == path and path.is_file() and path.stat().st_size <= 16384)
+        definition = path.read_bytes()
+        matches = []
+        for alias, workspace in db.execute("SELECT alias,origin FROM projects"):
+            candidate = (url, account, alias, workspace)
+            if units("project-monitor-send", HERE / "project_timer.py", candidate)[service].encode() == definition:
+                matches.append(candidate)
+        require(len(matches) == 1)
+        anchor = matches[0]
+    else:
+        # A masked or externally supplied unit must not be shadowed.
+        # Include a known target. systemctl exits nonzero on an empty match.
+        listing = systemctl("list-unit-files", "--no-legend", "timers.target", service, timer)
+        require([line.split()[0] for line in listing.splitlines() if line.strip()] == ["timers.target"])
+
+    def verify():
+        require(project in relay.timer_projects(db, anchor))
+        with sender.workspace(Path(project[1]) / sender.STATE, lock_timeout=3) as (pub, host):
+            sender.ready(pub, host, project[2], project[3])
+            require(not sender.sharing_stopped(pub, account, project))
+
+    verify()
+    reuse = False
+    if present[0]:
+        state = systemctl("show", timer, "-p", "ActiveState", "--value")
+        require(state in ("active", "inactive"))
+        reuse = state == "active"
+        # A stopped timer pinned to another project may have been disabled intentionally.
+        require(reuse or anchor == scope)
+    activate(units("project-monitor-send", HERE / "project_timer.py", anchor), verify, reuse=reuse)
+    return ("Existing sender verified." if reuse else "Sender enabled.") + " Active · five-minute checks."
+
+
+def enable():
+    scope = single_route()
+    check_timer_ready(scope)
+    def recheck():
+        require(single_route() == scope)
+    activate(units("project-monitor-send", HERE / "project_timer.py", scope), recheck)
     return scope[2]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     operation = parser.add_mutually_exclusive_group(required=True)
-    operation.add_argument("--enable", action="store_true", help="enable five-minute checks for the sole verified project")
-    operation.add_argument("--prepare", action="store_true", help="check receipts offline and write inactive units")
+    operation.add_argument("--enable", action="store_true", help="enable five-minute checks for the sole paired project")
+    operation.add_argument("--prepare", action="store_true", help="check registration offline and write inactive units")
     operation.add_argument("--tick", action="store_true", help="one scoped HTTPS pass")
     parser.add_argument("scope", nargs="*", metavar="PIN")
     args = parser.parse_args()
@@ -156,13 +224,13 @@ def main():
                 parser.exit(1, "Use the Python interpreter that completed pairing.\n")
             print(enable(), "· Five-minute checks enabled. First check in about 30 seconds.")
         elif args.prepare:
-            check_first_upload(scope)
+            check_timer_ready(scope)
             stage(units("project-monitor-send", HERE / "project_timer.py", scope))
-            print("Verified a prior delivery. Timer files ready. No systemctl command run.")
+            print("Verified registration. Timer files ready. No systemctl command run.")
         else:
             tick(scope)
     except sender.ERRORS:
-        parser.exit(1, "Timer operation failed. Check the paired route, first verified upload, queue and user units.\n")
+        parser.exit(1, "Timer operation failed. Check the paired route, Setup enrollment and user units.\n")
 
 
 if __name__ == "__main__":

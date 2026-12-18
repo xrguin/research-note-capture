@@ -7,9 +7,10 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -18,6 +19,8 @@ import test_conversation_hooks as fixtures
 import github_sender as sender
 import relay_sender as relay
 import chat_extras as extra
+import project_timer
+from test_sender import UserManager
 
 
 class Terminal(io.StringIO):
@@ -50,6 +53,10 @@ class Archive(unittest.TestCase):
         self.enterContext(patch.object(relay.secrets, "token_hex", return_value="a" * 64))
         self.enterContext(patch.object(relay, "prompt", return_value="fictional"))
         self.enterContext(patch.object(relay, "request", side_effect=self.endpoint))
+        # Only the sender's clock is fictional. A global sleep patch also
+        # intercepts subprocess waits for local Git and can simulate a policy
+        # change before the intended HTTP 429 has even happened.
+        self.enterContext(patch.object(relay, "time", Mock(wraps=relay.time)))
         self.clock = self.enterContext(patch.object(relay.time, "time", return_value=1000))
         relay.enroll("https://relay.invalid")
 
@@ -70,6 +77,10 @@ class Archive(unittest.TestCase):
             self.assertEqual(set(data), {"project","workspace","version"})
             return dict(archive=self.archive, version=self.policy["version"])
         if action=="connect-project":
+            if "start_hourly" in data:
+                self.assertEqual(data.pop("start_hourly"), 1)
+                self.assertEqual(data, dict(project="Bridges", workspace=self.policy["workspace"], discussion=1))
+                return dict(data, enabled=self.policy["enabled"])
             self.assertEqual(data,dict(project="Bridges",workspace=self.policy["workspace"],discussion=1))
             return dict(data,enabled=0)
         if action=="auto-check":
@@ -474,6 +485,7 @@ class Archive(unittest.TestCase):
                 raise relay.ChatThrottled("fictional throttle")
             return self.endpoint(url,action,token,data,before)
         def switch_off(seconds):
+            self.assertEqual(limited, [True])
             with sender.registry() as db:
                 self.assertEqual(sender.sender_id(db),self.account)
             self.since=0
@@ -802,6 +814,43 @@ class Archive(unittest.TestCase):
         self.assertNotIn("source",self.summary)
         self.assertFalse(self.items)
         self.assertFalse(self.auto()["synchronized"])
+
+    def test_timer_first_delivery_is_chat_only_after_empty_first_check(self):
+        home = Path(self.env["HOME"])
+        manager = UserManager(home)
+        url = "https://relay.invalid"
+        self.policy.update(detail=0, minutes=60)
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(home / ".config")), \
+                patch.object(project_timer, "systemctl", side_effect=manager), patch("builtins.print"):
+            relay.connect_project(self.root, url, join_timer=True, setup_discussion="Bridges", ensure_sender=True)
+            relay.follow_chat_settings(self.root, url, "Bridges", "claude,codex")
+        self.assertTrue(manager.active and manager.enabled)
+        unit = (manager.folder / "project-monitor-send.service").read_text()
+        argv = shlex.split(unit.split("ExecStart=")[1].splitlines()[0])
+        self.assertEqual(argv[:4], [sys.executable, "-I", "-B", str(Path(project_timer.__file__).resolve())])
+        self.assertEqual(argv[4:], ["--tick", url, self.account, "Bridges", self.policy["workspace"]])
+        def tick(at):
+            self.clock.return_value = at
+            with patch.object(sys, "argv", argv[3:]):
+                project_timer.main()
+        tick(1000)
+        self.assertFalse(self.items)
+        self.assertNotIn("upload", self.requests)
+        self.policy.update(version=2, detail=1)
+        tick(1300)
+        self.assertTrue(self.auto()["synchronized"])
+        self.pair()
+        self.emit("codex", fixtures.ASK, "Why repeat?")
+        self.emit("codex", fixtures.STOP, "A support moved. 雪")
+        tick(1600)
+        self.assertEqual(self.status_reports[-1]["pending"], 2)
+        self.assertFalse(self.items)
+        tick(4600)
+        self.assertEqual(self.auto()["verified_count"], 2)
+        self.assertEqual(self.status_reports[-1]["pending"], 0)
+        tick(4900)
+        self.assertEqual(self.requests.count("auto-chat"), 2)
+        self.assertNotIn("upload", self.requests)
 
     def test_setup_grant_syncs_only_the_pinned_folder_and_follows_web_without_backfill(self):
         def setup():
