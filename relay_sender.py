@@ -664,6 +664,7 @@ def sync_automatic(project, account, origin, token, version, enabled):
 
 CHAT_PAGE = 5
 BOUNDARY = "auto-delivery-boundary"
+LAST_REQUEST = "auto-last-send-request"
 
 
 class ChatDrain:
@@ -676,6 +677,7 @@ class ChatDrain:
         self.cursor = 0
         self.oversized = False
         self.stamp = None
+        self.request_id = None
 
     @contextmanager
     def local(self):
@@ -693,11 +695,18 @@ class ChatDrain:
             require(stamp == self.stamp)
             yield pub, host
 
-    def snapshot(self, start=False):
+    def snapshot(self, start=False, requested=False):
         """Use a durable row boundary. Hooks arriving mid-pass stay on their own interval."""
         import conversation_hooks as hooks
         with self.local(), hooks.store(self.root) as db, db:
             pattern = self.prefix+"*"
+            if requested:
+                # The request and cutoff commit together. A lost completion
+                # reply must never turn a retry into a second early send.
+                require(self.request_id)
+                start = hooks.configured(db, LAST_REQUEST) != self.request_id
+                if start:
+                    db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (LAST_REQUEST, self.request_id))
             if start:
                 db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (BOUNDARY, self.cycle))
             boundary = db.execute("SELECT rowid FROM controls WHERE key=? AND value=?",
@@ -726,17 +735,31 @@ class ChatDrain:
             self.info["chat_pending"] = count
             return page
 
-    def report(self, state):
-        # Optional telemetry must not change delivery, issue receipts or make
-        # a new helper dependent on the deployment order of the Worker.
+    def report(self, state, *, poll=False):
+        # Only a regular, scoped sender pass may pick up the one supported
+        # request. Optional status failures never advance a delivery receipt.
         try:
             def check():
                 with self.local():
                     pass
-            require(request(self.origin, "chat-status", self.token, dict(self.status, state=state), check)
-                    == {"version": self.version})
+            data = dict(self.status, state=state)
+            if poll or self.request_id:
+                data["request_id"] = "" if poll else self.request_id
+            result = request(self.origin, "chat-status", self.token, data, check)
+            if poll and "request_id" in result:
+                request_id = result["request_id"]
+                require(isinstance(request_id, str) and re.fullmatch("[a-f0-9]{32}", request_id))
+                require(result == {k: data[k] for k in ("workspace", "project", "since", "version")} |
+                        {"request_id": request_id})
+                return request_id
+            require(result == {"version": self.version})
         except sender.ERRORS:
             self.info["chat_status_unconfirmed"] = True
+        return None
+
+    def notes_clear(self):
+        notes = sender.process(self.account, self.project, None)
+        return not any(notes.get(k) for k in ("blocked", "pending", "sharing_stopped", "unconfirmed"))
 
     def pinned(self, db, scope):
         require(db is not None and sender.sender_id(db) == self.account)
@@ -797,8 +820,7 @@ class ChatDrain:
         with sender.registry() as db:
             self.pinned(db, scope)
             # A previous page may have yielded to a stop or a new local note.
-            notes = sender.process(self.account, self.project, None)
-            require(not any(notes.get(k) for k in ("blocked", "pending", "sharing_stopped", "unconfirmed")))
+            require(self.notes_clear())
             for rowid, key in self.snapshot():
                 if time.monotonic() >= deadline:
                     break
@@ -809,7 +831,7 @@ class ChatDrain:
                     self.info["unconfirmed"] = True
                 self.cursor = rowid
             more = bool(self.snapshot())
-            self.report("blocked" if self.oversized else "sending" if more else "waiting")
+            self.report("sending" if more else "blocked" if self.oversized else "waiting")
             return more
 
     def delay(self, scope):
@@ -826,8 +848,16 @@ def plan_chats(db, drains, project, account, origin, token, info, *, start, held
         last, = db.execute("SELECT last_pass FROM relay_schedule WHERE workspace=?", (project[3],)).fetchone()
         task = ChatDrain(project, account, origin, token, info, last)
         more = bool(task.snapshot(start))
-        task.report("blocked" if held else "sending" if more else "waiting")
-        if not held and (start or more):
+        task.request_id = task.report("blocked" if held else "sending" if more else "waiting", poll=True)
+        if task.request_id:
+            # Never change last_pass or send a summary, manual chat or file
+            # early. Keep the normal page guards and receipt checks.
+            held = held or not task.notes_clear()
+            if not held:
+                more = bool(task.snapshot(requested=True))
+            task.report("blocked" if held else "sending" if more else "waiting")
+            info["chat_request"] = "blocked" if held else "received"
+        if not held and (start or more or task.request_id):
             info["auto_verified"] = 0
             if more:
                 drains.append(task)

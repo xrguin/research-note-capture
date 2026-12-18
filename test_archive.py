@@ -44,6 +44,7 @@ class Archive(unittest.TestCase):
         self.policy = dict(project="Bridges", workspace=workspace, version=1, enabled=1, minutes=5, detail=1)
         self.requests, self.items, self.status_reports = [], {}, []
         self.archive, self.lost = 0, False
+        self.send_request = None
         self.since = 1234
         self.enterContext(patch.object(relay, "keyring", return_value="a" * 64))
         self.enterContext(patch.object(relay.secrets, "token_hex", return_value="a" * 64))
@@ -76,12 +77,18 @@ class Archive(unittest.TestCase):
             return dict(version=data["version"],since=self.since)
         if action == "chat-status":
             before()
-            self.assertEqual(set(data), {"version","project","workspace","since","captured","oldest","pending","state"})
+            self.assertEqual(set(data)-{"request_id"}, {"version","project","workspace","since","captured","oldest","pending","state"})
             if data["since"] != self.since:
                 raise ValueError("stale status")
             self.assertEqual((data["workspace"],data["project"],data["since"]),
                              (self.policy["workspace"],self.policy["project"],self.since))
             self.status_reports.append(data)
+            if data.get("request_id") == "" and self.send_request:
+                return dict(self.send_request)
+            if data.get("request_id"):
+                self.assertEqual(data["request_id"],self.send_request["request_id"])
+                if data["state"] in ("waiting","blocked"):
+                    self.send_request=None
             return dict(version=data["version"])
         if action == "upload":
             before()
@@ -289,6 +296,91 @@ class Archive(unittest.TestCase):
                               dict(hook_event_name=hooks.STOP,last_assistant_message="A support moved. 雪")):
                     hooks.record(db,"claude","claude-"+"b"*16,event,pub.control("pause-epoch"),
                                  hooks.enrollment(pub),hooks.automatic_stamp(pub))
+
+    def request_now(self, **changes):
+        self.send_request=dict(project="Bridges", workspace=self.policy["workspace"],version=self.policy["version"],
+                               since=self.since,request_id="b"*32)
+        self.send_request.update(changes)
+
+    def test_now_drains_only_chats_early_and_preserves_normal_deadline(self):
+        self.auto("enable")
+        self.policy["minutes"]=120
+        self.tick(1000)
+        self.queue_pairs(12)
+        self.request_now()
+        relay.send_once(settings_only=True)
+        self.assertFalse(self.items)
+        self.assertTrue(self.send_request)
+        self.clock.return_value=1300
+        scope=("https://relay.invalid",self.account,"Bridges",self.policy["workspace"])
+        result=relay.send_once(scope=scope)["Bridges"]
+        self.assertFalse(result["due"])
+        self.assertEqual(result["auto_verified"],12)
+        self.assertIsNone(self.send_request)
+        self.assertEqual(self.status_reports[-1]["state"],"waiting")
+        self.assertFalse(set(self.requests) & {"upload","chat","attachment"})
+        self.queue_pairs(1)
+        self.assertFalse(self.tick(8199)["due"])
+        self.assertEqual(len(self.items),12)
+        self.assertEqual(self.tick(8200)["auto_verified"],1)
+
+    def test_now_replay_after_lost_ack_cannot_scoop_up_new_turns(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(1)
+        self.request_now()
+        def lose_finish(url,action,token,data,before=None):
+            if action=="chat-status" and data.get("request_id") and data["state"]=="waiting":
+                raise relay.DeliveryError("lost final report")
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=lose_finish):
+            self.assertTrue(self.tick(1010)["chat_status_unconfirmed"])
+        self.assertEqual(len(self.items),1)
+        self.queue_pairs(1)
+        self.assertEqual(self.tick(1020)["auto_verified"],0)
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertIsNone(self.send_request)
+        self.request_now(request_id="c"*32)
+        self.assertEqual(self.tick(1030)["auto_verified"],1)
+        self.assertEqual(len(self.items),2)
+
+    def test_now_refuses_wrong_folder_version_consent_and_unknown_fields(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(1)
+        for bad in [dict(workspace="9"*24),dict(project="Other"),dict(version=7),dict(since=12),
+                    dict(request_id="send-all"),dict(extra="history")]:
+            self.request_now(**bad)
+            self.assertTrue(self.tick(1050)["chat_status_unconfirmed"])
+        self.assertFalse(self.items)
+        self.assertEqual(self.auto()["pending"],1)
+
+    def test_now_pending_note_does_not_release_any_payload_or_create_a_boundary(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(1)
+        self.note()
+        self.request_now()
+        self.assertEqual(self.tick(1010)["chat_request"],"blocked")
+        self.assertEqual(self.status_reports[-1]["state"],"blocked")
+        self.assertFalse(set(self.requests) & {"upload","auto-chat","chat","attachment"})
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertIsNone(self.send_request)
+        self.assertEqual(self.tick(1300)["auto_verified"],1)
+
+    def test_now_empty_request_and_disabled_route_cannot_start_later_sends(self):
+        self.auto("enable")
+        self.tick(1000)
+        self.request_now()
+        self.assertEqual(self.tick(1010)["auto_verified"],0)
+        self.assertIsNone(self.send_request)
+        self.queue_pairs(1)
+        self.tick(1020)
+        self.request_now(request_id="f"*32)
+        self.policy.update(enabled=0)
+        self.tick(1030)
+        self.assertTrue(self.send_request)
+        self.assertFalse(self.items)
 
     def test_entire_due_queue_goes_once_and_new_arrivals_keep_the_web_interval(self):
         self.policy.update(minutes=120)
