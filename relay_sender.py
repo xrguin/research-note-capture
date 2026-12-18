@@ -68,6 +68,10 @@ def prompt():
     return code
 
 
+class ChatRejected(DeliveryError):
+    """Only a fixed status category can leave this process."""
+
+
 class ChatThrottled(DeliveryError):
     """The relay refused the write before acquiring the device lease."""
 
@@ -96,6 +100,9 @@ def request(origin, action, secret, data, before=None):
             return None
         if action == "auto-chat" and response.status == 429:
             raise ChatThrottled("Chat delivery rate limited")
+        if action == "auto-chat" and response.status != 200:
+            raise ChatRejected({400:"invalid_upload", 403:"access_denied", 409:"upload_conflict",
+                                413:"relay_limit"}.get(response.status, "relay_error"))
         require(response.status == 200)
         limit = 32768 if action == "settings" else 1024
         raw = response.read(limit + 1)
@@ -103,7 +110,7 @@ def request(origin, action, secret, data, before=None):
         result = json.loads(raw, object_pairs_hook=codex_note._unique)
         require(isinstance(result, dict))
         return result
-    except ChatThrottled:
+    except (ChatThrottled, ChatRejected):
         raise
     except Exception:
         raise DeliveryError("Relay request unavailable or unconfirmed") from None
@@ -341,42 +348,47 @@ def send_once(*, settings_only=False, scope=None):
                 info["automatic"] = "unavailable"
             if settings_only or not info["enabled"]:
                 continue
+            # Poll and pin the chat queue before touching any summary. A summary
+            # retry never moves the chat deadline, even for an empty pass.
+            if automatic:
+                plan_chats(db, drains, project, account, origin, token, info)
             if not info["due"]:
-                if automatic:
-                    plan_chats(db, drains, project, account, origin, token, info, start=False)
                 continue
+            summary_clear = False
             try:
                 inbox = Relay(origin, account, fingerprint, version)
                 def source_for(pub, slot, rev):
-                    return source_link(pub, project, slot, rev, automatic, origin, token, version)
+                    try:
+                        return source_link(pub, project, slot, rev, automatic, origin, token, version)
+                    except sender.ERRORS:
+                        # An optional thread link cannot change the signed summary.
+                        return None
                 stats = sender.process(account, project, inbox, standard_only=not discussion, source_for=source_for)
                 stats.pop("discussion")
                 info.update(stats)
-                if not (stats["blocked"] or stats.get("unconfirmed") or stats.get("pending")):
+                summary_clear = not (stats["blocked"] or stats.get("unconfirmed") or stats.get("pending"))
+                if summary_clear:
                     db.execute("UPDATE relay_schedule SET last_pass=? WHERE workspace=?",
                                (int(time.time()), workspace))
-                    if discussion:
-                        try:
-                            receipt = deliver_exchange(project, account, origin, token, version)
-                            if receipt:
-                                info["archive"] = receipt
-                        except sender.ERRORS:
-                            info["archive"] = "unconfirmed"
-                            info["unconfirmed"] = True
-                        if not info.get("unconfirmed"):
-                            try:
-                                import chat_extras
-                                extra = chat_extras.deliver(project, account, origin, token, version)
-                                if extra:
-                                    info["attachment"] = extra
-                            except sender.ERRORS:
-                                info["attachment"] = "unconfirmed"
-                                info["unconfirmed"] = True
             except sender.ERRORS:
                 info["unavailable"] = True
-            if automatic:
-                held = any(info.get(k) for k in ("pending", "blocked", "unavailable", "unconfirmed"))
-                plan_chats(db, drains, project, account, origin, token, info, start=not held, held=held)
+            if discussion:
+                try:
+                    receipt = deliver_exchange(project, account, origin, token, version)
+                    if receipt:
+                        info["archive"] = receipt
+                except sender.ERRORS:
+                    info["archive"] = "unconfirmed"
+                    info["unconfirmed"] = True
+                if summary_clear and not info.get("unconfirmed"):
+                    try:
+                        import chat_extras
+                        extra = chat_extras.deliver(project, account, origin, token, version)
+                        if extra:
+                            info["attachment"] = extra
+                    except sender.ERRORS:
+                        info["attachment"] = "unconfirmed"
+                        info["unconfirmed"] = True
     # Release the registry between pages, especially while waiting for the
     # device rate window. Every continuation rechecks the original pins.
     drain_chats(drains, scope, deadline)
@@ -427,7 +439,11 @@ class AgentNotice(DeliveryError):
     """A previously sealed exchange contains a machine-generated task notice."""
 
 
-class ChatTooLarge(DeliveryError):
+class ChatBlocked(DeliveryError):
+    """A sealed chat cannot be released. Leave the recording untouched."""
+
+
+class ChatTooLarge(ChatBlocked):
     """Keep a sealed oversized item locally without starving later turns."""
 
 
@@ -451,13 +467,14 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
         seq, client, chat, asked, question, answered, answer = row
         if automatic:
             require(hooks.automatic_stamp(pub)==automatic)
-            require(hooks.configured(db, "auto-pending/"+automatic+"/"+str(seq)) ==
-                    hooks.fingerprint(automatic, *row))
+            if hooks.configured(db, "auto-pending/"+automatic+"/"+str(seq)) != hooks.fingerprint(automatic, *row):
+                raise ChatBlocked("seal_changed")
         require(client in hooks.CONFIG and hooks.configured(db, client) and
                 hooks.configured(db, "registration/" + str(seq)) == hooks.enrollment(pub))
         if any(isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
             raise AgentNotice("Automated notification")
-        require(hooks.allowed(question) and hooks.allowed(answer))
+        if not (hooks.allowed(question) and hooks.allowed(answer)):
+            raise ChatBlocked("content_filter")
     def instant(raw):
         value = datetime.fromisoformat(raw)
         require(value.tzinfo is not None)
@@ -481,8 +498,10 @@ def chat_payload(workspace, alias, thread, item, client, asked, answered, questi
         return "    " + value.replace("\n", "\n    ")
     markdown = (f"# {client} · {thread}\n\n## Question · {asked}\n\n" + indent(question)
                 + f"\n\n## Answer · {answered}\n\n" + indent(answer) + "\n")
-    if len(markdown.encode()) > 65536 or len(encode(payload).encode()) > 98000:
-        raise ChatTooLarge("Chat exceeds the archive limit")
+    if len(markdown.encode()) > 65536:
+        raise ChatTooLarge("markdown_limit")
+    if len(encode(payload).encode()) > 98000:
+        raise ChatTooLarge("payload_limit")
     return payload, _sha(markdown)
 
 
@@ -675,7 +694,8 @@ class ChatDrain:
         self.root = Path(project[1])
         self.info, self.last, self.version = info, last, info["version"]
         self.cursor = 0
-        self.oversized = False
+        self.oversized = None
+        self.stage = "local_check"
         self.stamp = None
         self.request_id = None
 
@@ -735,7 +755,7 @@ class ChatDrain:
             self.info["chat_pending"] = count
             return page
 
-    def report(self, state, *, poll=False):
+    def report(self, state, *, poll=False, reason=None):
         # Only a regular, scoped sender pass may pick up the one supported
         # request. Optional status failures never advance a delivery receipt.
         try:
@@ -743,6 +763,9 @@ class ChatDrain:
                 with self.local():
                     pass
             data = dict(self.status, state=state)
+            if reason:
+                data["reason"] = reason
+                self.info["chat_reason"] = reason
             if poll or self.request_id:
                 data["request_id"] = "" if poll else self.request_id
             result = request(self.origin, "chat-status", self.token, data, check)
@@ -757,17 +780,14 @@ class ChatDrain:
             self.info["chat_status_unconfirmed"] = True
         return None
 
-    def notes_clear(self):
-        notes = sender.process(self.account, self.project, None)
-        return not any(notes.get(k) for k in ("blocked", "pending", "sharing_stopped", "unconfirmed"))
-
     def pinned(self, db, scope):
         require(db is not None and sender.sender_id(db) == self.account)
         require(db.execute("SELECT origin,fingerprint,confirmed FROM relay WHERE id=1").fetchone()
                 == (self.origin, digest(self.token), 1))
         require(db.execute("SELECT pin FROM destination").fetchall() ==
                 [(encode(destination(self.origin, self.account)),)])
-        require(db.execute("SELECT version,last_pass FROM relay_schedule WHERE workspace=?",
+        require(db.execute("SELECT s.version,c.last_pass FROM relay_schedule s "
+                           "JOIN relay_chat_schedule c USING(workspace) WHERE workspace=?",
                            (self.project[3],)).fetchone() == (self.version, self.last))
         if scope is not None:
             require(self.project in timer_projects(db, scope))
@@ -777,6 +797,7 @@ class ChatDrain:
 
     def send_item(self, key):
         import conversation_hooks as hooks
+        self.stage = "local_check"
         seq = int(key[len(self.prefix):])
         def checked(pub, host):
             return exchange(pub, host, self.account, self.project, self.origin, seq, automatic=self.stamp)
@@ -795,7 +816,8 @@ class ChatDrain:
             item = data["item"]
             receipt = pub.control("archive/v1/receipt/"+item)
             if receipt is not None:
-                require(receipt == expected)
+                if receipt != expected:
+                    raise ChatBlocked("receipt_conflict")
                 retire()
                 return
 
@@ -804,9 +826,13 @@ class ChatDrain:
         def before():
             with self.local() as (pub, host):
                 require(checked(pub, host)[0] == grant and not pub.control("archive/v1/receipt/"+item))
+        self.stage = "policy_check"
         require(auto_policy(self.project, self.origin, self.token, self.version) == self.since)
+        self.stage = "upload_unconfirmed"
         result = request(self.origin, "auto-chat", self.token, dict(data, version=self.version), before)
+        self.stage = "receipt_mismatch"
         require(result == {"item": item, "digest": expected})
+        self.stage = "save_receipt"
         with self.local() as (pub, host):
             require(checked(pub, host)[0] == grant)
             with pub.db:
@@ -819,45 +845,54 @@ class ChatDrain:
     def page(self, scope, deadline):
         with sender.registry() as db:
             self.pinned(db, scope)
-            # A previous page may have yielded to a stop or a new local note.
-            require(self.notes_clear())
+            # snapshot and each dispatch recheck the workspace and consent.
+            self.stage = "local_check"
             for rowid, key in self.snapshot():
                 if time.monotonic() >= deadline:
                     break
                 try:
                     self.send_item(key)
-                except ChatTooLarge:
-                    self.oversized = True
+                except ChatTooLarge as exc:
+                    self.oversized = self.oversized or exc.args[0]
                     self.info["unconfirmed"] = True
                 self.cursor = rowid
+            self.stage = "local_check"
             more = bool(self.snapshot())
-            self.report("sending" if more else "blocked" if self.oversized else "waiting")
+            self.report("sending" if more else "blocked" if self.oversized else "waiting",
+                        reason=None if more else self.oversized)
             return more
 
-    def delay(self, scope):
+    def delay(self, scope, reason, *, blocked=False):
         self.info["unconfirmed"] = True
         with suppress(*sender.ERRORS):
             with sender.registry() as db:
                 self.pinned(db, scope)
                 self.snapshot()
-                self.report("delayed")
+                self.report("blocked" if blocked else "delayed", reason=reason)
 
 
-def plan_chats(db, drains, project, account, origin, token, info, *, start, held=False):
+def plan_chats(db, drains, project, account, origin, token, info):
     try:
-        last, = db.execute("SELECT last_pass FROM relay_schedule WHERE workspace=?", (project[3],)).fetchone()
-        task = ChatDrain(project, account, origin, token, info, last)
+        # Seed from the existing deadline once, preserving any in-flight
+        # boundary across upgrades. Manual requests never reset this clock.
+        workspace = project[3]
+        db.execute("CREATE TABLE IF NOT EXISTS relay_chat_schedule "
+                   "(workspace TEXT PRIMARY KEY, last_pass INTEGER NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO relay_chat_schedule SELECT workspace,last_pass "
+                   "FROM relay_schedule WHERE workspace=?", (workspace,))
+        last, = db.execute("SELECT last_pass FROM relay_chat_schedule WHERE workspace=?", (workspace,)).fetchone()
+        now = int(time.time())
+        start = last == 0 or now >= last + 60 * info["minutes"]
+        task = ChatDrain(project, account, origin, token, info, now if start else last)
         more = bool(task.snapshot(start))
-        task.request_id = task.report("blocked" if held else "sending" if more else "waiting", poll=True)
+        if start:
+            db.execute("UPDATE relay_chat_schedule SET last_pass=? WHERE workspace=?", (now, workspace))
+        task.request_id = task.report("sending" if more else "waiting", poll=True)
         if task.request_id:
-            # Never change last_pass or send a summary, manual chat or file
-            # early. Keep the normal page guards and receipt checks.
-            held = held or not task.notes_clear()
-            if not held:
-                more = bool(task.snapshot(requested=True))
-            task.report("blocked" if held else "sending" if more else "waiting")
-            info["chat_request"] = "blocked" if held else "received"
-        if not held and (start or more or task.request_id):
+            more = bool(task.snapshot(requested=True))
+            task.report("sending" if more else "waiting")
+            info["chat_request"] = "received"
+        if start or more or task.request_id:
             info["auto_verified"] = 0
             if more:
                 drains.append(task)
@@ -875,7 +910,7 @@ def drain_chats(drains, scope, deadline):
         for index, task in enumerate(current):
             if time.monotonic() >= deadline:
                 for rest in current[index:] + drains:
-                    rest.delay(scope)
+                    rest.delay(scope, "time_budget")
                 return
             try:
                 if task.page(scope, deadline):
@@ -891,13 +926,17 @@ def drain_chats(drains, scope, deadline):
                 drains = current[index+1:] + drains + [task]
                 if retries >= 2 or time.monotonic()+wait >= deadline:
                     for rest in drains:
-                        rest.delay(scope)
+                        rest.delay(scope, "rate_limit")
                     return
                 retries += 1
                 time.sleep(wait)
                 break
+            except ChatBlocked as exc:
+                task.delay(scope, exc.args[0], blocked=True)
+            except ChatRejected as exc:
+                task.delay(scope, exc.args[0])
             except sender.ERRORS:
-                task.delay(scope)
+                task.delay(scope, task.stage)
 
 
 def github_fingerprint(root):

@@ -77,7 +77,7 @@ class Archive(unittest.TestCase):
             return dict(version=data["version"],since=self.since)
         if action == "chat-status":
             before()
-            self.assertEqual(set(data)-{"request_id"}, {"version","project","workspace","since","captured","oldest","pending","state"})
+            self.assertEqual(set(data)-{"request_id","reason"}, {"version","project","workspace","since","captured","oldest","pending","state"})
             if data["since"] != self.since:
                 raise ValueError("stale status")
             self.assertEqual((data["workspace"],data["project"],data["since"]),
@@ -355,18 +355,20 @@ class Archive(unittest.TestCase):
         self.assertFalse(self.items)
         self.assertEqual(self.auto()["pending"],1)
 
-    def test_now_pending_note_does_not_release_any_payload_or_create_a_boundary(self):
+    def test_now_drains_chats_with_pending_note_and_preserves_summary_deadline(self):
         self.auto("enable")
         self.tick(1000)
-        self.queue_pairs(1)
+        self.queue_pairs(7)
         self.note()
         self.request_now()
-        self.assertEqual(self.tick(1010)["chat_request"],"blocked")
-        self.assertEqual(self.status_reports[-1]["state"],"blocked")
-        self.assertFalse(set(self.requests) & {"upload","auto-chat","chat","attachment"})
-        self.assertEqual(self.auto()["pending"],1)
+        result=self.tick(1010)
+        self.assertEqual((result["chat_request"],result["auto_verified"]),("received",7))
+        self.assertEqual(self.status_reports[-1]["state"],"waiting")
+        self.assertFalse(set(self.requests) & {"upload","chat","attachment"})
+        self.assertEqual(self.auto()["pending"],0)
         self.assertIsNone(self.send_request)
-        self.assertEqual(self.tick(1300)["auto_verified"],1)
+        self.assertEqual(self.tick(1300)["verified"],1)
+        self.assertEqual(self.requests.count("auto-chat"),7)
 
     def test_now_empty_request_and_disabled_route_cannot_start_later_sends(self):
         self.auto("enable")
@@ -422,6 +424,7 @@ class Archive(unittest.TestCase):
             self.assertTrue(self.tick(19000)["unconfirmed"])
         self.assertEqual(len(self.items),7)
         self.assertEqual(self.status_reports[-1]["state"],"delayed")
+        self.assertEqual(self.status_reports[-1]["reason"],"upload_unconfirmed")
         self.lost=False
         self.queue_pairs(1)
         self.assertEqual(self.auto()["pending"],3)
@@ -449,15 +452,15 @@ class Archive(unittest.TestCase):
                 if self.name == "A" and self.remaining:
                     raise relay.ChatThrottled("busy")
                 return self.remaining > 0
-            def delay(self, scope):
-                self.delayed = True
+            def delay(self, scope, reason):
+                self.delayed = reason
         a,b,stuck = Queue("A",5),Queue("B",2),Queue("C",-1)
         with patch.object(relay.time, "sleep") as sleep:
             relay.drain_chats([a,b],None,float("inf"))
             self.assertEqual(order, list("ABABAAA"))
             self.assertEqual(sleep.call_count,4)
             relay.drain_chats([stuck],None,float("inf"))
-            self.assertTrue(stuck.delayed)
+            self.assertEqual(stuck.delayed,"rate_limit")
             self.assertEqual(sleep.call_count,6)
 
     def test_429_yields_registry_and_rechecks_scope_and_policy(self):
@@ -504,6 +507,7 @@ class Archive(unittest.TestCase):
         with patch.object(relay.time,"monotonic",side_effect=lambda: 200 if len(self.items)>=16 else 0):
             self.assertTrue(relay.send_once(scope=scope)["Bridges"]["unconfirmed"])
         self.assertEqual(self.auto()["pending"],1)
+        self.assertEqual(self.status_reports[-1]["reason"],"time_budget")
         self.clock.return_value=15700
         self.assertEqual(relay.send_once(scope=scope)["Bridges"]["auto_verified"],1)
         self.assertEqual(len(self.items),17)
@@ -513,7 +517,12 @@ class Archive(unittest.TestCase):
         self.tick(1000)
         self.queue_pairs(1,question="x"*68000)
         self.queue_pairs(6)
+        self.note()
+        self.request_now()
         result=self.tick(1300)
+        self.assertEqual(result["verified"],1)
+        self.assertEqual(self.status_reports[-1]["reason"],"markdown_limit")
+        self.assertEqual(self.status_reports[-1]["request_id"],"b"*32)
         self.assertTrue(result["unconfirmed"])
         self.assertEqual(result["auto_verified"],6)
         self.assertEqual(self.status_reports[-1]["state"],"blocked")
@@ -580,6 +589,7 @@ class Archive(unittest.TestCase):
             db.execute("UPDATE turns SET reply='edited' WHERE seq=2")
         db.close()
         self.assertTrue(self.tick(1300)["unconfirmed"])
+        self.assertEqual(self.status_reports[-1]["reason"],"seal_changed")
         self.python(*fixtures.fixtures.MANAGE,"pause")
         self.tick(1600)
         self.python(*fixtures.fixtures.MANAGE,"resume")
@@ -599,15 +609,61 @@ class Archive(unittest.TestCase):
         self.tick(3100)
         self.assertNotIn("auto-chat",self.requests)
 
-    def test_pending_notes_block_automatic(self):
+    def test_summary_retries_cannot_advance_or_postpone_automatic_chats(self):
+        self.policy["minutes"]=120
+        self.auto("enable")
+        self.tick(1000)
+        self.queue_pairs(7)
+        self.note()
+        with patch.object(sender,"process",side_effect=[
+                dict(pending=1,blocked=1,discussion=True),relay.DeliveryError("private error"),
+                dict(pending=1,blocked=0,unconfirmed=True,discussion=True)]):
+            self.assertEqual(self.tick(8200)["auto_verified"],7)
+            self.queue_pairs(1)
+            self.assertTrue(self.tick(8500)["unavailable"])
+            self.assertTrue(self.tick(8800)["unconfirmed"])
+        self.assertEqual(self.tick(9100)["verified"],1)
+        self.assertEqual(self.auto()["pending"],1)
+        self.assertNotIn("auto_verified",self.tick(15399))
+        result=self.tick(15400)
+        self.assertFalse(result["due"])
+        self.assertEqual(result["auto_verified"],1)
+        self.assertEqual(self.requests.count("auto-chat"),8)
+        self.assertNotIn("private error",str(self.status_reports))
+
+    def test_chat_failure_does_not_hold_summary_and_retry_does_not_duplicate_it(self):
         self.auto("enable")
         self.tick(1000)
         self.pair()
-        with patch.object(sender,"process",return_value={"pending":1,"blocked":0,"discussion":1}):
-            self.tick(1300)
-        self.assertNotIn("auto-chat", self.requests)
+        self.note()
+        self.request_now()
+        def reject(url,action,token,data,before=None):
+            if action=="auto-chat":
+                before()
+                raise relay.ChatRejected("upload_conflict")
+            return self.endpoint(url,action,token,data,before)
+        with patch.object(relay,"request",side_effect=reject), patch.object(
+                relay,"source_link",side_effect=OSError("private path")):
+            self.assertEqual(self.tick(1300)["verified"],1)
+        self.assertNotIn("source",self.summary)
+        self.assertEqual(self.status_reports[-1]["reason"],"upload_conflict")
         self.assertEqual(self.auto()["pending"],1)
-        self.assertEqual(self.tick(1600)["auto_verified"],1)
+        self.assertEqual(self.tick(1301)["auto_verified"],1)
+        self.assertNotIn("reason",self.status_reports[-1])
+        self.assertEqual(self.requests.count("upload"),1)
+
+    def test_upgrade_seeds_chat_clock_and_reviewed_chat_is_independent(self):
+        self.pair()
+        self.review()
+        self.archive=1
+        with patch.object(sender,"process",side_effect=relay.DeliveryError("unavailable")):
+            self.assertEqual(self.tick(1000)["archive"],"verified")
+        self.tick(1010)
+        self.auto("enable")
+        self.tick(1011)
+        self.queue_pairs(1)
+        self.assertNotIn("auto_verified",self.tick(1309))
+        self.assertEqual(self.tick(1310)["auto_verified"],1)
 
     @staticmethod
     def png():
@@ -814,6 +870,28 @@ class Archive(unittest.TestCase):
         self.assertEqual(calls,[10])
         self.assertIn(self.account+".",out.getvalue())
         enroll.assert_called_once()
+
+
+class TransportDiagnostics(unittest.TestCase):
+    def test_http_failure_categories_never_include_response_content(self):
+        with patch.object(relay.http.client,"HTTPSConnection") as connection:
+            response=connection.return_value.getresponse.return_value
+            response.read.return_value=b"private server error"
+            for status,code in [(400,"invalid_upload"),(403,"access_denied"),(409,"upload_conflict"),
+                                (413,"relay_limit"),(502,"relay_error")]:
+                response.status=status
+                with self.assertRaises(relay.ChatRejected) as raised:
+                    relay.request("https://relay.invalid","auto-chat","a"*64,{})
+                self.assertEqual(raised.exception.args,(code,))
+            response.status=429
+            with self.assertRaises(relay.ChatThrottled):
+                relay.request("https://relay.invalid","auto-chat","a"*64,{})
+            response.read.assert_not_called()
+
+    def test_encoded_limit_is_distinct_from_rendered_limit(self):
+        with self.assertRaises(relay.ChatTooLarge) as raised:
+            relay.chat_payload("w","Bridges","thread","item","claude","a","b",'"'*50000,"answer")
+        self.assertEqual(raised.exception.args,("payload_limit",))
 
 
 if __name__ == "__main__":
