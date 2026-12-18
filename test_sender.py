@@ -529,6 +529,7 @@ class SenderTests(unittest.TestCase):
         self.scope = self.url, self.account, "Beta", ids["Beta"]
         self.route = dict(project="Alpha", workspace=ids["Alpha"], version=3)
         self.policy = dict(self.route, detail=0, enabled=1, minutes=5)
+        self.web_discussion = 0
         beta = dict(self.policy, project="Beta", workspace=ids["Beta"])
         self.approval = Mock(return_value=dict(self.route, version=4, discussion=1))
         self.actions, self.uploads = [], {}
@@ -543,8 +544,10 @@ class SenderTests(unittest.TestCase):
             if path == "/v1/enroll":
                 reply = dict(sender=self.account)
             elif path == "/v1/connect-project":
-                self.assertEqual(data, dict(project="Alpha", workspace=ids["Alpha"], discussion=0, start_hourly=1))
-                reply = dict(project="Alpha", workspace=ids["Alpha"], discussion=0, enabled=1)
+                self.assertEqual(data, dict(project="Alpha", workspace=ids["Alpha"],
+                                            discussion=self.web_discussion, start_hourly=1))
+                reply = dict(project="Alpha", workspace=ids["Alpha"], discussion=self.web_discussion,
+                             enabled=self.policy["enabled"])
             elif path == "/v1/settings":
                 self.assertEqual(data, {})
                 reply = dict(sender=self.account, routes=[beta, self.policy])
@@ -648,6 +651,123 @@ class SenderTests(unittest.TestCase):
             vault.assert_not_called()
             self.assertEqual(self.actions, [])
             self.assertFalse(sender.run()["Alpha"]["discussion"])
+
+    def setup_cli(self, alias="Alpha"):
+        args = [str(INSTALL), "--connect-project", self.url, "--join-timer",
+                "--setup-future-discussion", alias]
+        with patch.object(Path, "cwd", return_value=self.a), patch.object(sys, "path", sys.path[:]), \
+                patch.object(sys, "argv", args), patch.object(sys, "stdout", io.StringIO()) as out, \
+                patch.object(sys.stdin, "isatty", return_value=False), \
+                patch("builtins.input", side_effect=AssertionError("Unexpected terminal approval")):
+            runpy.run_path(str(INSTALL), run_name="__main__")
+            self.assertNotRegex(out.getvalue(), "a{64}|Private memo|Fictional strips|coins|Type ALLOW")
+            return out.getvalue()
+
+    def test_setup_upgrades_only_selected_basic_folder_and_repeats_safely(self):
+        with self.basic_relay():
+            waiting = self.note(self.a, data=dict(QUESTION, title="Before setup"))
+            receipt = f"{sender.ORIGIN}/{self.account}/Alpha/{self.first.rsplit('/', 1)[0]}"
+            with workspace(self.a / sender.STATE) as (pub, _):
+                verified = pub.control(receipt)
+                self.assertEqual(json.loads(verified)[-1], "verified")
+            self.policy.update(enabled=0, minutes=180)
+            def approve(data):
+                self.assertEqual(data, self.route)
+                self.web_discussion = 1
+                self.policy.update(version=4)
+                return dict(data, discussion=1, version=4)
+            self.approval.side_effect = approve
+            with sender.registry() as db:
+                original = relay.timer_projects(db, self.scope)
+            self.assertIn("180 minutes. Sharing off.", self.setup_cli())
+            self.assertEqual(self.actions, ["/v1/settings", "/v1/allow-future-discussion",
+                                            "/v1/connect-project", "/v1/settings", "/v1/ack"])
+            self.actions.clear()
+            self.setup_cli()
+            self.assertEqual(self.actions, ["/v1/connect-project", "/v1/settings", "/v1/ack"])
+            self.approval.assert_called_once()
+            with sender.registry() as db:
+                self.assertEqual(relay.timer_projects(db, self.scope), [original[0], (*original[1][:5], 1)])
+            with workspace(self.a / sender.STATE) as (pub, _):
+                self.assertEqual(pub.control(receipt), verified)
+                for ref in (self.first, waiting):
+                    self.assertEqual(pub.control(f"{sender.ORIGIN}/{self.account}/Alpha/{ref.rsplit('/', 1)[0]}/standard"), "1")
+                self.assertFalse(pub.control(sender.AUTO_GRANT))
+                self.assertFalse(pub.control(sender.AUTO_WINDOW))
+            self.assertEqual(sender.run()["Alpha"]["pending"], 1)
+
+    def test_setup_first_connection_new_and_previously_local_only(self):
+        self.url = "https://relay.invalid"
+        routes, transitions = {}, []
+        def respond(origin, action, token, data):
+            self.assertEqual(origin, self.url)
+            if action == "enroll":
+                return {"sender": account}
+            if action == "settings":
+                return dict(sender=account, routes=list(routes.values()))
+            name = data["project"]
+            if action == "connect-project":
+                self.assertEqual(data["start_hourly"], 1)
+                transitions.append((name, data["discussion"]))
+                routes.setdefault(name, dict(project=name, workspace=data["workspace"],
+                                             version=1, enabled=1, minutes=60, detail=0))
+                return dict(project=name, workspace=data["workspace"], discussion=data["discussion"], enabled=1)
+            if action == "allow-future-discussion":
+                self.assertEqual(name, "Alpha")
+                routes[name]["version"] += 1
+                return dict(data, discussion=1, version=2)
+            self.assertEqual(action, "ack")
+            self.assertEqual(data["effective"], 0)
+            return dict(version=routes[name]["version"])
+        self.start()
+        self.command(self.b, INSTALL, "--install", "--register-sender", "Beta", "--include-discussion")
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+        with patch.object(relay, "request", side_effect=respond), patch.object(relay, "prompt", return_value="fake"), \
+                patch.object(relay, "keyring", return_value="0" * 64), patch("builtins.print"):
+            with patch.object(relay.secrets, "token_hex", return_value="0" * 64):
+                relay.enroll(self.url)
+            for root, alias in ((self.a, "Alpha"), (self.b, "Beta")):
+                relay.connect_project(root, self.url, join_timer=True, setup_discussion=alias)
+        self.assertEqual(transitions, [("Alpha", 0), ("Alpha", 1), ("Beta", 1)])
+        self.assertTrue(all(row["discussion"] for row in sender.run().values()))
+
+    def test_setup_discussion_rejects_wrong_project_origin_pause_stop_and_missing_route(self):
+        with self.basic_relay() as (vault, _):
+            self.command(self.a, INSTALL, "--setup-future-discussion", "Alpha", fail=2)
+            self.command(self.a, INSTALL, "--setup-future-discussion", "Alpha", "--send-relay", fail=2)
+            for root, project, origin in [(self.a, "Beta", self.url), (self.b, "Alpha", self.url),
+                                          (self.a, "Alpha", "https://other.invalid")]:
+                with self.assertRaises(relay.DeliveryError):
+                    relay.connect_project(root, origin, setup_discussion=project)
+            vault.assert_not_called()
+            with patch.object(relay, "policies", return_value={}), self.assertRaises(relay.DeliveryError):
+                relay.connect_project(self.a, self.url, setup_discussion="Alpha")
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.set_control("paused", "yes")
+            with self.assertRaises((ValueError, RuntimeError)):
+                relay.connect_project(self.a, self.url, setup_discussion="Alpha")
+            with workspace(self.a / sender.STATE) as (pub, _):
+                pub.set_control("paused", "no")
+            self.command(self.a, INSTALL, "--stop-sharing")
+            with self.assertRaises(relay.DeliveryError):
+                relay.connect_project(self.a, self.url, setup_discussion="Alpha")
+            self.assertEqual(self.actions, ["/v1/settings"])
+            self.approval.assert_not_called()
+
+    def test_setup_recovers_remote_permission_before_reconnecting(self):
+        with self.basic_relay():
+            self.approval.side_effect = TimeoutError("Lost reply")
+            with self.assertRaises(relay.DeliveryError):
+                relay.connect_project(self.a, self.url, setup_discussion="Alpha")
+            self.assertFalse(sender.run()["Alpha"]["discussion"])
+            self.web_discussion = 1
+            self.policy.update(version=4)
+            self.approval.side_effect = None
+            self.approval.return_value = dict(self.route, discussion=1, version=4)
+            self.setup_cli()
+            self.assertEqual(self.actions.count("/v1/connect-project"), 1)
+            self.assertTrue(sender.run()["Alpha"]["discussion"])
 
     def test_future_discussion_refuses_conflicts_and_recovers_after_lost_reply(self):
         with self.basic_relay():

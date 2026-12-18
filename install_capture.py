@@ -314,7 +314,8 @@ def run(args):
                 return relay_sender.follow_chat_settings(root, *args.follow_chat_settings)
             if args.connect_project is not None:
                 relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer,
-                                             match_github=args.match_github)
+                                             match_github=args.match_github,
+                                             setup_discussion=args.setup_future_discussion)
                 return
             if args.pair_relay is not None or args.enroll_relay is not None:
                 if args.pair_relay is not None:
@@ -452,6 +453,9 @@ if __name__ == "__main__":
                       help="consent for this folder to automatically share future chats when allowed by the site")
     mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
                       help="link only this registration, pairing once with dashboard approval if needed")
+    parser.add_argument("--setup-future-discussion", metavar="PROJECT_ID",
+                        help="with --connect-project, apply the researcher's explicit Setup consent for "
+                             "new discussion summaries in this exact folder and project")
     parser.add_argument("--match-github", action="store_true",
                         help="with --connect-project, share a GitHub origin fingerprint for grouping suggestions")
     parser.add_argument("--join-timer", action="store_true",
@@ -466,6 +470,8 @@ if __name__ == "__main__":
     parser.add_argument("--project", help="short local label (defaults to sender ID or Study1)")
     parser.add_argument("--claude", action="store_true", help="also install a project-local Claude Code rule")
     args = parser.parse_args()
+    if args.setup_future_discussion is not None and args.connect_project is None:
+        parser.error("--setup-future-discussion requires --connect-project")
     if args.match_github and args.connect_project is None:
         parser.error("--match-github requires --connect-project")
     if args.join_timer and args.connect_project is None:
@@ -505,6 +511,9 @@ if __name__ == "__main__":
         if args.allow_future_discussion is not None:
             parser.exit(1, "Discussion permission unconfirmed. Check the registered folder, pairing and keyring. "
                         "Retry this command in your own terminal. Do not unregister.\n")
+        if args.setup_future_discussion is not None:
+            parser.exit(1, "Setup incomplete. Check the folder, project ID, sharing, pairing and keyring. "
+                        "Retry the same Setup after resolving the problem. Do not unregister.\n")
         if args.follow_chat_settings is not None:
             parser.exit(1, "Setup consent unavailable. Verify the paired folder, approved clients and web connection.\n")
         if args.auto_archive:

@@ -969,7 +969,18 @@ def github_fingerprint(root):
     return hashlib.sha256(f"project-monitor:github:v1:{owner}/{repo}".encode("ascii")).hexdigest()
 
 
-def connect_project(root, origin, *, join_timer=False, match_github=False):
+def _connect_route(origin, token, row, join_timer, match_github=False):
+    data = dict(project=row[0], workspace=row[3], discussion=row[5])
+    registration = dict(data, start_hourly=1) if join_timer else dict(data)
+    if match_github:
+        registration["github_fingerprint"] = github_fingerprint(Path(row[1]))
+    result = request(origin, "connect-project", token, registration)
+    require(type(result.get("enabled")) is int and result["enabled"] in (0, 1) and
+            result == dict(data, enabled=result["enabled"]))
+    return registration, result
+
+
+def connect_project(root, origin, *, join_timer=False, match_github=False, setup_discussion=None):
     """Register metadata. Setup can also join this folder to an existing timer."""
     validate(origin)
     def lookup(db):
@@ -978,6 +989,8 @@ def connect_project(root, origin, *, join_timer=False, match_github=False):
         project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                              (str(root),)).fetchone()
         require(project is not None)
+        if setup_discussion is not None:
+            require(project[0] == setup_discussion and root == root.resolve())
         with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
             sender.ready(pub, host, project[2], project[3])
             require(not sender.sharing_stopped(pub, account, project))
@@ -990,18 +1003,17 @@ def connect_project(root, origin, *, join_timer=False, match_github=False):
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise SystemExit("First pairing needs this command in your own interactive terminal.")
         pair(origin, automatic=True)
+    if setup_discussion is not None and not row[5]:
+        # Reconcile an interrupted opt-in before the strict connect call, which
+        # otherwise rejects a newer remote permission and a still-basic desktop.
+        allow_future_discussion(root, origin, setup_target=(account, row), start_hourly=join_timer)
+        row = (*row[:5], 1)
     with sender.registry() as db:
         require(lookup(db) == (account, row))
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
         key, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
-        data = dict(project=row[0],workspace=row[3],discussion=row[5])
-        registration = dict(data, start_hourly=1) if join_timer else dict(data)
-        if match_github:
-            registration["github_fingerprint"] = github_fingerprint(root)
         token = keyring(origin, account, key)
-        result = request(origin, "connect-project", token, registration)
-        require(type(result.get("enabled")) is int and result["enabled"] in (0,1) and
-                result == dict(data, enabled=result["enabled"]))
+        registration, result = _connect_route(origin, token, row, join_timer, match_github)
         if join_timer:
             policy = policies(request(origin, "settings", token, {}), account).get(row[0])
             require(lookup(db) == (account, row))
@@ -1021,10 +1033,12 @@ def connect_project(root, origin, *, join_timer=False, match_github=False):
               "No notes or conversations sent. Refresh the dashboard.")
 
 
-def allow_future_discussion(root, origin):
-    """Raise one existing folder's summary permission only after an explicit local decision."""
+def allow_future_discussion(root, origin, *, setup_target=None, start_hourly=False):
+    """Apply a private terminal decision or a folder-scoped, explicit Setup grant."""
     validate(origin)
-    require(sys.stdin.isatty() and sys.stdout.isatty() and root == root.resolve())
+    require(root == root.resolve())
+    if setup_target is None:
+        require(sys.stdin.isatty() and sys.stdout.isatty())
 
     @contextmanager
     def target(db):
@@ -1059,24 +1073,27 @@ def allow_future_discussion(root, origin):
 
     with sender.registry() as db, target(db) as (proposal, _):
         account, project, fingerprint, joined = proposal[:4]
+        if setup_target is not None:
+            require((account, project) == setup_target and project[5] == 0)
         if project[5]:
             print("Discussion is already allowed locally. If the dashboard disagrees, review the registration "
                   "with your administrator. No changes made.")
             return
 
     alias, workspace = project[0], project[3]
-    print(f"Project {alias} in {root}\nDashboard {origin}")
-    print("Allow dashboard administrators to include the question and discussion in detailed summaries "
-          "for new investigations only. Existing and pending investigations stay basic.")
-    print("This updates the folder permission on the dashboard and computer. Sharing settings and timing "
-          "stay unchanged. Automatic sharing of actual chats requires separate consent.")
-    try:
-        answer = input("Type ALLOW to confirm or press Enter to cancel. ")
-    except (EOFError, KeyboardInterrupt):
-        answer = ""
-    if answer != "ALLOW":
-        print("Cancelled. No changes made.")
-        return
+    if setup_target is None:
+        print(f"Project {alias} in {root}\nDashboard {origin}")
+        print("Allow dashboard administrators to include the question and discussion in detailed summaries "
+              "for new investigations only. Existing and pending investigations stay basic.")
+        print("This updates the folder permission on the dashboard and computer. Sharing settings and timing "
+              "stay unchanged. Automatic sharing of actual chats requires separate consent.")
+        try:
+            answer = input("Type ALLOW to confirm or press Enter to cancel. ")
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer != "ALLOW":
+            print("Cancelled. No changes made.")
+            return
 
     # No locks during confirmation. Keep the workspace available to capture during HTTPS.
     # A lost response leaves the local limit in place. Repeating this command reconciles it.
@@ -1085,11 +1102,20 @@ def allow_future_discussion(root, origin):
             require(current == proposal)
         token = keyring(origin, account, fingerprint)
         policy = policies(request(origin, "settings", token, {}), account).get(alias)
-        require(policy and policy["workspace"] == workspace)
-        version = policy["version"]
+        previous = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_schedule'").fetchone():
             previous = db.execute("SELECT version FROM relay_schedule WHERE workspace=?", (workspace,)).fetchone()
-            require(previous is None or previous[0] <= version)
+        if policy is None and setup_target is not None:
+            # A local-only registration may never have reached the dashboard.
+            # Link it as basic first. Never recreate a previously synced route.
+            require(previous is None and joined is None)
+            with target(db) as (current, _):
+                require(current == proposal)
+            _connect_route(origin, token, project, start_hourly)
+            policy = policies(request(origin, "settings", token, {}), account).get(alias)
+        require(policy and policy["workspace"] == workspace)
+        version = policy["version"]
+        require(previous is None or previous[0] <= version)
         with target(db) as (current, _):
             require(current == proposal)
         scope = dict(project=alias, workspace=workspace, version=version)
