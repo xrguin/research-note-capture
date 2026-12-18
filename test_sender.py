@@ -1,5 +1,6 @@
 """Fictional workspaces, temporary HOME, local Git and an in-memory GitHub API."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -515,6 +516,202 @@ class SenderTests(unittest.TestCase):
             self.assertEqual(len(uploads), 2)
             self.assertEqual(sender.run()["Beta"]["pending"], 1)
             self.assertEqual(sender.run()["Alpha"]["pending"], 0)
+
+    @contextmanager
+    def basic_relay(self):
+        """Two basic registrations. Only Alpha joined the existing sender."""
+        self.first = self.start()
+        self.command(self.b, INSTALL, "--install", "--register-sender", "Beta")
+        self.url = "https://relay.invalid"
+        with sender.registry() as db:
+            self.account = sender.sender_id(db)
+            ids = dict(db.execute("SELECT alias,origin FROM projects"))
+        self.scope = self.url, self.account, "Beta", ids["Beta"]
+        self.route = dict(project="Alpha", workspace=ids["Alpha"], version=3)
+        self.policy = dict(self.route, detail=0, enabled=1, minutes=5)
+        beta = dict(self.policy, project="Beta", workspace=ids["Beta"])
+        self.approval = Mock(return_value=dict(self.route, version=4, discussion=1))
+        self.actions, self.uploads = [], {}
+        token, invite = "a" * 64, "b" * 48
+        connection = Mock()
+
+        def respond(method, path, body, headers):
+            self.actions.append(path)
+            self.assertEqual(method, "POST")
+            self.assertEqual(headers["Authorization"], "Bearer " + (invite if path == "/v1/enroll" else token))
+            data = json.loads(body)
+            if path == "/v1/enroll":
+                reply = dict(sender=self.account)
+            elif path == "/v1/connect-project":
+                self.assertEqual(data, dict(project="Alpha", workspace=ids["Alpha"], discussion=0, start_hourly=1))
+                reply = dict(project="Alpha", workspace=ids["Alpha"], discussion=0, enabled=1)
+            elif path == "/v1/settings":
+                self.assertEqual(data, {})
+                reply = dict(sender=self.account, routes=[beta, self.policy])
+            elif path == "/v1/ack":
+                reply = dict(version=data["version"])
+            elif path == "/v1/allow-future-discussion":
+                reply = self.approval(data)
+            elif path == "/v1/upload":
+                record = json.loads(data["content"])
+                self.assertNotIn(record["reference"], self.uploads)
+                self.uploads[record["reference"]] = record["fields"]
+                reply = dict(path=data["path"], sha=blob_id(data["content"].encode()))
+            else:
+                self.fail("Unexpected relay action")
+            response = Mock(status=200)
+            response.read.return_value = json.dumps(reply).encode()
+            connection.getresponse.return_value = response
+
+        connection.request.side_effect = respond
+        with patch.object(relay.http.client, "HTTPSConnection", return_value=connection), \
+                patch.object(relay, "keyring", return_value=token) as vault, \
+                patch.object(relay.time, "time", return_value=1000) as clock:
+            with patch.object(relay.secrets, "token_hex", return_value=token), \
+                    patch.object(relay, "prompt", return_value=invite), patch("builtins.print"):
+                relay.enroll(self.url)
+                relay.connect_project(self.a, self.url, join_timer=True)
+            self.assertEqual(relay.send_once()["Alpha"]["verified"], 1)
+            self.actions.clear()
+            vault.reset_mock()
+            yield vault, clock
+
+    def consent(self, answer="ALLOW", *, origin=None, interactive=True, cli=False):
+        with patch.object(sys, "stdout", io.StringIO()) as out, \
+                patch.object(out, "isatty", return_value=interactive), \
+                patch.object(sys.stdin, "isatty", return_value=interactive), \
+                patch("builtins.input", return_value=answer):
+            if cli:
+                with patch.object(Path, "cwd", return_value=self.a), patch.object(sys, "path", sys.path[:]), \
+                        patch.object(sys, "argv", [str(INSTALL), "--allow-future-discussion", self.url]):
+                    runpy.run_path(str(INSTALL), run_name="__main__")
+            else:
+                relay.allow_future_discussion(self.a, origin or self.url)
+            self.assertNotRegex(out.getvalue(), "a{64}|Private memo|Fictional strips|coins")
+            return out.getvalue()
+
+    def test_future_discussion_preserves_timer_receipts_and_pending_basic_notes(self):
+        with self.basic_relay() as (_, clock):
+            waiting = self.note(self.a, data=dict(QUESTION, title="Pending work"))
+            receipt = f"{sender.ORIGIN}/{self.account}/Alpha/{self.first.rsplit('/', 1)[0]}"
+            with workspace(self.a / sender.STATE) as (pub, _):
+                original = pub.control(receipt)
+                self.assertEqual(json.loads(original)[-1], "verified")
+            with sender.registry() as db:
+                projects = relay.timer_projects(db, self.scope)
+                self.assertEqual([p[0] for p in projects], ["Beta", "Alpha"])
+                pairing = db.execute("SELECT * FROM relay").fetchall()
+            self.assertIn("No notes or chats sent", self.consent(cli=True))
+            self.assertEqual(self.actions, ["/v1/settings", "/v1/allow-future-discussion"])
+            self.approval.assert_called_once_with(self.route)
+            with sender.registry() as db:
+                after = relay.timer_projects(db, self.scope)
+                self.assertEqual(after[0], projects[0])
+                self.assertEqual(after[1][:4], projects[1][:4])
+                self.assertEqual(after[1][-1], 1)
+                self.assertEqual(sender.sender_id(db), self.account)
+                self.assertEqual(db.execute("SELECT * FROM relay").fetchall(), pairing)
+            with workspace(self.a / sender.STATE) as (pub, _):
+                self.assertEqual(pub.control(receipt), original)
+                for key in (sender.AUTO_GRANT, sender.AUTO_WINDOW, sender.CHAT_GRANT, sender.EXTRA_GRANT):
+                    self.assertFalse(pub.control(key))
+            self.assertEqual(sender.run()["Alpha"]["pending"], 1)
+            correction = self.note(self.a, self.first, {"finding": "Old work corrected."})
+            future = self.note(self.a, data=dict(QUESTION, title="New work"))
+            self.actions.clear()
+            self.consent()
+            self.assertEqual(self.actions, [])
+            self.approval.assert_called_once()
+            self.policy.update(detail=1, version=5)
+            clock.return_value = 1299
+            self.assertFalse(relay.send_once(scope=self.scope)["Alpha"]["due"])
+            clock.return_value = 1300
+            self.assertEqual(relay.send_once(scope=self.scope)["Alpha"]["verified"], 3)
+            for ref in (self.first, correction, waiting):
+                self.assertEqual(set(self.uploads[ref]), set(sender.FIELDS))
+            self.assertEqual(self.uploads[future]["question"], QUESTION["question"])
+            self.assertEqual(self.uploads[future]["idea"], QUESTION["idea"])
+
+    def test_future_discussion_decline_wrong_origin_and_ordinary_registration_never_opt_in(self):
+        with self.basic_relay() as (vault, _):
+            self.assertIn("Cancelled", self.consent(""))
+            self.consent("YES")
+            with self.assertRaises(relay.DeliveryError):
+                self.consent(interactive=False)
+            with self.assertRaises(relay.DeliveryError):
+                self.consent(origin="https://other.invalid")
+            self.command(self.a, INSTALL, "--register-sender", "Alpha", "--include-discussion", fail=True)
+            self.command(self.a, INSTALL, "--allow-future-discussion", self.url, "--register-sender", "Alpha", fail=2)
+            self.command(self.a, INSTALL, "--stop-sharing")
+            with self.assertRaises(relay.DeliveryError):
+                self.consent()
+            vault.assert_not_called()
+            self.assertEqual(self.actions, [])
+            self.assertFalse(sender.run()["Alpha"]["discussion"])
+
+    def test_future_discussion_refuses_conflicts_and_recovers_after_lost_reply(self):
+        with self.basic_relay():
+            for change in (dict(workspace=self.scope[-1]), dict(version=2)):
+                with patch.dict(self.policy, change), self.assertRaises(relay.DeliveryError):
+                    self.consent()
+            self.approval.assert_not_called()
+            for invalid in (dict(project="Other"), dict(workspace=self.scope[-1]), dict(version=5),
+                            dict(discussion=0), dict(discussion=True), dict(extra=1)):
+                self.approval.return_value = dict(self.route, discussion=1)
+                self.approval.return_value.update(invalid)
+                with self.assertRaises(relay.DeliveryError):
+                    self.consent()
+                self.assertFalse(sender.run()["Alpha"]["discussion"])
+            self.approval.side_effect = TimeoutError("Lost reply")
+            with self.assertRaises(relay.DeliveryError):
+                self.consent()
+            self.assertFalse(sender.run()["Alpha"]["discussion"])
+            self.policy["version"] = 4
+            self.approval.side_effect = None
+            self.approval.return_value = dict(self.route, discussion=1, version=4)
+            self.consent()
+            self.approval.assert_called_with(dict(self.route, version=4))
+            self.assertTrue(sender.run()["Alpha"]["discussion"])
+            self.assertFalse(sender.run()["Beta"]["discussion"])
+            self.assertEqual(set(self.actions), {"/v1/settings", "/v1/allow-future-discussion"})
+
+    def test_future_discussion_rolls_back_both_databases_and_limits_new_work_during_retry(self):
+        with self.basic_relay() as (_, clock):
+            waiting = self.note(self.a, data=dict(QUESTION, title="Waiting before consent"))
+            limit = f"{sender.ORIGIN}/{self.account}/Alpha/{waiting.rsplit('/', 1)[0]}/standard"
+            with workspace(self.a / sender.STATE) as (pub, _):
+                epoch = pub.control(sender.CHAT_EPOCH)
+                self.assertIsNone(pub.control(limit))
+            with sender.registry() as db:
+                before = relay.timer_projects(db, self.scope)
+                db.execute("CREATE TRIGGER fail_change BEFORE UPDATE OF discussion ON projects "
+                           "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END")
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.consent()
+            with workspace(self.a / sender.STATE) as (pub, _):
+                self.assertEqual(pub.control(sender.CHAT_EPOCH), epoch)
+                self.assertIsNone(pub.control(limit))
+            self.assertFalse(sender.run()["Alpha"]["discussion"])
+            with sender.registry() as db:
+                self.assertEqual(relay.timer_projects(db, self.scope), before)
+                db.execute("DROP TRIGGER fail_change")
+
+            # The server saved the permission before local rollback. New notes created
+            # while reconciling that reply still predate the committed local decision.
+            arriving = []
+            def finish(data):
+                arriving.append(self.note(self.a, data=dict(QUESTION, title="During retry")))
+                return dict(data, discussion=1)
+            self.policy.update(version=4)
+            self.approval.side_effect = finish
+            self.consent()
+            with workspace(self.a / sender.STATE) as (pub, _):
+                self.assertNotEqual(pub.control(sender.CHAT_EPOCH), epoch)
+            self.policy.update(detail=1, version=5)
+            clock.return_value = 1300
+            self.assertEqual(relay.send_once(scope=self.scope)["Alpha"]["verified"], 2)
+            for ref in (waiting, *arriving):
+                self.assertEqual(set(self.uploads[ref]), set(sender.FIELDS))
 
     def test_match_github_reads_one_local_origin_only(self):
         self.assertIsNone(relay.github_fingerprint(self.a))

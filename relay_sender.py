@@ -82,7 +82,7 @@ def request(origin, action, secret, data, before=None):
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
                            "auto-check", "auto-chat", "chat-status",
-                           "attachment", "pair-status", "connect-project"))
+                           "attachment", "pair-status", "connect-project", "allow-future-discussion"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_default_certs()
@@ -1019,6 +1019,108 @@ def connect_project(root, origin, *, join_timer=False, match_github=False):
     else:
         print("Dashboard registration verified. Uploads", "already on." if result["enabled"] else "off.",
               "No notes or conversations sent. Refresh the dashboard.")
+
+
+def allow_future_discussion(root, origin):
+    """Raise one existing folder's summary permission only after an explicit local decision."""
+    validate(origin)
+    require(sys.stdin.isatty() and sys.stdout.isatty() and root == root.resolve())
+
+    @contextmanager
+    def target(db):
+        require(db is not None)
+        account = sender.sender_id(db)
+        project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
+                             (str(root),)).fetchone()
+        require(project and sender.notes.slug(project[0]) == project[0] and project[5] in (0, 1))
+        relay = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?",
+                           (origin,)).fetchone()
+        require(relay and db.execute("SELECT pin FROM destination").fetchall() ==
+                [(encode(destination(origin, account)),)])
+        fingerprint, = relay
+        require(re.fullmatch("[0-9a-f]{64}", fingerprint))
+        joined = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_projects'").fetchone():
+            joined = db.execute("SELECT identity FROM timer_projects WHERE workspace=?", (project[3],)).fetchone()
+            require(joined is None or joined == (timer_identity(project, origin, account, fingerprint),))
+        with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            sender.ready(pub, host, project[2], project[3])
+            require(not sender.sharing_stopped(pub, account, project))
+            if not project[5]:
+                require(not any(pub.control(k) for k in (sender.CHAT_GRANT, sender.EXTRA_GRANT,
+                                                        sender.AUTO_GRANT, sender.AUTO_WINDOW)))
+                # Atomic multi-file commits require on-disk rollback journals.
+                for connection in (db, pub.db):
+                    mode, = connection.execute("PRAGMA journal_mode").fetchone()
+                    require(mode in ("delete", "truncate", "persist") and
+                            connection.execute("PRAGMA synchronous").fetchone()[0] >= 2)
+            yield (account, project, fingerprint, joined, pub.control("scope"),
+                   pub.control("pause-epoch"), pub.control(sender.CHAT_EPOCH)), pub
+
+    with sender.registry() as db, target(db) as (proposal, _):
+        account, project, fingerprint, joined = proposal[:4]
+        if project[5]:
+            print("Discussion is already allowed locally. If the dashboard disagrees, review the registration "
+                  "with your administrator. No changes made.")
+            return
+
+    alias, workspace = project[0], project[3]
+    print(f"Project {alias} in {root}\nDashboard {origin}")
+    print("Allow dashboard administrators to include the question and discussion in detailed summaries "
+          "for new investigations only. Existing and pending investigations stay basic.")
+    print("This updates the folder permission on the dashboard and computer. Sharing settings and timing "
+          "stay unchanged. Automatic sharing of actual chats requires separate consent.")
+    try:
+        answer = input("Type ALLOW to confirm or press Enter to cancel. ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer != "ALLOW":
+        print("Cancelled. No changes made.")
+        return
+
+    # No locks during confirmation. Keep the workspace available to capture during HTTPS.
+    # A lost response leaves the local limit in place. Repeating this command reconciles it.
+    with sender.registry() as db:
+        with target(db) as (current, _):
+            require(current == proposal)
+        token = keyring(origin, account, fingerprint)
+        policy = policies(request(origin, "settings", token, {}), account).get(alias)
+        require(policy and policy["workspace"] == workspace)
+        version = policy["version"]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_schedule'").fetchone():
+            previous = db.execute("SELECT version FROM relay_schedule WHERE workspace=?", (workspace,)).fetchone()
+            require(previous is None or previous[0] <= version)
+        with target(db) as (current, _):
+            require(current == proposal)
+        scope = dict(project=alias, workspace=workspace, version=version)
+        reply = request(origin, "allow-future-discussion", token, scope)
+        require(isinstance(reply, dict) and type(reply.get("version")) is int and
+                version <= reply["version"] <= version + 1 and reply["version"] < 2**53 and
+                type(reply.get("discussion")) is int and
+                reply == dict(scope, version=reply["version"], discussion=1))
+
+        with target(db) as (current, pub):
+            require(current == proposal)
+            # One transaction across the registry and the verified, locked publisher.
+            # Only read note references. Protect every slot, including unsent ones and
+            # anything created while the permission change was in flight.
+            slots = [slot for slot, _ in sender.slots(pub)]
+            db.execute("ATTACH DATABASE ? AS publisher", (str(pub.root / "publisher.sqlite"),))
+            db.executemany("INSERT OR REPLACE INTO publisher.controls VALUES (?, '1')",
+                           ((f"{sender.ORIGIN}/{account}/{alias}/{slot}/standard",) for slot in slots))
+            db.execute("INSERT OR REPLACE INTO publisher.controls VALUES (?,?)",
+                       (sender.CHAT_EPOCH, secrets.token_hex(16)))
+            require(db.execute("UPDATE publisher.controls SET value=? WHERE key=? AND value=?",
+                               (sender.registration(account, alias, 1, False), sender.REGISTRATION,
+                                sender.registration(account, alias, 0, False))).rowcount == 1)
+            require(db.execute("UPDATE projects SET discussion=1 WHERE root=? AND alias=? AND origin=? AND discussion=0",
+                               (str(root), alias, workspace)).rowcount == 1)
+            if joined:
+                updated = timer_identity((*project[:5], 1), origin, account, fingerprint)
+                require(db.execute("UPDATE timer_projects SET identity=? WHERE workspace=? AND identity=?",
+                                   (updated, workspace, joined[0])).rowcount == 1)
+            db.commit()
+    print("Future discussion permission saved. Refresh Projects. No notes or chats sent.")
 
 
 def follow_chat_settings(root, origin, alias, clients):

@@ -109,6 +109,18 @@ The dashboard can open a conversation across dates, search shared text by client
 
 For new detailed summary revisions attributed to an eligible hook session, the HTTPS relay envelope can carry the client and a workspace-specific opaque thread ID. This requires synchronized automatic sharing or a previously verified individual exchange for that thread. The relay keeps the association in private metadata and offers a link only when an exchange exists. GitHub receives the same summary JSON as before. No native session ID, local label or chat body is added. Older, basic and unattributed summaries may have no link. Dates alone never establish a match. Updating the shared checkout does not backfill or start sharing.
 
+## Allow discussion in an existing basic-only folder
+
+Use this only if you want administrators to be able to choose detailed summaries for **new investigations**. This requires an updated helper and a dashboard that supports the permission change. Check the exact folder and the website you already paired. Run this once yourself in a private terminal at the registered folder root, using your paired Python and the verified dashboard origin in place of the example.
+
+```sh
+/usr/bin/python3 -I -B ~/research-note-capture/install_capture.py --allow-future-discussion https://relay.example.org
+```
+
+Review the project, folder and dashboard shown. Press Enter to cancel or type `ALLOW` to confirm. This changes the folder permission on the desktop and server. It does not send research content, turn sharing on, grant chat consent or start a timer. Existing investigations, including pending notes and later corrections to them, stay basic. The folder keeps its identity, previous receipts, timer membership and interval.
+
+After confirmation, refresh Projects. An administrator can choose detailed summaries or select **Actual chats + summaries** and save. For actual chats, separately approve the intended clients and follow the automatic conversation instructions below. If the command reports an unconfirmed result, check the connection and retry the same command. It can reconcile an interrupted update. Keep the existing registration intact.
+
 ## Automatic conversation uploads
 
 Only use this option with informed permission for **all future eligible prompts and final answers** from the enabled clients in this folder. Administrators can read the exact text. There is no per-exchange approval in this mode. Filters cannot identify every secret. Do not enter sensitive material. Local storage is plaintext. A private mark such as `[private]` suppresses the pair. Stop the hooks for private work. No tool messages, old transcripts or earlier local turns are imported.
@@ -297,7 +309,7 @@ python3 -I -B "$HOME/research-note-capture/install_capture.py" --register-sender
 
 With specific approval, append `--include-discussion` to either command to include the research question and a concise account of ideas, follow-ups and alternatives. This uses the structured `question` and `idea` fields of **new investigations only**. The helper never searches chats. Keep transcripts, sensitive material and identifiers out of all fields. The checks cannot guarantee redaction.
 
-Review all projects offline from any directory with the first command. Use the second command only from the project you want to remove. To change sharing mode, unregister and register again. This resets the baseline and skips outstanding changes. Prior GitHub files remain in place.
+Review all projects offline from any directory with the first command. Use the second command only from the project you want to remove. To [allow future discussion in a paired folder](#allow-discussion-in-an-existing-basic-only-folder), use the dedicated permission command above. Removing and re-registering resets the baseline and skips outstanding changes. Prior GitHub files remain in place.
 
 ```sh
 python3 -I -B "$HOME/research-note-capture/install_capture.py" --sender-status

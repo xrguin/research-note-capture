@@ -264,9 +264,15 @@ def upgrade(target, *, preview=False, claude=False):
     print("Helper updated. Reload project instructions in each active conversation.")
 
 
+def is_relay_command(args):
+    return (args.send_relay or args.relay_settings or args.enroll_relay is not None or
+            args.pair_relay is not None or args.connect_project is not None or
+            args.allow_future_discussion is not None or args.follow_chat_settings is not None)
+
+
 def run(args):
     root = Path.cwd().resolve()
-    relay = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None or args.follow_chat_settings is not None
+    relay = is_relay_command(args)
     global_action = args.sender_status or args.send or relay
     if SOURCE is not None:
         if not global_action and (SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
@@ -302,6 +308,8 @@ def run(args):
     if global_action:
         if relay:
             import relay_sender
+            if args.allow_future_discussion is not None:
+                return relay_sender.allow_future_discussion(root, args.allow_future_discussion)
             if args.follow_chat_settings is not None:
                 return relay_sender.follow_chat_settings(root, *args.follow_chat_settings)
             if args.connect_project is not None:
@@ -438,6 +446,8 @@ if __name__ == "__main__":
                         help="explicitly allow currently pending changes when resuming sharing")
     mode.add_argument("--send", action="store_true", help="one GitHub delivery pass with a protected provider pipe")
     mode.add_argument("--enroll-relay", metavar="HTTPS_ORIGIN", help="pair this sender with a trusted relay, no notes")
+    mode.add_argument("--allow-future-discussion", metavar="HTTPS_ORIGIN",
+                      help="confirm in a private terminal to allow detailed summaries for new investigations in this folder")
     mode.add_argument("--follow-chat-settings", nargs=3, metavar=("HTTPS_ORIGIN", "PROJECT_ID", "CLIENTS"),
                       help="consent for this folder to automatically share future chats when allowed by the site")
     mode.add_argument("--connect-project", metavar="HTTPS_ORIGIN",
@@ -471,7 +481,7 @@ if __name__ == "__main__":
         parser.error("Use sharing controls alone in the registered project root")
     if args.include_pending and args.sharing != "resume":
         parser.error("--include-pending requires --resume-sharing")
-    relay_command = args.send_relay or args.relay_settings or args.enroll_relay is not None or args.pair_relay is not None or args.connect_project is not None or args.follow_chat_settings is not None
+    relay_command = is_relay_command(args)
     if args.claude and (args.send or args.sender_status or relay_command or args.unregister_sender or
             (args.register_sender is not None and not args.install)):
         parser.error("Use --claude with install, update or their previews")
@@ -492,6 +502,9 @@ if __name__ == "__main__":
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError, EOFError) as exc:
         if args.attach_to_chat is not None:
             parser.exit(1, "Attachment unavailable. Check the verified chat, file, references and sharing status.\n")
+        if args.allow_future_discussion is not None:
+            parser.exit(1, "Discussion permission unconfirmed. Check the registered folder, pairing and keyring. "
+                        "Retry this command in your own terminal. Do not unregister.\n")
         if args.follow_chat_settings is not None:
             parser.exit(1, "Setup consent unavailable. Verify the paired folder, approved clients and web connection.\n")
         if args.auto_archive:
