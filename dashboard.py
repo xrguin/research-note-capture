@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "application/javascript")}
 ACTIONS = {"add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
-           "share","unshare","update","forget"}
+           "share","unshare","update","forget","remove","uninstall"}
 CLIENTS = ("codex","claude","claude,codex")
 
 def select_folder():
@@ -52,7 +52,14 @@ class Session:
         self.pick=None
         self.task=None
         self.last=time.monotonic()
+        self.closing=False
         self.quit=False
+        self.review=None
+        self.removed=False
+        self.instance=None
+        if HERE==Path.home()/".project-monitor-gui/runtime":
+            import lifecycle_install as app
+            self.instance=app.manifest(HERE)["instance"]
 
     def refresh(self):
         fresh={}
@@ -63,6 +70,8 @@ class Session:
             key=next((k for k,v in self.rows.items() if v==root),None) or secrets.token_hex(16)
             fresh[key]=root
             result.append(dict(row,key=key))
+        from lifecycle import snapshot
+        self.review=(secrets.token_hex(16),snapshot(result))
         self.rows=fresh
         return result
 
@@ -82,7 +91,7 @@ class Session:
                 chosen=self.choose()
                 if chosen is not None:
                     if (not chosen.is_absolute() or not chosen.is_dir() or chosen.resolve()!=chosen or
-                            chosen in (Path.home(),chosen.parent) or chosen in HERE.parents or HERE in chosen.parents):
+                            chosen in (HERE,Path.home(),chosen.parent) or chosen in HERE.parents or HERE in chosen.parents):
                         raise Problem("Choose a dedicated project folder outside the application directory.")
                     info=chosen.stat()
                     with self.lock:
@@ -91,7 +100,7 @@ class Session:
                     result["picked"]={"key":key,"path":str(chosen),"name":chosen.name}
             else:
                 # Task Scheduler runs on this worker thread, not the desktop main thread.
-                if op=="connect" and sys.platform=="win32":
+                if op in ("connect","remove","uninstall") and sys.platform=="win32":
                     import pythoncom
                     pythoncom.CoInitialize()
                     try:
@@ -107,6 +116,9 @@ class Session:
                              if op=="pick" else "The operation could not finish. Refresh to check the folder before retrying.")}
         finally:
             with self.lock:
+                if op=="uninstall" and "message" in result:
+                    self.removed=True
+                    result["uninstalled"]=True
                 self.task={"state":"done",**result}
 
     def handle(self,data):
@@ -114,6 +126,8 @@ class Session:
             raise Problem("Invalid operation.")
         op=data["action"]
         with self.lock:
+            if self.closing:
+                raise Problem("Dashboard is closing.")
             self.last=time.monotonic()
             if op=="status":
                 return self.task or {"state":"idle"}
@@ -124,10 +138,16 @@ class Session:
             if self.task and self.task["state"]=="busy":
                 raise Problem("Wait for the current operation to finish.")
             if op=="close":
-                self.quit=True
+                self.closing=True
                 return {}
+            if self.removed:
+                raise Problem("Project Monitor has been uninstalled. Close this tab.")
+            if self.instance:
+                from lifecycle_install import location, RECEIPT
+                if json.loads((location()/RECEIPT).read_bytes())["instance"]!=self.instance:
+                    raise Problem("The installation changed. Reopen Project Monitor.")
             if op=="list":
-                return {"rows":self.refresh(),"platform":sys.platform}
+                return {"rows":self.refresh(),"platform":sys.platform,"review":self.review[0]}
             if op not in ACTIONS|{"pick"}:
                 raise Problem("Unknown operation.")
             key=data.get("key","")
@@ -135,7 +155,22 @@ class Session:
                 raise Problem("Invalid selection.")
             opts={}
             root=None
-            if op=="pick":
+            if op in ("remove","uninstall"):
+                whole=op=="uninstall"
+                required={"action","confirmed","review","purge","phrase"} | ({"clear"} if whole else {"key"})
+                if (set(data)!=required or data.get("confirmed") is not True or not self.review or
+                        data["review"]!=self.review[0] or type(data["purge"]) is not bool or
+                        type(data.get("clear",False)) is not bool or
+                        data["phrase"]!=("UNINSTALL" if whole else "REMOVE")):
+                    raise Problem("Review the current list and confirm removal.")
+                if not whole:
+                    root=self.rows.get(key)
+                    if not root:
+                        raise Problem("Select the project again.")
+                opts.update(expected=self.review[1],purge=data["purge"],clear=data.get("clear",False))
+                self.review=None
+                self.pick=None
+            elif op=="pick":
                 self.pick=None
             elif op=="add":
                 if not self.pick or self.pick[0]!=key:
@@ -191,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host() or self.path not in ASSETS:
             return self.send(404,{})
+        if self.server.session.removed:
+            return self.send(410,{})
         name,mime=ASSETS[self.path]
         self.send(200,(HERE/name).read_bytes(),mime)
 
@@ -204,12 +241,21 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get("Content-Length","0"))
             if not 0<n<=2048 or len(self.headers.get_all("Content-Length"))!=1:
                 return self.send(400,{})
-            result=session.handle(json.loads(self.rfile.read(n)))
+            data=json.loads(self.rfile.read(n))
+            result=session.handle(data)
         except (Problem,session.api.GuiError) as exc:
             return self.send(409,{"error":str(exc)})
         except Exception:
             return self.send(400,{"error":"The folder state is unavailable. Try refreshing."})
-        self.send(200,result)
+        # A daemon request thread must finish the close reply before main can exit.
+        # The closing flag already excludes new work under the session lock.
+        try:
+            self.send(200,result)
+            if data["action"]=="close":
+                self.wfile.flush()
+        finally:
+            if data["action"]=="close" or (data["action"]=="status" and result.get("uninstalled")):
+                session.quit=True
 
 def create_server(api, choose=select_folder):
     server=ThreadingHTTPServer(("127.0.0.1",0),Handler)

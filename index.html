@@ -12,11 +12,12 @@
 <div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#86ebcb"/><path d="M5 17h6l3-9 5 16 3-10 2 3h3" fill="none" stroke="#133b41" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Project Monitor</div>
 <span class="tag">Local controls</span>
 <a href="https://project-monitor-inbox.xrhek.workers.dev/settings#projects" target="_blank" rel="noopener noreferrer">Website ↗</a>
+<button id="settings" class="quiet" disabled>Settings</button>
 <button id="exit" class="quiet">Quit dashboard</button>
 </div></header>
 <main class="container">
-<div class="lead"><div><div class="overline" id="platform">THIS COMPUTER</div><h1>Project folders</h1></div><button class="primary" id="add" disabled>＋ Add folder</button></div>
-<p class="sub">Select each folder you want to record. Sharing is a separate choice.</p>
+<div class="lead"><div><div class="overline" id="platform">THIS COMPUTER</div><h1>Project folders</h1></div><button class="primary" id="add" disabled><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M12 10v7m-3.5-3.5h7"/></svg>Choose folder</button></div>
+<p class="sub">Choose a Git project on this computer. Review its path and recording settings before you connect.</p>
 <div class="stats">
 <div><span>Folders</span><strong id="count">–</strong></div>
 <div><span>Recording locally</span><strong id="recording">–</strong></div>
@@ -27,10 +28,12 @@
 <div class="toolbar"><h2>On this computer</h2><button class="quiet" id="refresh">↻ Refresh</button></div>
 <div id="folders"><p class="sub">Checking your selected folders…</p></div>
 <details class="help"><summary>How do recording and sharing work?</summary>
-<p><b>Add folder</b> opens your system file picker. Choose a private Git project, select Codex or Claude Code, then approve local recording. Check the requested hooks in your AI client before starting a fresh chat.</p>
+<p><b>Choose folder</b> opens your system file picker. Choose a private Git project, select Codex or Claude Code, then approve local recording. Check the requested hooks in your AI client before starting a fresh chat.</p>
 <p><b>Connect</b> registers one folder and enables its background sender. Approve first pairing on the website. Choose GitHub matching on each copy of the same repository to see a combined project.</p>
-<p><b>Share chats</b> requires separate consent. Choose Actual chats + summaries in the website's Projects page, save, then allow future chats here. The website owner separately chooses which folders ChatGPT can read.</p>
+<p><b>Share chats</b> requires separate consent. Choose Actual chats + summaries in the website's Projects page, save, then allow future chats here. Members of your lab can read shared updates through ChatGPT.</p>
 <p>Closing this dashboard leaves your saved choices in place. Stop sharing to block future sends. Pause recording to stop new local notes. An upload already in progress may finish.</p></details>
+<details class="help"><summary>How do I remove a project?</summary>
+<p>Open <b>Manage → Remove project</b> to stop recording and sharing for one folder. Choose <b>Settings → Uninstall Project Monitor</b> to remove the app for this login. Neither action deletes your research or previously shared website history.</p></details>
 </main>
 <dialog id="modal" aria-labelledby="title"><div class="dialogBody"><h2 id="title"></h2><p class="path" id="path"></p><p id="description"></p><div id="inputs"></div><div id="dialogStatus" role="status"></div><div class="dialogActions" id="buttons"></div></div></dialog>
 </body></html>

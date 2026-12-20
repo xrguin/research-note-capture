@@ -292,6 +292,9 @@ def add(root, alias, clients):
         flags = ["--claude"] if "claude" in clients else []
         cli(root, "--project", alias, *flags)
         cli(root, "--install", "--project", alias, *flags)
+    else:
+        from lifecycle_folder import restore
+        restore(root, clients)
     require(encode(file_identity(root)) == identity, "Selected folder identity changed.")
     # Keep a successfully installed folder available for recovery if hook activation fails.
     with index(create=True) as db:
@@ -378,6 +381,14 @@ def perform(action, root, **opts):
     """Synchronous per-folder action. The caller must confirm any consent."""
     with LOCK:
         try:
+            if action in ("remove","uninstall"):
+                from lifecycle import remove
+                try:
+                    return remove(root,whole=action=="uninstall",**opts)
+                except GuiError:
+                    raise
+                except Exception:
+                    raise GuiError("Removal incomplete. Verify the project files, original launcher and sender. Refresh to check what remains before retrying.") from None
             if action == "add":
                 return add(root, opts["alias"], opts["clients"])
             root, row, previous = selected_root(root, revoking=action in
@@ -425,6 +436,8 @@ def perform(action, root, **opts):
             raise GuiError("Unknown folder action.")
         except GuiError:
             raise
+        except relay.DesktopSenderConflict:
+            raise GuiError("Check the current login and the existing Project Monitor background job before retrying Connect. Local registration is preserved.") from None
         except relay.BrowserPairingUnconfirmed:
             raise GuiError("Previous pairing is unconfirmed. Check the existing pairing with the dashboard administrator before retrying. Your local registration is preserved.") from None
         except (SystemExit, *sender.ERRORS):

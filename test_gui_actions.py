@@ -85,6 +85,7 @@ class GuiActions(unittest.TestCase):
         self.assertTrue(next(row for row in rows if row["path"] == str(trial))["protected"])
         self.assertEqual((self.home / ".project-monitor-sender/registry.sqlite").read_bytes(), before)
 
+    @patch("desktop_jobs.check_sender", lambda *args: None)
     def test_connect_mock_first_pairing_only_future_chat_opt_in(self):
         self.add()
         invitations = []
@@ -199,6 +200,7 @@ class GuiActions(unittest.TestCase):
             vault.assert_not_called()
         self.assertEqual((self.home / ".project-monitor-sender/registry.sqlite").read_bytes(), before)
 
+    @patch("desktop_jobs.check_sender", lambda *args: None)
     def test_pair_callback_cancellation_no_enrollment(self):
         self.add()
         cancelled = threading.Event()

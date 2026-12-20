@@ -336,10 +336,15 @@ def main(argv=None):
         system = native_platform()
         python = console_python(sys.executable, system)
         root = Path(__file__).resolve().parent
-        validate_checkout(root)
+        sys.path.insert(0, str(root))
+        import lifecycle_install
         if args.open_dashboard:
+            if root != lifecycle_install.location():
+                raise SetupError("Run the installer from the verified checkout first.")
+            lifecycle_install.manifest(root)
             spawn_dashboard(root, python, system)
             return 0
+        validate_checkout(root)
         local, delivery = prerequisites(root, python, system)
         print(f"Python: {python}\nSource: {root}\nPlatform: {system}")
         for message in local:
@@ -352,6 +357,7 @@ def main(argv=None):
             print("Local dashboard and delivery prerequisites are ready.")
             print("Credential access and pairing will be checked when you explicitly connect.")
             return 0
+        root = lifecycle_install.install(root, python)
         launcher = install_launcher(root, python, system, Path.home())
         print(f"Launcher ready: {launcher}")
         if delivery:

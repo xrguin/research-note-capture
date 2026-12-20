@@ -10,6 +10,7 @@ from types import ModuleType
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 SPEC = importlib.util.spec_from_file_location("setup_desktop", Path(__file__).with_name("setup_desktop.py"))
 setup = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(setup)
@@ -139,6 +140,7 @@ class Launchers(unittest.TestCase):
     def test_local_dashboard_with_missing_delivery_dependencies(self):
         for check, result in [(True, 1), (False, 0)]:
             with (patch.object(setup, "native_platform", return_value="mac"),
+                  patch("lifecycle_install.install",return_value=self.root),
                   patch.object(setup, "console_python", return_value=self.python),
                   patch.object(setup, "validate_checkout"),
                   patch.object(setup, "prerequisites", return_value=([], ["Toy delivery problem"])),

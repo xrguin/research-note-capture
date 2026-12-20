@@ -304,6 +304,8 @@ def upgrade(target, *, preview=False, claude=False):
                 if folder_binding(pub.root) != original_binding:
                     raise ValueError("Folder identity changed during update")
                 pub.set_control(FOLDER_BINDING, original_binding)
+            if extra_created:
+                pub.set_control("desktop/created-claude","yes")
         except BaseException:
             if (extra_created and not extra.is_symlink() and extra.is_file() and
                     extra.read_bytes() == CLAUDE_RULE):
@@ -461,6 +463,8 @@ def install(root, label, apply, *, claude=False):
         state = target / ".research-notes"
         with workspace(state, initialize=("Researcher", label)) as (pub, host):
             pub.set_control(ENROLLMENT, "enabled")
+            pub.set_control("desktop/preexisting-rule", "yes" if reuse else "no")
+            pub.set_control("desktop/created-claude", "yes" if extra else "no")
         with workspace(state) as (pub, host):
             _ready(pub, host)
         if instructions(root) != (path, original):

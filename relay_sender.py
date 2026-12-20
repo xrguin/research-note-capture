@@ -41,9 +41,9 @@ def digest(token):
 def keyring(origin, account, fingerprint, save=None):
     """Use the paired login's OS credential store. Never fall back to a file."""
     try:
+        require(save is None or digest(save) == fingerprint)
         if sys.platform in ("darwin", "win32"):
             from desktop_support import native_token
-            require(save is None or digest(save) == fingerprint)
             token = native_token(origin, account, fingerprint, save)
             require(digest(token) == fingerprint)
             return token
@@ -80,6 +80,10 @@ class ChatRejected(DeliveryError):
 
 class ChatThrottled(DeliveryError):
     """The relay refused the write before acquiring the device lease."""
+
+
+class DesktopSenderConflict(DeliveryError):
+    pass
 
 
 class BrowserPairingUnconfirmed(DeliveryError):
@@ -443,7 +447,7 @@ def send_basic_once(scope):
         return {name: info}
 
 
-def send_once(*, settings_only=False, scope=None):
+def send_once(*, settings_only=False, scope=None, require_desktop=False):
     """One outbound check. A local launcher controls whether and when this runs."""
     results = {}
     drains = []
@@ -453,6 +457,8 @@ def send_once(*, settings_only=False, scope=None):
     with sender.registry() as db:
         require(db is not None)
         account = sender.sender_id(db)
+        if require_desktop:
+            require(scope is not None and table_exists(db, "desktop_job"))
         if scope is not None:
             projects = timer_projects(db, scope)
         else:
@@ -824,7 +830,14 @@ def sync_automatic(project, account, origin, token, version, enabled):
             pub.set_control(sender.AUTO_WINDOW, "")
             return False
         identity, _ = auto_identity(pub, host, account, project, origin)
-        require(grant.startswith(identity+"/"))
+        if not grant.startswith(identity+"/"):
+            # Pause and hook changes invalidate the prior consent scope.
+            # Retire its obsolete window without blocking unrelated summaries.
+            # A new local opt-in must create a new grant.
+            with pub.db:
+                pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?, '')",
+                                   [(sender.AUTO_GRANT,), (sender.AUTO_WINDOW,)])
+            return False
         since = auto_policy(project, origin, token, version)
         window = str(since) if since else ""
         if window != pub.control(sender.AUTO_WINDOW):
@@ -1153,6 +1166,16 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
         require(sys.platform == "darwin" and join_timer and ensure_sender and
                 setup_discussion is None and not match_github)
     browser_approved = False
+    def preflight(db):
+        if ensure_sender and setup_basic is None:
+            import project_timer
+            if project_timer.PLATFORM in ("darwin", "win32"):
+                import desktop_jobs
+                try:
+                    desktop_jobs.check_sender(db, (origin, account, row[0], row[3]),
+                                              project_timer.HERE / "project_timer.py", project_timer.PLATFORM)
+                except Exception:  # Includes platform-specific COM failures.
+                    raise DesktopSenderConflict("Could not verify this login's background sender.") from None
     def lookup(db):
         require(db is not None)
         if not browser_approved and cancel is not None and cancel.is_set():
@@ -1196,10 +1219,12 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
         if browser_pairing is not None and paired:
             if db.execute("SELECT 1 FROM relay WHERE confirmed=0").fetchone():
                 raise BrowserPairingUnconfirmed("Previous pairing is unconfirmed")
+        preflight(db)
     if not paired:
         if browser_pairing is not None:
             def check_pairing(db):
                 require(lookup(db) == (account, row))
+                preflight(db)
             def pairing_display(value):
                 nonlocal browser_approved
                 if value is None:
@@ -1221,6 +1246,7 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
         row = (*row[:5], 1)
     with sender.registry() as db:
         require(lookup(db) == (account, row))
+        preflight(db)
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
         pairing = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
         require(pairing is not None)

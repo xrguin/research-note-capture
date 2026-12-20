@@ -105,8 +105,8 @@ def check_timer_ready(scope):
         raise relay.DeliveryError("No verified delivery")
 
 
-def tick(scope, *, basic_only=False):
-    results = relay.send_basic_once(scope) if basic_only else relay.send_once(scope=scope)
+def tick(scope, *, basic_only=False, require_desktop=False):
+    results = relay.send_basic_once(scope) if basic_only else relay.send_once(scope=scope, require_desktop=require_desktop)
     require(scope[2] in results)
     # An optional status report can fail after a successful upload. Report the
     # degraded pass without retrying work here or changing committed receipts.
@@ -176,10 +176,12 @@ def ensure_sender(db, scope, *, basic_only=False):
     require(PLATFORM.startswith("linux"))
     folder = unit_folder()
     service, timer = "project-monitor-send.service", "project-monitor-send.timer"
-    present = [os.path.lexists(folder / name) for name in (service, timer)]
-    require(present[0] == present[1])
+    service_present, timer_present = (os.path.lexists(folder / name) for name in (service, timer))
+    # Staging creates the service first. Only it pins the account and project.
+    # A timer without that anchor cannot safely be adopted.
+    require(service_present or not timer_present)
     anchor = scope
-    if present[0]:
+    if service_present:
         # Do not parse or execute an arbitrary unit. Match its complete bytes
         # against this interpreter, this checkout and a registered anchor.
         path = folder / service
@@ -192,11 +194,26 @@ def ensure_sender(db, scope, *, basic_only=False):
                 matches.append(candidate)
         require(len(matches) == 1)
         anchor = matches[0]
-    else:
-        # A masked or externally supplied unit must not be shadowed.
-        # Include a known target. systemctl exits nonzero on an empty match.
+    if not timer_present:
+        # A masked or externally supplied unit must not be shadowed. Include
+        # a known target because systemctl exits nonzero on an empty match.
         listing = systemctl("list-unit-files", "--no-legend", "timers.target", service, timer)
-        require([line.split()[0] for line in listing.splitlines() if line.strip()] == ["timers.target"])
+        rows = [line.split() for line in listing.splitlines() if line.strip()]
+        allowed = sorted(["timers.target", service] if service_present else ["timers.target"])
+        require(sorted(row[0] for row in rows) == allowed)
+        if service_present:
+            require(any(row[:2] == [service, "static"] for row in rows))
+            # A previous staging pass may have failed before writing the timer.
+            # Verify both manager entries without reloading or writing anything.
+            # In particular, an inactive timer may still have a loaded fragment.
+            require(anchor == scope)
+            for name, fragment, load_state in ((service, str(folder / service), "loaded"),
+                                               (timer, "", "not-found")):
+                expected = {"FragmentPath": fragment, "DropInPaths": "", "LoadState": load_state,
+                            "ActiveState": "inactive", "NeedDaemonReload": "no", "Job": ""}
+                output = systemctl("show", name, "--all", "-p", "FragmentPath", "-p", "DropInPaths",
+                                   "-p", "LoadState", "-p", "ActiveState", "-p", "NeedDaemonReload", "-p", "Job")
+                require(sorted(output.splitlines()) == sorted(f"{key}={value}" for key, value in expected.items()))
 
     def verify():
         require(project in relay.timer_projects(db, anchor))
@@ -206,7 +223,7 @@ def ensure_sender(db, scope, *, basic_only=False):
 
     verify()
     reuse = False
-    if present[0]:
+    if timer_present:
         state = systemctl("show", timer, "-p", "ActiveState", "--value")
         require(state in ("active", "inactive"))
         reuse = state == "active"
@@ -255,7 +272,7 @@ def main():
             stage(units("project-monitor-send", HERE / "project_timer.py", scope))
             print("Verified registration. Timer files ready. No systemctl command run.")
         else:
-            tick(scope, basic_only=args.tick_basic)
+            tick(scope, basic_only=args.tick_basic, require_desktop=PLATFORM in ("darwin", "win32"))
     except sender.ERRORS:
         parser.exit(1, "Timer operation failed. Check the paired route, Setup enrollment and user units.\n")
 

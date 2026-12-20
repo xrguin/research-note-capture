@@ -26,6 +26,12 @@ If packages are missing, ask for explicit approval to obtain them using the orga
 
 The read-only `--check` reports local and delivery dependencies and exits unsuccessfully if any dependency check fails. It does not open the credential store. The standard setup requires the local dependencies and reports missing delivery dependencies, if any. This allows local use before the approved delivery prerequisites are prepared.
 
-The standard setup creates or reuses an identical launcher and opens the local dashboard. Find **Project Monitor** on the macOS or Windows Desktop or in the Ubuntu application menu. Afterward, simply launch it there. If the launcher conflicts with an existing item or a previously selected Python path, the script exits. The user can relocate the conflicting launcher before rerunning setup.
+The standard setup stages an application runtime under ~/.project-monitor-gui/runtime, creates or reuses an identical launcher and opens the local dashboard. Find **Project Monitor** on the macOS or Windows Desktop or in the Ubuntu application menu. Afterward, simply launch it there. If the launcher conflicts with an existing item or a previously selected Python path, the script exits. The user can relocate the conflicting launcher before rerunning setup.
 
 Setup does not select any project, enable conversation recording, pair an account, or schedule delivery. Those choices are made separately by the user within the dashboard. Run the synthetic tests with `python -I -B test_setup_desktop.py`.
+
+## Local management
+
+Use **Choose folder** to select the exact Git root. Review the full path, project ID and clients before starting recording. The local dashboard is the only folder picker. A website cannot select paths on this computer.
+
+Use **Manage → Remove project** to stop one folder. Use **Settings → Uninstall Project Monitor** to remove this login's installation. Keep history and pairing unless you specifically want to remove them. Website history is unaffected. The Git source and Python environment are not deleted. For a reinstall, repeat setup from the verified checkout. If a different version or a legacy exclusive sender is found, stop and check it before any migration. Never replace an existing sender automatically.

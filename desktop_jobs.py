@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from desktop_support import check_owner
-from relay_sender import require
+from relay_sender import DeliveryError, require
 
 MAC_LABEL = "org.projectmonitor.sender"
 MAC_INTERVAL_SECONDS = 300
@@ -140,7 +140,7 @@ def mac_job(argv):
     return exists
 
 
-def windows_job(argv):
+def windows_job(argv, *, check_only=False):
     # Native Task Scheduler COM API. One non-elevated interactive-token job per login.
     import win32api
     import win32security as security
@@ -154,6 +154,8 @@ def windows_job(argv):
     matches = [task for task in folder.GetTasks(1) if task.Name.casefold() == name.casefold()]
     args = subprocess.list2cmdline(argv[1:])
     require(len(matches) <= 1)
+    if not matches and check_only:
+        return False
     if not matches:
         job = scheduler.NewTask(0)
         job.Principal.UserId = sid
@@ -178,12 +180,49 @@ def windows_job(argv):
     if not account.startswith("S-"):
         account = security.ConvertSidToStringSid(security.LookupAccountName(None, account)[0])
     require(registered.Enabled and account == sid and principal.LogonType == 3 and principal.RunLevel == 0
-            and task.Actions.Count == task.Triggers.Count == 1 and task.Settings.MultipleInstances == 2)
+            and task.Actions.Count == task.Triggers.Count == 1 and task.Settings.MultipleInstances == 2
+            and task.Settings.ExecutionTimeLimit == "PT4M"
+            and task.Settings.DisallowStartIfOnBatteries is False
+            and task.Settings.StopIfGoingOnBatteries is False)
     action, trigger = task.Actions.Item(1), task.Triggers.Item(1)
     require(action.Type == 0 and action.Path == argv[0] and action.Arguments == args
             and trigger.Enabled and trigger.Type == 1 and trigger.Repetition.Interval == "PT5M"
             and not trigger.EndBoundary and not trigger.Repetition.Duration)
+    # Creation schedules the first pass in 60 seconds. A reused task may
+    # start in the past, but never beyond that initial scheduling window.
+    try:
+        start = datetime.fromisoformat(trigger.StartBoundary)
+    except (TypeError, ValueError):
+        raise DeliveryError("Invalid Windows sender start time.") from None
+    require(start <= datetime.now(start.tzinfo) + timedelta(seconds=60))
     return bool(matches)
+
+
+def check_sender(db, scope, script, platform):
+    """Check the original job, before pairing or loading any stored credential."""
+    import relay_sender as relay
+    require(not relay.table_exists(db, "desktop_basic_job"))
+    anchor = scope
+    if relay.table_exists(db, "desktop_job"):
+        rows = db.execute("SELECT id,alias,workspace FROM desktop_job").fetchall()
+        require(len(rows) == 1 and rows[0][0] == 1)
+        anchor = (*scope[:2], *rows[0][1:])
+        relay.timer_projects(db, anchor)
+    argv = sender_command(anchor, script, platform)
+    if platform == "darwin":
+        check_mac_job(argv)
+    else:
+        require(platform == "win32")
+        windows_job(argv, check_only=True)
+
+
+def sender_command(anchor, script, platform):
+    argv = [sys.executable, "-I", "-B", str(script), "--tick", *anchor]
+    if platform == "win32":
+        windowless = Path(sys.executable).with_name("pythonw.exe")
+        require(windowless.is_file())
+        argv[0] = str(windowless)
+    return argv
 
 
 def ensure(db, scope, script, platform):
@@ -197,11 +236,7 @@ def ensure(db, scope, script, platform):
     project = relay.scoped_project(db, anchor)
     require(relay.joined(db, project, *anchor[:2]))
     require(relay.scoped_project(db, scope) in relay.timer_projects(db, anchor))
-    argv = [sys.executable, "-I", "-B", str(script), "--tick", *anchor]
-    if platform == "win32":
-        windowless = Path(sys.executable).with_name("pythonw.exe")
-        require(windowless.is_file())
-        argv[0] = str(windowless)
+    argv = sender_command(anchor, script, platform)
     try:
         reused = {"darwin": mac_job, "win32": windows_job}[platform](argv)
     except Exception:
