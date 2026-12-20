@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "application/javascript")}
-ACTIONS = {"add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
+ACTIONS = {"setup","add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
            "share","unshare","update","forget","remove","uninstall"}
 CLIENTS = ("codex","claude","claude,codex")
 
@@ -98,9 +98,11 @@ class Session:
                         key=secrets.token_hex(16)
                         self.pick=(key,chosen,info)
                     result["picked"]={"key":key,"path":str(chosen),"name":chosen.name}
+                    if hasattr(self.api, "suggestions"):
+                        result["picked"].update(self.api.suggestions(chosen))
             else:
                 # Task Scheduler runs on this worker thread, not the desktop main thread.
-                if op in ("connect","remove","uninstall") and sys.platform=="win32":
+                if op in ("setup","connect","remove","uninstall") and sys.platform=="win32":
                     import pythoncom
                     pythoncom.CoInitialize()
                     try:
@@ -172,7 +174,7 @@ class Session:
                 self.pick=None
             elif op=="pick":
                 self.pick=None
-            elif op=="add":
+            elif op in ("add","setup"):
                 if not self.pick or self.pick[0]!=key:
                     raise Problem("Choose the folder again.")
                 _,root,info=self.pick
@@ -190,11 +192,16 @@ class Session:
                     raise Problem("Refresh and select an authorized folder.")
             if op!="pick" and data.get("confirmed") is not True:
                 raise Problem("Review this change first.")
-            if op in ("add","start","share"):
+            if op in ("setup","add","start","share"):
                 if data.get("clients") not in CLIENTS:
                     raise Problem("Choose a recording client.")
                 opts["clients"]=data["clients"]
-            if op=="connect":
+            if op=="setup":
+                if (set(data)!={"action","key","clients","alias","confirmed","match","share"}
+                        or type(data["share"]) is not bool or type(data["match"]) is not bool):
+                    raise Problem("Review chat sharing and repository grouping for this folder.")
+                opts["share"]=data["share"]
+            if op in ("connect","setup"):
                 self.cancel=threading.Event()
                 opts.update(origin="https://project-monitor-inbox.xrhek.workers.dev",match=data.get("match") is True,pairing=self.pairing,cancel=self.cancel)
             self.task={"state":"busy","action":op}

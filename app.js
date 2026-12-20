@@ -58,10 +58,11 @@ async function api(payload) {
 }
 const clientNames={codex:'Codex',claude:'Claude Code','claude,codex':'Claude Code + Codex'};
 const actions={
+  setup:['Connect & Start'],
   remove:["Remove project"],
   uninstall:["Uninstall Project Monitor"],
   status:['Checking current operation'],
-  add:['Start recording','Install the helper in .project-monitor, add local client hooks and update project instructions (AGENTS.md or its override, plus a Claude rule when selected). Future prompts and final replies are saved locally in plain text. Keep private information out of recorded chats. Avoid cloud-synced folders. No sender is connected by this step.'],
+  add:['Keep local'],
   start:['Enable recording','Install local hooks for future prompts and final replies. Records are stored in plain text. Existing sharing settings still apply.'],
   pause:['Pause recording','Pause new recording and invalidate automatic chat permission in this folder. Existing local records are retained. Use Stop sharing to block future sends.'],
   resume:['Resume recording','Resume local recording. Summary sharing is unchanged. To share future chats, choose Share chats again.'],
@@ -80,20 +81,50 @@ function field(labelText, control) {
   el('inputs').append(label);
   return control;
 }
+function addProject(row) {
+  dialog('Add project', row.path, 'Only this Git folder. Install project instructions and recording hooks. New questions and final replies are stored here in plain text. Cloud storage may sync them.');
+  const alias=field('Project ID',node('input'));
+  alias.value=row.alias;
+  alias.maxLength=40;
+  alias.autocomplete='off';
+  const clients=field('Record new conversations from',node('select'));
+  if(!row.detected) clients.add(new Option('Choose Codex, Claude Code or both',''));
+  for (const id of ['claude,codex','codex','claude']) clients.add(new Option(clientNames[id],id));
+  clients.value=row.detected||'';
+  function choice(title,checked=false) {
+    const input=node('input');
+    input.type='checkbox';
+    input.checked=checked;
+    const label=node('label',title);
+    label.prepend(input);
+    el('inputs').append(label);
+    return input;
+  }
+  const share=choice('Also share new questions and final replies with the lab');
+  const match=row.github && choice('Group matching GitHub copies using a repository hash');
+  el('inputs').append(node('p','Connect starts a background sender for this project ID and future milestones. Administrators can enable detailed summaries including questions and ideas even when full chat sharing is off. Lab members can read shared content in ChatGPT. No old chats or source files are imported.','sub'));
+  const local=button('Keep local',()=>start(false));
+  function start(connect) {
+    if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(alias.value)) {
+      el('dialogStatus').textContent='Enter a short project ID using letters, numbers, underscores or dashes.';
+      alias.focus(); return;
+    }
+    if(!clients.value){el('dialogStatus').textContent='Choose which app to record.';clients.focus();return;}
+    const data={action:connect?'setup':'add',confirmed:true,key:row.key,clients:clients.value,alias:alias.value};
+    if(connect)Object.assign(data,{share:share.checked,match:!!match?.checked});
+    execute(data,row.path);
+  }
+  share.onchange=()=>{local.disabled=share.checked;};
+  el('buttons').append(button('Change folder',()=>execute({action:'pick'})),button('Cancel',()=>modal.close()),local,
+    button('Connect & Start',()=>start(true),'primary'));
+}
 function review(action, row) {
   const [title, body]=actions[action];
   dialog(title,row.path,action==='share'?'Recording clients · '+clientNames[row.clients]+'\n\n'+body:body);
   const data={action,key:row.key,confirmed:true};
   if(action==='share') data.clients=row.clients;
-  let alias, clients, match;
-  if (action==='add') {
-    alias=field('Project ID', node('input'));
-    alias.value=row.name.replace(/[^a-zA-Z0-9_-]/g,'-').replace(/^[-_]+/,'').slice(0,40);
-    alias.maxLength=40;
-    alias.autocomplete='off';
-    el('inputs').append(node('p','Use a unique ID without sensitive information. It will be visible if you connect.','sub'));
-  }
-  if (['add','start'].includes(action)) {
+  let clients, match;
+  if (action==='start') {
     clients=field('Record conversations with',node('select'));
     for (const [value,name] of Object.entries(clientNames)) clients.add(new Option(name,value));
   }
@@ -104,21 +135,13 @@ function review(action, row) {
     label.prepend(match);
     el('inputs').append(label,node('p','Send a hash of the GitHub origin to match other opted-in copies. Use this only for a repository you trust.','sub'));
   }
-  if(action==='add')el('buttons').append(button('Change folder',()=>execute({action:'pick'})));
+
   el('buttons').append(button('Cancel',()=>modal.close()),button(title,()=>{
-    if (alias) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(alias.value)) {
-        el('dialogStatus').textContent='Start with a letter or digit. Use only letters, digits, underscores and dashes.';
-        alias.focus();
-        return;
-      }
-      data.alias=alias.value;
-    }
     if (clients) data.clients=clients.value;
     if (match) data.match=match.checked;
     execute(data,row.path);
   },'primary'));
-  if (alias) alias.focus();
+
   modal.scrollTop=0;
 }
 function removal(row=null) {
@@ -162,13 +185,13 @@ el('settings').onclick=()=>{
   el('buttons').append(button('Close',()=>modal.close()),button('Uninstall Project Monitor',()=>removal(),'danger'));
 };
 function pairing(code) {
-  dialog('Pair this computer','','Open Setup and approve this code under Pair computer within 15 minutes. Keep this tab open while you approve.');
+  dialog('Pair this computer','','First time on this computer. Copy this code, open Setup and paste it into Pair computer. Ask an administrator to approve within 15 minutes. Keep this tab open.');
   const input=field('Private pairing code',node('input'));
   input.readOnly=true;
   input.id='pair';
   input.value=code;
   const site=node('a','Open Setup ↗','button primary');
-  site.href='https://project-monitor-inbox.xrhek.workers.dev/settings#setup';
+  site.href='https://project-monitor-inbox.xrhek.workers.dev/settings#pair';
   site.target='_blank';
   site.rel='noopener noreferrer';
   el('buttons').append(button('Cancel pairing',async()=>{
@@ -208,7 +231,7 @@ async function execute(data,path,current) {
   if (result?.picked) {
     // Reloaded tabs need the list behind the picker review, even if dismissed.
     if (data.action==='status') await refresh(false);
-    review('add',result.picked);
+    addProject(result.picked);
   }
   else if (data.action!=='pick') await refresh(false);
 }
@@ -219,14 +242,31 @@ function card(row) {
   const pills=node('div','','pills');
   const active=!!row.clients&&!row.paused;
   if(!row.protected) pills.append(
-    node('span',row.paused?'Paused':active?clientNames[row.clients]+' recording':'Hooks off',active?'pill on':'pill'),
+    node('span',row.paused?'Paused':active?clientNames[row.clients]+' configured':'Hooks off',active?'pill on':'pill'),
     node('span',row.stopped?'Sharing stopped':row.connected?'Connected':row.registered?'Registered':'Local only',row.connected&&!row.stopped?'pill on':'pill'),
-    node('span',row.chats?'Chat permission on':'Chat permission off',row.chats?'pill on':'pill'));
+    node('span',row.chats?(row.synced?'Chat sharing on':'Awaiting website approval or sync'):'Chat sharing off',row.synced?'pill on':'pill'));
   folder.append(node('h3',row.alias),node('p',row.path,'path'),pills);
   heading.append(folder);
   card.append(heading);
   if(row.issue) card.append(node('p',row.issue,'info warning'));
   if(row.protected) return card;
+  if(active&&!row.issue) {
+    const steps=node('div','','checklist');
+    if(row.reviewFolder) {
+      const link=node('a','Review chat sharing ↗','button primary');
+      link.href='https://project-monitor-inbox.xrhek.workers.dev/settings#folder-'+row.reviewFolder;
+      link.target='_blank'; link.rel='noopener noreferrer';
+      steps.append(link,node('p','An administrator must allow chats for this folder. After approval, wait up to five minutes and click Refresh before starting a new chat.'));
+    }
+    for(const c of row.clients.split(',')) {
+      const seen=row.observed?.includes(c);
+      const advice=c==='codex'?'Review hooks in Codex (Settings → Hooks or /hooks). Check UserPromptSubmit and Stop for this project.':
+        'Open this folder in Claude Code. Review the project hooks with /hooks and approve them if prompted.';
+      steps.append(node('p',clientNames[c]+' · '+(seen?'A new question and reply were recorded locally.':'No new reply recorded yet. '+advice)));
+    }
+    if(row.synced) steps.append(node('p','Sharing is synchronized. Start a fresh chat in this folder. Only eligible new exchanges can be sent.'));
+    card.append(steps);
+  }
   const controls=node('div','','actions');
   function option(action,style='') {controls.append(button(actions[action][0],()=>review(action,row),style));}
   if(row.registered&&(!row.stopped||!row.issue)) option(row.stopped?'resume_sharing':'stop_sharing','danger');
@@ -278,7 +318,7 @@ async function refresh(recover=true) {
     if (exclusive) el('folders').prepend(node('p','An exclusive basic sender is assigned to this login. Other folders can record locally, but cannot connect here.','info warning'));
     if(!rows.length) {
       const empty=node('div','','empty');
-      empty.append(node('h3','No folders selected'),node('p','Use Choose folder above to select your first Git project.','sub'));
+      empty.append(node('h3','No folders selected'),node('p','Click Add Project to choose a Git folder.','sub'));
       el('folders').append(empty);
     }
     lock(false);

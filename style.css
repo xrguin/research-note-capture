@@ -87,3 +87,10 @@ input:not([type=checkbox]),select{min-height:54px;font-size:18px}
 #pair{font-size:16px}
 #path:not(:empty){padding:12px;background:#eef5f6;border-radius:9px}
 @media(max-width:650px){.top a,.top .quiet,button,.button,.quiet{font-size:16px;padding:10px 14px}.top .brand{width:100%}#add,.row>button{width:100%}.dialogBody{padding:18px 18px 0}.dialogActions{gap:8px;padding:10px 0}.actions button{flex:1 0 44%}}
+
+.checklist{margin:16px 0 0;border-left:3px solid var(--teal);padding:4px 16px;background:#f3f9f8}
+.checklist p{margin:10px 0;font-size:16px;line-height:1.5}
+.dialogActions button{padding-inline:14px}
+#modal .dialogActions{gap:8px}
+#inputs label:has(input[type=checkbox]){margin-top:10px}
+@media(max-height:610px){.dialogActions{position:static}}

@@ -258,6 +258,10 @@ def manage(root, mode, selected, replace):
                 with store(root, create=True) as db, db:
                     db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
                                    [(c, plan[3]) for c, plan in plans.items()])
+                    # A previous installation is not evidence that this client approved these hooks.
+                    marker = str(db.execute("SELECT coalesce(max(seq),0) FROM turns").fetchone()[0])
+                    db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
+                                   [("setup-start/" + c, marker) for c in clients])
         except BaseException:
             for path, old, data in reversed(changed):
                 if old is None:

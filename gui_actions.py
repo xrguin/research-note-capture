@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
+import re
 import sqlite3
 import subprocess
 import sys
@@ -136,6 +138,48 @@ def client_flags(root):
         return ",".join(installed)
 
 
+def suggestions(root):
+    """Hints only. Never start an assistant or search for sessions or projects."""
+    exact_root(root)
+    home = Path.home()
+    found = []
+    for name in ("claude", "codex"):
+        if (shutil.which(name) or (home / ("." + name)).is_dir()
+                or (home / ".local/bin" / name).is_file()
+                or (name == "codex" and sys.platform == "darwin" and Path("/Applications/Codex.app").is_dir())):
+            found.append(name)
+    alias = re.sub(r"[^A-Za-z0-9_-]+", "-", root.name).lstrip("-_")[:40] or "Project"
+    retained = (root / sender.STATE).is_dir()
+    if retained:
+        from lifecycle_folder import checked
+        profile = root / sender.STATE / "profile.json"
+        checked(profile.parent.parent, directory=True)
+        checked(profile.parent, directory=True)
+        require(checked(profile).st_size <= 512, "Check this folder's existing Project Monitor profile.")
+        with profile.open("rb") as stream:
+            config = json.loads(stream.read(513))
+        require(isinstance(config, dict) and isinstance(config.get("project"), str),
+                "Check this folder's existing Project Monitor profile.")
+        alias = config["project"]
+    try:
+        check_alias(alias)
+    except (GuiError, ValueError):
+        alias = ""
+    return dict(alias=alias, detected=",".join(found), github=bool(relay.github_fingerprint(root)),
+                retained=retained)
+
+
+def observed_clients(root, clients):
+    # Local counts only. Neither old content nor a transcript is needed.
+    if not clients:
+        return []
+    with hooks.store(root) as db:
+        return [c for c in clients.split(",")
+                if (marker := hooks.configured(db, "setup-start/" + c)) is not None and db.execute(
+            "SELECT 1 FROM turns WHERE client=? AND seq>? AND question IS NOT NULL AND reply IS NOT NULL LIMIT 1",
+            (c, int(marker))).fetchone()]
+
+
 def pin_for(db):
     if db is None or not relay.table_exists(db, "relay"):
         return None
@@ -207,6 +251,7 @@ def list_folders():
                                 item["issue"] = "Git project unavailable. Local privacy controls remain available."
                             item["paused"] = pub.control("paused") == "yes"
                             item["clients"] = client_flags(root)
+                            item["observed"] = observed_clients(root, item["clients"])
                             if row:
                                 item["stopped"] = sender.sharing_stopped(pub, account, row)
                                 item["connected"] = connected(db, row)
@@ -219,6 +264,10 @@ def list_folders():
                                     try:
                                         ident, _ = relay.auto_identity(pub, host, account, row, pin_for(db)[0])
                                         item["chats"] = (pub.control(sender.AUTO_GRANT) or "").startswith(ident+"/")
+                                        if item["chats"]:
+                                            item["synced"] = bool(pub.control(sender.AUTO_WINDOW))
+                                            if not item["synced"] and re.fullmatch("[a-f0-9]{24}", row[3]):
+                                                item["reviewFolder"] = row[3]
                                     except sender.ERRORS:
                                         pass
                             if not check_folder(pub, allow_unbound=True):
@@ -377,6 +426,26 @@ def chats(root, grant, clients=None):
             return "Future chat consent saved. Wait for dashboard synchronization before starting new chats."
 
 
+def setup_project(root, *, alias, clients, share, match, origin, pairing, cancel):
+    """One exact folder, with independent choices for chat text and GitHub grouping."""
+    require(type(share) is bool and type(match) is bool and origin == ORIGIN
+            and callable(pairing) and cancel is not None and not cancel.is_set(),
+            "Review the sharing choices for this folder first.")
+    with sender.registry() as db:
+        check_connect(db, root)
+    require(str(root) not in local_rows(), "This folder is already listed. Use Manage.")
+    add(root, alias, clients)
+    selected, row, previous = selected_root(root)
+    require(not row and previous and previous[0] == alias and client_flags(selected) == clients,
+            "Folder settings changed. Check the selected project before connecting.")
+    perform("connect", selected, origin=origin, match=match, pairing=pairing, cancel=cancel)
+    if not share:
+        return "Connected. New milestones can be sent automatically. Full chat sharing is off. Detailed summaries may include questions and ideas."
+    # Consent is local to this folder. Only the website administrator can enable its chat policy.
+    perform("share", selected, clients=clients)
+    return "Connected. Check website approval and the recording instructions below."
+
+
 def perform(action, root, **opts):
     """Synchronous per-folder action. The caller must confirm any consent."""
     with LOCK:
@@ -389,6 +458,8 @@ def perform(action, root, **opts):
                     raise
                 except Exception:
                     raise GuiError("Removal incomplete. Verify the project files, original launcher and sender. Refresh to check what remains before retrying.") from None
+            if action == "setup":
+                return setup_project(root, **opts)
             if action == "add":
                 return add(root, opts["alias"], opts["clients"])
             root, row, previous = selected_root(root, revoking=action in
