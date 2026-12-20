@@ -39,8 +39,14 @@ def digest(token):
 
 
 def keyring(origin, account, fingerprint, save=None):
-    """Linux Secret Service, fail closed if missing or locked. No disk fallback."""
+    """Use the paired login's OS credential store. Never fall back to a file."""
     try:
+        if sys.platform in ("darwin", "win32"):
+            from desktop_support import native_token
+            require(save is None or digest(save) == fingerprint)
+            token = native_token(origin, account, fingerprint, save)
+            require(digest(token) == fingerprint)
+            return token
         import gi
         gi.require_version("Secret", "1")
         from gi.repository import Secret
@@ -54,7 +60,7 @@ def keyring(origin, account, fingerprint, save=None):
         require(digest(token) == fingerprint)
         return token
     except Exception:
-        raise DeliveryError("Linux Secret Service unavailable") from None
+        raise DeliveryError("Native credential store unavailable or credential mismatch") from None
 
 
 def prompt():
@@ -76,6 +82,10 @@ class ChatThrottled(DeliveryError):
     """The relay refused the write before acquiring the device lease."""
 
 
+class BrowserPairingUnconfirmed(DeliveryError):
+    """The existing enrollment requires a separate recovery check."""
+
+
 def request(origin, action, secret, data, before=None):
     connection = None
     try:
@@ -86,6 +96,11 @@ def request(origin, action, secret, data, before=None):
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_default_certs()
+        if sys.platform == "darwin" and not context.cert_store_stats()["x509_ca"]:
+            paths = ssl.get_default_verify_paths()
+            if (not paths.capath and paths.openssl_cafile_env not in os.environ and
+                    paths.openssl_capath_env not in os.environ):
+                context.load_verify_locations(cafile="/etc/ssl/cert.pem")
         connection = http.client.HTTPSConnection(host, timeout=60, context=context)
         connection.debuglevel = 0
         body = encode(data).encode("utf-8")
@@ -124,13 +139,19 @@ def destination(origin, account):
     return ("relay-v1", validate(origin), account)
 
 
-def pair(origin, *, automatic=False):
+def pair(origin, *, automatic=False, check=None, browser=None, cancel=None):
     """Desktop-initiated enrollment. Only a digest crosses the manual approval channel."""
     validate(origin)
-    require(sys.stdin.isatty() and sys.stdout.isatty())
+    require(browser is not None or (sys.stdin.isatty() and sys.stdout.isatty()))
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise DeliveryError("Pairing cancelled")
+    check_cancel()
     with sender.registry() as db:
         require(db is not None and db.execute("SELECT 1 FROM projects LIMIT 1").fetchone())
         account = sender.sender_id(db)
+        if check is not None:
+            check(db)
         tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "destination" in tables:
             require(db.execute("SELECT pin FROM destination").fetchall() in
@@ -140,15 +161,33 @@ def pair(origin, *, automatic=False):
     # No database lock during the operator's review. Never print the invitation.
     code = secrets.token_hex(24)
     fingerprint = hashlib.sha256(code.encode("ascii")).hexdigest()
-    if automatic:
-        print("In", origin+"/settings", "choose Pair computer. Approve only this request:")
-        print(account+"."+fingerprint, flush=True)
+    browser_approved = False
+    if automatic or browser is not None:
+        if browser is not None:
+            browser(account+"."+fingerprint)
+        else:
+            print("In", origin+"/settings", "choose Pair computer. Approve only this request:")
+            print(account+"."+fingerprint, flush=True)
         for _ in range(90):
-            state = request(origin, "pair-status", code, {"sender":account})
+            check_cancel()
+            if check is None:
+                state = request(origin, "pair-status", code, {"sender":account})
+            else:
+                with sender.registry() as db:
+                    require(db is not None and sender.sender_id(db) == account)
+                    check(db)
+                    state = request(origin, "pair-status", code, {"sender":account})
             require(set(state)=={"ready"} and type(state["ready"]) is bool)
             if state["ready"]:
+                if browser is not None:
+                    check_cancel()
+                    browser(None)
+                    browser_approved = True
                 break
-            time.sleep(10)
+            if cancel is None:
+                time.sleep(10)
+            elif cancel.wait(10):
+                check_cancel()
         else:
             raise DeliveryError("Pairing timed out")
     else:
@@ -159,15 +198,22 @@ def pair(origin, *, automatic=False):
         except (EOFError, KeyboardInterrupt):
             raise DeliveryError("Pairing cancelled") from None
         require(answer == "PAIR")
-    enroll(origin, pairing=(account, code))
+    if not browser_approved:
+        check_cancel()
+    if check is None:
+        enroll(origin, pairing=(account, code))
+    else:
+        enroll(origin, pairing=(account, code), check=check)
 
 
-def enroll(origin, *, pairing=None):
+def enroll(origin, *, pairing=None, check=None):
     """Bind only the registered login. A lost response can be checked without a second invitation."""
     validate(origin)
     with sender.registry() as db:
         require(db is not None and db.execute("SELECT 1 FROM projects LIMIT 1").fetchone())
         account = sender.sender_id(db)
+        if check is not None:
+            check(db)
         if pairing:
             require(account == pairing[0])
         pin = encode(destination(origin, account))
@@ -199,6 +245,8 @@ def enroll(origin, *, pairing=None):
                 db.execute("SELECT pin FROM destination").fetchall() in ([], [(pin,)]) and
                 db.execute("SELECT origin,fingerprint,confirmed FROM relay WHERE id=1").fetchone()
                 == (origin, fingerprint, 0))
+        if check is not None:
+            check(db)
         result = request(origin, "enroll", code, {"sender": account, "token_hash": fingerprint})
         require(result == {"sender": account})
         db.execute("UPDATE relay SET confirmed=1 WHERE id=1")
@@ -275,9 +323,69 @@ def joined(db, project, origin, account):
         timer_identity(project, origin, account, fingerprint),)
 
 
+def table_exists(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def basic_identity(db, project, scope):
+    origin, account, _, _ = scope
+    row = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?",
+                     (origin,)).fetchone()
+    require(row is not None and isinstance(row[0], str) and re.fullmatch("[0-9a-f]{64}", row[0]))
+    fingerprint, = row
+    return timer_identity(project, origin, account, fingerprint)
+
+
+def basic_registration(db, project, scope, *, installed=False):
+    """Verify exclusive local registration, enrollment and the independent saved job pin."""
+    require(sys.platform == "darwin" and db is not None)
+    origin, account, alias, workspace = scope
+    require(sender.sender_id(db) == account and (project[0], project[3], project[5]) == (alias, workspace, 0))
+    root = Path(project[1])
+    require(root.is_absolute() and root.resolve() == root)
+    require(db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects").fetchall() == [project])
+    job = table_exists(db, "desktop_job")
+    basic = table_exists(db, "desktop_basic_job")
+    require(job == basic and (not installed or basic))
+    if basic:
+        require(db.execute("SELECT id,alias,workspace FROM desktop_job").fetchall() == [(1, alias, workspace)])
+        require(db.execute("SELECT id,identity FROM desktop_basic_job").fetchall() ==
+                [(1, basic_identity(db, project, scope))])
+    if table_exists(db, "timer_projects"):
+        grants = db.execute("SELECT workspace,identity FROM timer_projects").fetchall()
+    else:
+        grants = []
+    if grants or installed or basic:
+        require(grants == [(workspace, basic_identity(db, project, scope))])
+    return project
+
+
+def basic_timer_project(db, scope, *, installed=True):
+    project = scoped_project(db, scope)
+    basic_registration(db, project, scope, installed=installed)
+    require(joined(db, project, *scope[:2]))
+    return project
+
+
+def basic_workspace(pub, host, account, project):
+    """No local chat-sharing grants; no mutation of pause, sharing or chat controls."""
+    require(not any(pub.control(control) for control in
+                    (sender.CHAT_GRANT, sender.AUTO_GRANT, sender.AUTO_WINDOW, sender.EXTRA_GRANT)))
+    stopped = sender.sharing_stopped(pub, account, project)
+    if not stopped:
+        sender.ready(pub, host, project[2], project[3])
+    return not stopped
+
+
 def timer_projects(db, scope):
     """Keep the installed unit's original pin. Add only explicit grants on the same pairing."""
+    require(not table_exists(db, "desktop_basic_job"))
     first = scoped_project(db, scope)
+    # A legacy systemd route can predate explicit enrollment. Native desktop
+    # jobs always have a saved anchor and an exact grant, even after success.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_job'").fetchone():
+        require(db.execute("SELECT id,alias,workspace FROM desktop_job").fetchall() == [(1, *scope[2:])])
+        require(joined(db, first, *scope[:2]))
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timer_projects'").fetchone():
         return [first]
     origin, account, _, workspace = scope
@@ -291,7 +399,9 @@ def timer_projects(db, scope):
 
 def acknowledge(db, project, policy, origin, token):
     """Confirm just the settings version. Never count a check-in as a delivery."""
-    name, _, _, workspace, _, consent = project
+    name, folder, label, workspace, _, consent = project
+    with sender.workspace(Path(folder) / sender.STATE) as (pub, host):
+        require(not sender.sharing_stopped(pub, sender.sender_id(db), project))
     require(policy and policy["project"] == name and policy["workspace"] == workspace)
     db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
                "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
@@ -305,6 +415,32 @@ def acknowledge(db, project, policy, origin, token):
     db.execute("INSERT OR REPLACE INTO relay_schedule VALUES (?,?,?)", (workspace, version, last))
     return dict(enabled=bool(policy["enabled"]), minutes=policy["minutes"], discussion=discussion,
                 version=version, due=last == 0 or time.time() >= last + 60 * policy["minutes"])
+
+
+def send_basic_once(scope):
+    """A Mac basic job can use only the original single route and summary transport."""
+    with sender.registry() as db:
+        require(db is not None)
+        project = basic_timer_project(db, scope)
+        origin, account, name, workspace = scope
+        with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
+            if not basic_workspace(pub, host, account, project):
+                return {name: {"sharing_stopped": True}}
+        fingerprint, = db.execute("SELECT fingerprint FROM relay WHERE id=1").fetchone()
+        token = keyring(origin, account, fingerprint)
+        routes = policies(request(origin, "settings", token, {}), account)
+        require(set(routes) == {name})
+        info = acknowledge(db, project, routes[name], origin, token)
+        require(not info["discussion"])
+        if info["enabled"] and info["due"]:
+            inbox = Relay(origin, account, fingerprint, info["version"])
+            stats = sender.process(account, project, inbox, standard_only=True)
+            require(not stats.pop("discussion", False))
+            info.update(stats)
+            if not any(stats.get(key) for key in ("blocked", "unconfirmed", "pending", "sharing_stopped")):
+                db.execute("UPDATE relay_schedule SET last_pass=? WHERE workspace=?",
+                           (int(time.time()), workspace))
+        return {name: info}
 
 
 def send_once(*, settings_only=False, scope=None):
@@ -527,7 +663,8 @@ def review_exchange(root, choice):
             project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                                  (str(root),)).fetchone()
             require(project is not None)
-            with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            with sender.workspace(root / sender.STATE, lock_timeout=3,
+                                  allow_unbound=choice in ("status", "cancel")) as (pub, host):
                 pending = pub.control(sender.CHAT_GRANT)
                 if choice in ("status", "cancel"):
                     if pending and choice == "cancel":
@@ -619,7 +756,8 @@ def automatic_consent(root, choice):
             project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                                  (str(root),)).fetchone()
             require(project is not None)
-            with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            with sender.workspace(root / sender.STATE, lock_timeout=3,
+                                  allow_unbound=choice in ("status", "disable")) as (pub, host):
                 if choice == "disable":
                     pub.set_control(sender.AUTO_GRANT, "")
                     pub.set_control(sender.AUTO_WINDOW, "")
@@ -954,22 +1092,23 @@ def drain_chats(drains, scope, deadline):
 
 def github_fingerprint(root):
     """A grouping hint only. Read the exact checkout's local origin, without contacting GitHub."""
-    if not (root / ".git").exists() or (root / ".git").is_symlink():
-        return None
-    env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-           "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    from desktop_support import git_command, same_root
 
     def git(*args):
-        return subprocess.run(["git", *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+        command, env = git_command()
+        return subprocess.run([*command, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5).stdout
     try:
-        if git("rev-parse", "--show-toplevel") != os.fsencode(root) + b"\n":
+        if (not root.is_absolute() or root != root.resolve() or
+                not (root / ".git").exists() or (root / ".git").is_symlink()):
+            return None
+        if not same_root(git("rev-parse", "--show-toplevel"), root):
             return None
         raw = git("config", "--local", "--no-includes", "--null", "--get-all", "remote.origin.url")
         if raw.count(b"\0") != 1 or not raw.endswith(b"\0"):
             return None
         url = raw[:-1].decode("ascii").lower()
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, UnicodeError):
         return None
     match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com(?::22)?/)"
                          r"([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)/([a-z0-9._-]{1,104})/?", url)
@@ -982,42 +1121,99 @@ def github_fingerprint(root):
     return hashlib.sha256(f"project-monitor:github:v1:{owner}/{repo}".encode("ascii")).hexdigest()
 
 
-def _connect_route(origin, token, row, join_timer, match_github=False):
+def _connect_route(origin, token, row, join_timer, match_github=False, *, account=None):
     data = dict(project=row[0], workspace=row[3], discussion=row[5])
     registration = dict(data, start_hourly=1) if join_timer else dict(data)
     if match_github:
-        registration["github_fingerprint"] = github_fingerprint(Path(row[1]))
-    result = request(origin, "connect-project", token, registration)
+        require(account is not None)
+        root = Path(row[1])
+        with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            def guard():
+                sender.ready(pub, host, row[2], row[3])
+                require(not sender.sharing_stopped(pub, account, row))
+            guard()
+            registration["github_fingerprint"] = github_fingerprint(root)
+            guard()
+            result = request(origin, "connect-project", token, registration, guard)
+            guard()
+    else:
+        result = request(origin, "connect-project", token, registration)
     require(type(result.get("enabled")) is int and result["enabled"] in (0, 1) and
             result == dict(data, enabled=result["enabled"]))
     return registration, result
 
 
 def connect_project(root, origin, *, join_timer=False, match_github=False, setup_discussion=None,
-                    ensure_sender=False):
+                    ensure_sender=False, setup_basic=None, browser_pairing=None, cancel=None, gui_guard=None):
     """Register metadata. Only an explicit Setup request may start the sender."""
     validate(origin)
-    require(not ensure_sender or (join_timer and setup_discussion is not None))
+    require(not ensure_sender or (join_timer and (setup_discussion is not None or setup_basic is not None
+                                                  or browser_pairing is not None)))
+    if setup_basic is not None:
+        require(sys.platform == "darwin" and join_timer and ensure_sender and
+                setup_discussion is None and not match_github)
+    browser_approved = False
     def lookup(db):
         require(db is not None)
+        if not browser_approved and cancel is not None and cancel.is_set():
+            raise DeliveryError("Pairing cancelled")
+        if gui_guard is not None:
+            gui_guard(db)
         account = sender.sender_id(db)
         project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                              (str(root),)).fetchone()
         require(project is not None)
         if setup_discussion is not None:
             require(project[0] == setup_discussion and root == root.resolve())
+        if setup_basic is not None:
+            require(project[0] == setup_basic and root == root.resolve())
+            scope = (origin, account, project[0], project[3])
+            basic_registration(db, project, scope)
+            pins = db.execute("SELECT pin FROM destination").fetchall() if table_exists(db, "destination") else []
+            expected_pin = [(encode(destination(origin, account)),)]
+            require(pins in ([], expected_pin))
+            if table_exists(db, "relay"):
+                pair_rows = db.execute("SELECT id,origin,fingerprint,confirmed FROM relay").fetchall()
+                require(len(pair_rows) <= 1)
+                if pair_rows:
+                    pair_id, paired_origin, fingerprint, confirmed = pair_rows[0]
+                    require(pair_id == 1 and paired_origin == origin and confirmed in (0, 1) and
+                            isinstance(fingerprint, str) and re.fullmatch("[0-9a-f]{64}", fingerprint))
+                    if confirmed:
+                        require(pins == expected_pin)
+            import project_timer
+            project_timer.check_basic_sender(scope)
         with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
             sender.ready(pub, host, project[2], project[3])
             require(not sender.sharing_stopped(pub, account, project))
+            if setup_basic is not None:
+                require(basic_workspace(pub, host, account, project))
         return account, project
     with sender.registry() as db:
         account, row = lookup(db)
         table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay'").fetchone()
         paired = table and db.execute("SELECT 1 FROM relay").fetchone()
+        if browser_pairing is not None and paired:
+            if db.execute("SELECT 1 FROM relay WHERE confirmed=0").fetchone():
+                raise BrowserPairingUnconfirmed("Previous pairing is unconfirmed")
     if not paired:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if browser_pairing is not None:
+            def check_pairing(db):
+                require(lookup(db) == (account, row))
+            def pairing_display(value):
+                nonlocal browser_approved
+                if value is None:
+                    browser_approved = True
+                browser_pairing(value)
+            pair(origin, automatic=True, check=check_pairing, browser=pairing_display, cancel=cancel)
+        elif not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise SystemExit("First pairing needs this command in your own interactive terminal.")
-        pair(origin, automatic=True)
+        elif setup_basic is None:
+            pair(origin, automatic=True)
+        else:
+            def check_pairing(db):
+                require(lookup(db) == (account, row))
+            pair(origin, automatic=True, check=check_pairing)
     if setup_discussion is not None and not row[5]:
         # Reconcile an interrupted opt-in before the strict connect call, which
         # otherwise rejects a newer remote permission and a still-basic desktop.
@@ -1026,11 +1222,21 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
     with sender.registry() as db:
         require(lookup(db) == (account, row))
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
-        key, = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
+        pairing = db.execute("SELECT fingerprint FROM relay WHERE id=1 AND confirmed=1 AND origin=?", (origin,)).fetchone()
+        require(pairing is not None)
+        key, = pairing
         token = keyring(origin, account, key)
-        registration, result = _connect_route(origin, token, row, join_timer, match_github)
+        if setup_basic is not None:
+            existing_routes = policies(request(origin, "settings", token, {}), account)
+            require(set(existing_routes) <= {row[0]})
+            if row[0] in existing_routes:
+                require(existing_routes[row[0]]["workspace"] == row[3])
+        registration, result = _connect_route(origin, token, row, join_timer, match_github, account=account)
         if join_timer:
-            policy = policies(request(origin, "settings", token, {}), account).get(row[0])
+            routes = policies(request(origin, "settings", token, {}), account)
+            if setup_basic is not None:
+                require(set(routes) == {row[0]})
+            policy = routes.get(row[0])
             require(lookup(db) == (account, row))
             info = acknowledge(db, row, policy, origin, token)
             db.execute("CREATE TABLE IF NOT EXISTS timer_projects (workspace TEXT PRIMARY KEY, identity TEXT NOT NULL)")
@@ -1040,10 +1246,14 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
                 import project_timer
                 require(lookup(db) == (account, row))
                 try:
-                    timer_status = project_timer.ensure_sender(db, (origin, account, row[0], row[3]))
+                    scope = (origin, account, row[0], row[3])
+                    if setup_basic is None:
+                        timer_status = project_timer.ensure_sender(db, scope)
+                    else:
+                        timer_status = project_timer.ensure_sender(db, scope, basic_only=True)
                 except sender.ERRORS:
-                    raise SystemExit("Sender setup incomplete. Check the Linux user systemd session, paired Python, "
-                                     "checkout and existing project-monitor-send units. Retry Setup without "
+                    raise SystemExit("Sender setup incomplete. Check the login scheduler, paired Python, "
+                                     "checkout and existing Project Monitor job. Retry Setup without "
                                      "unregistering. No manual send was attempted.") from None
     if match_github:
         print("GitHub matching hint registered. Grouping needs administrator review." if

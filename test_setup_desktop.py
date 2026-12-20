@@ -1,0 +1,164 @@
+"""Synthetic setup tests; no real launcher, desktop, or dashboard is opened."""
+import importlib.util
+import json
+from pathlib import Path
+import plistlib
+import shlex
+import sys
+import tempfile
+from types import ModuleType
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("setup_desktop", Path(__file__).with_name("setup_desktop.py"))
+setup = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(setup)
+
+
+class Launchers(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.root = self.base / "Fictional source ' and $"
+        self.python = self.root / "environment/bin/python"
+        self.root.mkdir()
+        self.desktop = self.base / "Synthetic Desktop"
+        self.desktop.mkdir()
+
+    def test_minimum_git(self):
+        with patch.object(setup.shutil, "which", return_value=str(self.python)), patch.object(setup.subprocess,"run") as run:
+            run.return_value.stdout=b"git version 2.27.0"
+            with self.assertRaises(setup.SetupError):
+                setup.check_git(self.root)
+            run.return_value.stdout=b"git version 2.47.1.windows.1"
+            setup.check_git(self.root)
+
+    def test_mac_idempotence_and_safe_arguments(self):
+        app = setup.mac_launcher(self.root, self.python, self.desktop)
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleExecutable"], "launcher")
+        launch = app / "Contents/MacOS/launcher"
+        self.assertTrue(launch.stat().st_mode & 0o100)
+        self.assertEqual(shlex.split(launch.read_text().splitlines()[2]),
+                         ["exec", *setup.dashboard_command(self.root, self.python)])
+        self.assertEqual(app, setup.mac_launcher(self.root, self.python, self.desktop))
+        with self.assertRaises(setup.SetupError):
+            setup.mac_launcher(self.root, self.base / "Different python", self.desktop)
+
+    def test_mac_existing_unrelated_app_survives(self):
+        app = self.desktop / "Project Monitor.app"
+        app.mkdir()
+        evidence = app / "user file"
+        evidence.write_text("Unrelated")
+        with self.assertRaises(setup.SetupError):
+            setup.mac_launcher(self.root, self.python, self.desktop)
+        self.assertEqual(evidence.read_text(), "Unrelated")
+
+    def test_ubuntu_idempotence_and_conflict(self):
+        path = setup.ubuntu_launcher(self.root, self.python, self.desktop)
+        self.assertIn("Terminal=false", path.read_text())
+        self.assertIn("Exec=" + setup.desktop_exec(setup.dashboard_command(self.root, self.python)),
+                      path.read_text())
+        self.assertEqual(path, setup.ubuntu_launcher(self.root, self.python, self.desktop))
+        path.write_text("Unrelated")
+        with self.assertRaises(setup.SetupError):
+            setup.ubuntu_launcher(self.root, self.python, self.desktop)
+        self.assertEqual(path.read_text(), "Unrelated")
+
+    def test_ubuntu_existing_link_is_never_followed(self):
+        path = self.desktop / "org.projectmonitor.desktop"
+        target = self.base / "unrelated"
+        target.write_text("Preserve me")
+        path.symlink_to(target)
+        with self.assertRaises(setup.SetupError):
+            setup.ubuntu_launcher(self.root, self.python, self.desktop)
+        self.assertEqual(target.read_text(), "Preserve me")
+
+    def test_windows_shortcut_properties_and_conflicts(self):
+        class Shortcut:
+            def __init__(self, filename):
+                self.filename = Path(filename)
+                if self.filename.exists():
+                    for key, value in json.loads(self.filename.read_text()).items():
+                        setattr(self, key, value)
+
+            def Save(self):
+                fields = ("TargetPath", "Arguments", "WorkingDirectory", "Description")
+                self.filename.write_text(json.dumps({name: getattr(self, name) for name in fields}))
+
+        class Shell:
+            CreateShortcut = Shortcut
+
+        package = ModuleType("win32com")
+        client = ModuleType("win32com.client")
+        client.Dispatch = lambda name: Shell()
+        package.client = client
+        with patch.dict(sys.modules, {"win32com": package, "win32com.client": client}):
+            python = self.root / "Python environment/python.exe"
+            path = setup.windows_launcher(self.root, python, self.desktop)
+            properties = json.loads(path.read_text())
+            self.assertEqual(properties["TargetPath"], str(python.with_name("pythonw.exe")))
+            self.assertIn("--open-dashboard", properties["Arguments"])
+            self.assertEqual(properties["WorkingDirectory"], str(self.root))
+            self.assertEqual(setup.windows_launcher(self.root, python, self.desktop), path)
+            with self.assertRaises(setup.SetupError):
+                setup.windows_launcher(self.root, self.root / "Other/python.exe", self.desktop)
+            self.assertEqual(json.loads(path.read_text()), properties)
+
+    def test_ubuntu_exec_escapes_special_characters(self):
+        self.assertEqual(setup.desktop_exec(["/some/a % ` $\""]), r'"/some/a %% \\` \\$\\""')
+        with self.assertRaises(setup.SetupError):
+            setup.desktop_exec(["/some/b\nname"])
+
+    def test_detached_uses_fixed_checkout_and_interpreter(self):
+        with patch.object(setup.subprocess, "Popen") as spawn:
+            setup.spawn_dashboard(self.root, self.python, "mac")
+        command, = spawn.call_args.args
+        settings = spawn.call_args.kwargs
+        self.assertEqual(command, setup.dashboard_command(self.root, self.python))
+        self.assertEqual(settings["cwd"], self.root)
+        self.assertTrue(settings["start_new_session"])
+        self.assertNotIn("shell", settings)
+
+    def test_console_python_keeps_venv_path(self):
+        self.python.parent.mkdir(parents=True)
+        target = self.base / "real-python"
+        target.touch()
+        self.python.symlink_to(target)
+        self.assertEqual(setup.console_python(str(self.python), "mac"), self.python)
+
+    def test_checkout_validation(self):
+        with self.assertRaises(setup.SetupError):
+            setup.validate_checkout(self.root)
+        (self.root / ".git").mkdir()
+        for name in setup.REQUIRED_FILES:
+            (self.root / name).touch()
+        setup.validate_checkout(self.root)
+
+    def test_local_dashboard_with_missing_delivery_dependencies(self):
+        for check, result in [(True, 1), (False, 0)]:
+            with (patch.object(setup, "native_platform", return_value="mac"),
+                  patch.object(setup, "console_python", return_value=self.python),
+                  patch.object(setup, "validate_checkout"),
+                  patch.object(setup, "prerequisites", return_value=([], ["Toy delivery problem"])),
+                  patch.object(setup, "install_launcher", return_value=self.desktop / "Launcher") as install,
+                  patch.object(setup, "spawn_dashboard") as launch):
+                self.assertEqual(setup.main(["--check"] if check else []), result)
+                self.assertEqual(install.called, not check)
+                self.assertEqual(launch.called, not check)
+
+    def test_missing_local_dependency_prevents_launcher(self):
+        with (patch.object(setup, "native_platform", return_value="mac"),
+              patch.object(setup, "console_python", return_value=self.python),
+              patch.object(setup, "validate_checkout"),
+              patch.object(setup, "prerequisites", return_value=(["Toy local problem"], [])),
+              patch.object(setup, "install_launcher") as install,
+              patch.object(setup, "spawn_dashboard") as launch):
+            self.assertEqual(setup.main([]), 1)
+            install.assert_not_called()
+            launch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

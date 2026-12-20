@@ -15,7 +15,7 @@ import codex_note
 from labpilot import notes
 from labpilot.engine import encode, identity
 from labpilot.note_transport import Inbox, DeliveryError, blob_id
-from single_user import workspace
+from single_user import check_folder, workspace
 
 ORIGIN = "github-inbox-v1"
 REGISTRATION = ORIGIN + "/registration"
@@ -42,16 +42,15 @@ def registry(create=False):
     if not folder.exists():
         yield None
         return
-    info = folder.stat()
-    if not folder.is_dir() or (os.name == "posix" and
-                              (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+    from desktop_support import check_owner
+    if not folder.is_dir() or not check_owner(folder, private=True):
         raise ValueError("Insecure sender registry")
     if not path.exists():
         if not create:
             yield None
             return
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    if not path.is_file() or path.stat().st_nlink != 1:
+    if not path.is_file() or path.stat().st_nlink != 1 or not check_owner(path, private=True):
         raise ValueError("Unsafe registry file")
     with closing(sqlite3.connect(path, timeout=0)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -90,8 +89,8 @@ def check_identity(pub, label, origin):
         raise ValueError("Registration changed")
 
 
-def ready(pub, host, label, origin):
-    codex_note._ready(pub, host)
+def ready(pub, host, label, origin, *, allow_unbound=False):
+    codex_note._ready(pub, host, allow_unbound=allow_unbound)
     host.require(pub.author)
     check_identity(pub, label, origin)
 
@@ -112,20 +111,22 @@ def sharing_stopped(pub, account, row):
     raise ValueError("Registration changed")
 
 
-def sharing(root, action, include_pending=False):
+def sharing(root, action, include_pending=False, *, registry_check=None):
     """Local only. Serialize with the sender and change one exact folder."""
     if action not in ("stop", "resume", "status") or (include_pending and action != "resume"):
         raise ValueError("Invalid sharing action")
     with registry() as db:
         if db is None:
             raise ValueError("Unregistered folder")
+        if registry_check is not None:
+            registry_check(db)
         account = sender_id(db)
         row = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                          (str(root),)).fetchone()
         if not row:
             raise ValueError("Unregistered folder")
         alias, _, label, origin, encoded, discussion = row
-        with workspace(root / STATE, lock_timeout=5) as (pub, host):
+        with workspace(root / STATE, lock_timeout=5, allow_unbound=action != "resume") as (pub, host):
             stopped = sharing_stopped(pub, account, row)
             if action == "stop" and not stopped:
                 pub.set_control(AUTO_GRANT, "")
@@ -214,6 +215,15 @@ def register(db, alias, root, discussion=False):
                    (alias, str(root), pub.project, origin, encode(baseline), int(discussion)))
 
 
+def verify_legacy_folder(db, root, pub):
+    row = None if db is None else db.execute(
+        "SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?", (str(root),)).fetchone()
+    if row:
+        sharing_stopped(pub, sender_id(db), row)
+    elif pub.control(REGISTRATION) is not None:
+        raise ValueError("Cannot verify the previous folder registration")
+
+
 def unregister(root):
     with registry() as db:
         if db is None:
@@ -273,7 +283,7 @@ def process(account, row, inbox, *, standard_only=False, source_for=None):
     if not isinstance(baseline, dict):
         raise ValueError("Invalid enrollment")
     result = dict(pending=0, verified=0, blocked=0, discussion=bool(discussion))
-    with workspace(Path(folder) / STATE) as (pub, host):
+    with workspace(Path(folder) / STATE, allow_unbound=inbox is None) as (pub, host):
         stopped = sharing_stopped(pub, account, row)
         if stopped:
             result["sharing_stopped"] = True
@@ -281,11 +291,13 @@ def process(account, row, inbox, *, standard_only=False, source_for=None):
                 return {"sharing_stopped": True}
 
         def check_registration():
-            ready(pub, host, label, origin)
+            ready(pub, host, label, origin, allow_unbound=inbox is None)
             if sharing_stopped(pub, account, row) != stopped:
                 raise ValueError("Registration changed")
 
         check_registration()
+        if not check_folder(pub, allow_unbound=inbox is None):
+            result["update_required"] = True
         for slot, rev in list(slots(pub)):
             try:
                 item = change(pub, host, prefix, baseline, slot, rev, discussion, standard_only)

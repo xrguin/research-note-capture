@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
+from desktop_support import check_owner, git_command, hook_command, same_root
 import stat
 import subprocess
 import sys
@@ -14,7 +14,7 @@ import sys
 from codex_note import ENROLLMENT, _ready, _unique, session_label
 from labpilot.engine import _open_state, encode
 from labpilot.notes import CREDENTIAL
-from single_user import workspace
+from single_user import check_folder, file_identity, FOLDER_BINDING, workspace
 
 CONFIG = {"codex": ".codex/hooks.json", "claude": ".claude/settings.local.json"}
 PROMPT, STOP = "UserPromptSubmit", "Stop"
@@ -41,24 +41,24 @@ def require(ok):
 def regular(path, private=False):
     info = path.lstat()
     require(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-            and info.st_uid == os.getuid() and not info.st_mode & (0o077 if private else 0o002))
+            and check_owner(path, private=private))
     return path
 
 
 def project(root):
     folder = root / ".project-monitor"
     require(root != Path.home() and root != root.parent and folder.resolve() == folder
-            and folder.is_dir() and folder.stat().st_uid == os.getuid()
-            and not folder.stat().st_mode & 0o077)
+            and folder.is_dir() and check_owner(folder, private=True))
     require(regular(folder / ".gitignore").read_bytes() == b"*\n")
     regular(folder / "installed-sha256.json")
     return folder / ".research-notes"
 
 
 @contextmanager
-def store(root, create=False):
+def store(root, create=False, *, allow_unbound=False, bind_existing=False):
     path = root / DB
-    if path.exists() or path.is_symlink():
+    existing = path.exists() or path.is_symlink()
+    if existing:
         regular(path, private=True)
     else:
         require(create)
@@ -67,6 +67,13 @@ def store(root, create=False):
         if side.exists() or side.is_symlink():
             regular(side, private=True)
     with closing(_open_state(path, "Conversation", encode(["local-hooks-v1", str(root)]), SCHEMA)) as db:
+        identity = fingerprint(file_identity(path))
+        stored = configured(db, FOLDER_BINDING)
+        if stored is None and (not existing or bind_existing):
+            with db:
+                db.execute("INSERT INTO controls VALUES (?,?)", (FOLDER_BINDING, identity))
+            stored = identity
+        require(stored == identity or (stored is None and allow_unbound))
         yield db
 
 
@@ -76,8 +83,8 @@ def pin(root):
 
 def command(root, client):
     executable = str(Path(sys.argv[0]).resolve())
-    require(all(re.fullmatch(r"[-+ ./_a-zA-Z0-9@]+", p) for p in (sys.executable, executable)))
-    return shlex.join([sys.executable, "-I", "-B", executable, "--receive-hook", client, pin(root)])
+    return hook_command([sys.executable, "-I", "-B", executable, "--receive-hook", client, pin(root)],
+                        os.name == "nt")
 
 
 def configured(db, client):
@@ -90,8 +97,7 @@ def settings(root, client, enable, previous):
     path = root / CONFIG[client]
     require(not path.parent.is_symlink() and not path.is_symlink())
     if path.parent.exists():
-        require(path.parent.is_dir() and path.parent.stat().st_uid == os.getuid()
-                and not path.parent.stat().st_mode & 0o002)
+        require(path.parent.is_dir() and check_owner(path.parent))
     old = regular(path).read_bytes() if path.exists() else None
     cfg = {} if old is None else json.loads(old, object_pairs_hook=_unique)
     require(isinstance(cfg, dict))
@@ -139,10 +145,8 @@ def installed(root, client, cmd, *, from_timer=False):
 def git_isolation(root, clients, apply, replace):
     """Protect untracked settings with local excludes. Never edit tracked files or the index."""
     def git(*args):
-        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-                                 *args], cwd=root, env={"PATH": os.defpath, "HOME": "/dev/null",
-                                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                                 "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"},
+        command, env = git_command()
+        result = subprocess.run([*command, *args], cwd=root, env=env,
                                 capture_output=True, timeout=5)
         return result
 
@@ -154,7 +158,7 @@ def git_isolation(root, clients, apply, replace):
             require(not dot.is_symlink() and (not dot.exists() or
                     (directory != root and dot.is_dir() and not any(dot.iterdir()))))
         return
-    require(repo.stdout.rstrip(b"\n") == os.fsencode(root))
+    require(same_root(repo.stdout, root))
     paths = [CONFIG[c] for c in clients] + [DB]
     tracked = git("ls-files", "-z", "--", *paths)
     require(tracked.returncode == 0 and not tracked.stdout)
@@ -190,24 +194,28 @@ def manage(root, mode, selected, replace):
     os.umask(0o077)
     clients = (selected,) if selected else tuple(CONFIG)
     state = project(root)
-    with workspace(state, lock_timeout=3) as (pub, host):
+    with workspace(state, lock_timeout=3, allow_unbound=mode in ("status", "disable")) as (pub, host):
+        bound = check_folder(pub, allow_unbound=mode in ("status", "disable"))
         if mode in ("preview", "enable", "latest"):
             _ready(pub, host)
         path = root / DB
         if mode == "status" and not path.exists() and not path.is_symlink():
-            print(json.dumps({c: {"configured": False, "prompts": 0, "answers": 0} for c in clients}))
+            blocked = not bound or bool(host.publication_blocker())
+            print(json.dumps({c: dict(configured=False, command_changed=False, blocked=blocked,
+                                      prompts=0, answers=0) for c in clients}))
             return
         previous = dict.fromkeys(clients)
         if path.exists() or path.is_symlink():
-            with store(root) as db:
+            with store(root, allow_unbound=mode in ("status", "disable")) as db:
                 previous = {c: configured(db, c) for c in clients}
                 if mode == "status":
                     status = {}
                     for c in clients:
                         prompts, answers = db.execute("SELECT count(question),count(reply) FROM turns "
                                                      "WHERE client=?", (c,)).fetchone()
-                        status[c] = dict(configured=installed(root, c, previous[c]), prompts=prompts,
-                                         answers=answers, blocked=bool(host.publication_blocker()))
+                        status[c] = dict(configured=installed(root, c, previous[c]),
+                                         command_changed=bool(previous[c] and previous[c] != command(root, c)), prompts=prompts,
+                                         answers=answers, blocked=not bound or bool(host.publication_blocker()))
                     print(json.dumps(status, sort_keys=True))
                     return
                 if mode == "latest":
@@ -328,7 +336,8 @@ def receive(root, client, expected):
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     event = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    require(isinstance(event, dict) and event.get("cwd") == str(root))
+    require(isinstance(event, dict) and isinstance(event.get("cwd"), str)
+            and os.path.normcase(event["cwd"]) == os.path.normcase(str(root)))
     kind = event.get("hook_event_name")
     require(kind in (PROMPT, STOP))
     if not event.get("agent_id") and not event.get("agent_type") and not event.get("stop_hook_active"):
@@ -338,6 +347,8 @@ def receive(root, client, expected):
             if pub.control(ENROLLMENT) == "enabled" and not host.publication_blocker():
                 with store(root) as db, db:
                     if installed(root, client, configured(db, client)):
+                        check_folder(pub)
+                        require(configured(db, FOLDER_BINDING) == fingerprint(file_identity(root / DB)))
                         record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub),
                                automatic_stamp(pub))
     if kind == STOP:

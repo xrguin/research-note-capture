@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from labpilot import notes
 from labpilot.localgit import offline_only
-from single_user import WorkspaceBusy, _now, record_draft, workspace
+from single_user import WorkspaceBusy, _now, check_folder, record_draft, workspace
 
 STATE = ROOT / ".research-notes"
 ENROLLMENT = "codex-notes-v1"
@@ -153,7 +153,8 @@ def _markdown(event, fields, previous):
     return draft
 
 
-def _ready(pub, host):
+def _ready(pub, host, *, allow_unbound=False):
+    check_folder(pub, allow_unbound=allow_unbound)
     if pub.control(ENROLLMENT) != "enabled" or host.publication_blocker():
         raise ValueError("Workspace unavailable")
 
@@ -248,6 +249,10 @@ def main():
     if args.auto_chat and (args.action == "init" or args.summary):
         parser.error("Use --auto-chat with a milestone or plain status")
     try:
+        if Path.cwd() != ROOT.parent:
+            raise ValueError("Run from the exact research project root")
+        if Path(__file__).absolute() != Path(__file__).resolve():
+            raise ValueError("Run the project-local helper without links")
         init = ("Researcher", "Project-monitor") if args.action == "init" else None
         # Never wait for a writer's stdin while holding the exclusive lock.
         chat = args.chat
@@ -258,11 +263,14 @@ def main():
                 raise CaptureConflict("Use --auto-chat for an automatic label, never copy one.")
         if args.action in EVENTS:
             stream = io.BytesIO(sys.stdin.buffer.read(notes.MAX_BYTES + 1))
-        with workspace(STATE, initialize=init, lock_timeout=0 if init else LOCK_WAIT) as (pub, host):
+        with workspace(STATE, initialize=init, lock_timeout=0 if init else LOCK_WAIT,
+                       allow_unbound=args.action == "status") as (pub, host):
             if init:
                 pub.set_control(ENROLLMENT, "enabled")
             if args.action in ("init", "status"):
-                _ready(pub, host)
+                _ready(pub, host, allow_unbound=args.action == "status")
+                if not check_folder(pub, allow_unbound=True):
+                    raise CaptureConflict("Folder requires an explicit helper update before capture.")
                 if args.summary:
                     print(json.dumps(summary(pub), sort_keys=True))
                 elif args.auto_chat:

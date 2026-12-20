@@ -1,5 +1,6 @@
 """Install offline research note capture from a source checkout or the portable ZIP."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from zoneinfo import ZoneInfoNotFoundError
 FILES = ("codex_note.py", "single_user.py", "DRAFTING_RULE.md", "labpilot/__init__.py",
          "labpilot/engine.py", "labpilot/notes.py", "labpilot/render.py", "labpilot/localgit.py")
 SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py", "conversation_hooks.py",
-          "chat_extras.py")
+          "chat_extras.py", "desktop_support.py")
 FOLDER = ".project-monitor"
 MANIFEST = "installed-sha256.json"
 SOURCE = None if Path(__file__).name == "__main__.py" else Path(__file__).resolve().parent
@@ -137,8 +138,19 @@ def instructions(root):
         raise ValueError("The instruction file must be a regular, unlinked file.")
     current = path.read_bytes() if path.exists() else None
     text = (current or b"").decode("utf-8")
-    if "project-monitor-capture-" in text or "codex_note.py" in text:
-        raise ValueError("Existing capture instructions found. Check the previous installation.")
+    # A clone carries the rule but intentionally omits all private state. Reuse
+    # only the unmodified current block. Do not silently upgrade a different one.
+    if path == override:
+        regular = root / "AGENTS.md"
+        if regular.is_symlink() or (regular.exists() and
+                (not regular.is_file() or b"project-monitor-capture-" in regular.read_bytes())):
+            raise ValueError("Shadowed capture rule. Review AGENTS.md and AGENTS.override.md.")
+    if "project-monitor-capture-" in text:
+        active, before, after = rule_update(root)
+        if active != path or before != current or before != after:
+            raise ValueError("Existing capture rule differs from this version. Review before installing.")
+    if "codex_note.py" in text:
+        raise ValueError("Existing custom capture instructions found. Review before installing.")
     return path, current
 
 
@@ -152,6 +164,9 @@ def payload():
     # Keep the working interpreter in the local rule, even outside an activated venv.
     if os.name == "posix":
         rule = rule.replace(b"python3 -I -B", (shlex.quote(sys.executable) + " -I -B").encode())
+    elif os.name == "nt":
+        shell = ("& '" + sys.executable.replace("'", "''") + "' -I -B").encode()
+        rule = rule.replace(b"python3 -I -B", shell)
     files["DRAFTING_RULE.md"] = rule.replace(b"from this folder", b"from the project root")
     return files
 
@@ -212,14 +227,33 @@ def replace_checked(path, expected, data):
         temp.unlink(missing_ok=True)
 
 
+@contextmanager
+def upgrade_workspace(target):
+    from single_user import check_folder, workspace
+    import github_sender
+
+    state = target / ".research-notes"
+    with workspace(state, allow_unbound=True) as (pub, _):
+        if check_folder(pub, allow_unbound=True):
+            yield pub, False
+            return
+    # Preserve registry-before-workspace lock ordering for legacy verification.
+    with github_sender.registry() as db, workspace(state, allow_unbound=True) as (pub, _):
+        legacy = not check_folder(pub, allow_unbound=True)
+        if legacy:
+            github_sender.verify_legacy_folder(db, target.parent, pub)
+        yield pub, legacy
+
+
 def upgrade(target, *, preview=False, claude=False):
-    from single_user import workspace
+    from single_user import FOLDER_BINDING, folder_binding
 
     if target.is_symlink() or not target.is_dir():
         raise ValueError("Expected an installed capture helper.")
     files = payload()
     files[MANIFEST] = hashes(files)
-    with workspace(target / ".research-notes") as (pub, _):
+    with upgrade_workspace(target) as (pub, legacy):
+        original_binding = folder_binding(pub.root)
         if pub.control("codex-notes-v1") != "enabled":
             raise ValueError("Unknown installation.")
         previous = {}
@@ -240,24 +274,40 @@ def upgrade(target, *, preview=False, claude=False):
             existing = target.parent / ".claude/rules/project-monitor.md"
             if existing.read_bytes() == CLAUDE_V3:
                 changes.append((existing, CLAUDE_V3, CLAUDE_RULE))
-        if not changes and not extra:
+        if not changes and not extra and not legacy:
             print("Capture helper already up to date.")
             return
         for dest, _, _ in changes:
             print("Update:", dest.relative_to(target.parent))
         if extra:
             print("Create:", extra.relative_to(target.parent))
+        if legacy:
+            print("Bind legacy helper to the current folder. Existing local grants and pauses retained.")
         if preview:
             print("Preview only. No changes applied.")
             return
         replaced = []
+        extra_created = False
         try:
             for dest, before, after in changes:
                 replace_checked(dest, before, after)
                 replaced.append((dest, before, after))
             if extra:
                 create_claude_rule(target.parent)
+                extra_created = True
+            if legacy:
+                import conversation_hooks
+                history = target.parent / conversation_hooks.DB
+                if history.exists() or history.is_symlink():
+                    with conversation_hooks.store(target.parent, bind_existing=True):
+                        pass
+                if folder_binding(pub.root) != original_binding:
+                    raise ValueError("Folder identity changed during update")
+                pub.set_control(FOLDER_BINDING, original_binding)
         except BaseException:
+            if (extra_created and not extra.is_symlink() and extra.is_file() and
+                    extra.read_bytes() == CLAUDE_RULE):
+                extra.unlink()
             for dest, before, after in reversed(replaced):
                 replace_checked(dest, after, before)
             raise
@@ -316,6 +366,7 @@ def run(args):
                 relay_sender.connect_project(root, args.connect_project, join_timer=args.join_timer,
                                              match_github=args.match_github,
                                              setup_discussion=args.setup_future_discussion,
+                                             setup_basic=args.setup_basic_only,
                                              ensure_sender=args.ensure_sender)
                 return
             if args.pair_relay is not None or args.enroll_relay is not None:
@@ -378,7 +429,16 @@ def install(root, label, apply, *, claude=False):
     match = re.search(rb"git version (\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (2, 28):
         raise ValueError("Git 2.28 or newer is required.")
-    print(f"Project folder: {root}\nCreate {FOLDER}/ and append a capture rule to {path.name}.")
+    reuse = b"project-monitor-capture-" in (original or b"")
+    action = "reuse the exact current rule in" if reuse else "append a capture rule to"
+    print(f"Project folder: {root}\nCreate {FOLDER}/ and {action} {path.name}.")
+    if os.name == "nt" and sys.version_info < (3, 13):
+        raise ValueError("Use Python 3.13+ on Windows for a private capture folder.")
+    if os.name == "nt":
+        try:
+            import win32security
+        except ImportError:
+            raise ValueError("Install pywin32 in this Python for Windows permission checks.") from None
     if extra:
         print("Create:", extra.relative_to(root))
     if not apply:
@@ -387,6 +447,10 @@ def install(root, label, apply, *, claude=False):
     target = root / FOLDER
     target.mkdir(mode=0o700)
     try:
+        if os.name == "nt":
+            from desktop_support import check_owner
+            if not check_owner(target, private=True):
+                raise ValueError("Windows private folder permissions could not be verified.")
         (target / ".gitignore").write_bytes(b"*\n")
         files = payload()
         for name, data in files.items():
@@ -401,13 +465,16 @@ def install(root, label, apply, *, claude=False):
             _ready(pub, host)
         if instructions(root) != (path, original):
             raise ValueError("Project instructions changed during setup.")
-        with path.open("xb" if original is None else "ab") as stream:
-            stream.write((b"\n\n" if original else b"") + BLOCK.encode("utf-8"))
+        if not reuse:
+            with path.open("xb" if original is None else "ab") as stream:
+                stream.write((b"\n\n" if original else b"") + BLOCK.encode("utf-8"))
         if extra:
             try:
                 create_claude_rule(root)
             except BaseException:
                 expected = (original or b"") + (b"\n\n" if original else b"") + BLOCK.encode()
+                if reuse:
+                    raise
                 if original is None:
                     if not path.is_symlink() and path.read_bytes() == expected:
                         path.unlink()
@@ -457,6 +524,8 @@ if __name__ == "__main__":
     parser.add_argument("--setup-future-discussion", metavar="PROJECT_ID",
                         help="with --connect-project, apply the researcher's explicit Setup consent for "
                              "new discussion summaries in this exact folder and project")
+    parser.add_argument("--setup-basic-only", metavar="PROJECT_ID",
+                        help="on macOS, authorize one basic-summary sender for this registered folder")
     parser.add_argument("--match-github", action="store_true",
                         help="with --connect-project, share a GitHub origin fingerprint for grouping suggestions")
     parser.add_argument("--join-timer", action="store_true",
@@ -479,9 +548,15 @@ if __name__ == "__main__":
         parser.error("--match-github requires --connect-project")
     if args.join_timer and args.connect_project is None:
         parser.error("--join-timer requires --connect-project")
-    if args.ensure_sender and (not args.join_timer or args.setup_future_discussion is None or SOURCE is None):
+    if args.setup_basic_only is not None and (sys.platform != "darwin" or args.connect_project is None or
+            not args.join_timer or not args.ensure_sender or args.setup_future_discussion is not None or
+            args.match_github):
+        parser.error("--setup-basic-only requires macOS, --connect-project, --join-timer, --ensure-sender "
+                     "and no discussion or GitHub matching options")
+    if args.ensure_sender and (not args.join_timer or SOURCE is None or
+            (args.setup_future_discussion is None and args.setup_basic_only is None)):
         parser.error("--ensure-sender requires the source checkout, --connect-project, --join-timer "
-                     "and --setup-future-discussion ID")
+                     "and either --setup-future-discussion ID or --setup-basic-only ID")
     if args.ensure_sender:
         timer_script = SOURCE / "project_timer.py"
         if timer_script.resolve() != timer_script or not timer_script.is_file() or timer_script.stat().st_nlink != 1:
@@ -521,7 +596,7 @@ if __name__ == "__main__":
         if args.allow_future_discussion is not None:
             parser.exit(1, "Discussion permission unconfirmed. Check the registered folder, pairing and keyring. "
                         "Retry this command in your own terminal. Do not unregister.\n")
-        if args.setup_future_discussion is not None:
+        if args.setup_future_discussion is not None or args.setup_basic_only is not None:
             parser.exit(1, "Setup incomplete. Check the folder, project ID, sharing, pairing and keyring. "
                         "Retry the same Setup after resolving the problem. Do not unregister.\n")
         if args.follow_chat_settings is not None:

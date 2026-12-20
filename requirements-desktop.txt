@@ -1,0 +1,5 @@
+# Windows local recording requires Python 3.13+ and the two Windows dependencies.
+pywin32>=308; sys_platform == "win32"
+tzdata>=2025.1; sys_platform == "win32"
+# Only needed for HTTPS pairing and delivery, never for macOS local recording.
+keyring>=25.6,<26; sys_platform == "darwin" or sys_platform == "win32"

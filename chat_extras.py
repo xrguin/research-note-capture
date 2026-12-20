@@ -23,6 +23,8 @@ RECEIPT = "archive/v1/attached/"
 
 def read_figure(root, name):
     """Open only an explicitly selected project PNG. Never follow a link or search a folder."""
+    if os.name != "posix":
+        raise ValueError("Optional image attachments require POSIX file checks.")
     parts = name.split("/")
     require(name.lower().endswith(".png") and len(parts) <= 20 and
             all(p and not p.startswith(".") and "\\" not in p for p in parts))
@@ -117,7 +119,8 @@ def review(root, choice):
             project = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects WHERE root=?",
                                  (str(root),)).fetchone()
             require(project)
-            with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+            with sender.workspace(root / sender.STATE, lock_timeout=3,
+                                  allow_unbound=choice in ("status", "cancel")) as (pub, host):
                 if choice in ("status", "cancel"):
                     if choice == "cancel":
                         pub.set_control(sender.EXTRA_GRANT, "")

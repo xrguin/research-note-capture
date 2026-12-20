@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project Monitor · Local folders</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="container top">
+<div class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#86ebcb"/><path d="M5 17h6l3-9 5 16 3-10 2 3h3" fill="none" stroke="#133b41" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Project Monitor</div>
+<span class="tag">Local controls</span>
+<a href="https://project-monitor-inbox.xrhek.workers.dev/settings#projects" target="_blank" rel="noopener noreferrer">Website ↗</a>
+<button id="exit" class="quiet">Quit dashboard</button>
+</div></header>
+<main class="container">
+<div class="lead"><div><div class="overline" id="platform">THIS COMPUTER</div><h1>Project folders</h1></div><button class="primary" id="add" disabled>＋ Add folder</button></div>
+<p class="sub">Select each folder you want to record. Sharing is a separate choice.</p>
+<div class="stats">
+<div><span>Folders</span><strong id="count">–</strong></div>
+<div><span>Recording locally</span><strong id="recording">–</strong></div>
+<div><span>Connected</span><strong id="connected">–</strong></div>
+<div><span>Chat permission</span><strong id="chatCount">–</strong></div>
+</div>
+<section id="banner" role="status" hidden></section>
+<div class="toolbar"><h2>On this computer</h2><button class="quiet" id="refresh">↻ Refresh</button></div>
+<div id="folders"><p class="sub">Checking your selected folders…</p></div>
+<details class="help"><summary>How do recording and sharing work?</summary>
+<p><b>Add folder</b> opens your system file picker. Choose a private Git project, select Codex or Claude Code, then approve local recording. Check the requested hooks in your AI client before starting a fresh chat.</p>
+<p><b>Connect</b> registers one folder and enables its background sender. Approve first pairing on the website. Choose GitHub matching on each copy of the same repository to see a combined project.</p>
+<p><b>Share chats</b> requires separate consent. Choose Actual chats + summaries in the website's Projects page, save, then allow future chats here. The website owner separately chooses which folders ChatGPT can read.</p>
+<p>Closing this dashboard leaves your saved choices in place. Stop sharing to block future sends. Pause recording to stop new local notes. An upload already in progress may finish.</p></details>
+</main>
+<dialog id="modal" aria-labelledby="title"><div class="dialogBody"><h2 id="title"></h2><p class="path" id="path"></p><p id="description"></p><div id="inputs"></div><div id="dialogStatus" role="status"></div><div class="dialogActions" id="buttons"></div></div></dialog>
+</body></html>

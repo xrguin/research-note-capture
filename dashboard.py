@@ -1,0 +1,244 @@
+"""Per-launch loopback server. Only the local file picker can introduce a new path."""
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+          "/app.js": ("app.js", "application/javascript")}
+ACTIONS = {"add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
+           "share","unshare","update","forget"}
+CLIENTS = ("codex","claude","claude,codex")
+
+def select_folder():
+    result = subprocess.run([sys.executable, "-I", "-B", str(HERE/"dashboard.py"), "--picker"],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=300,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    value = json.loads(result.stdout)
+    return Path(value) if value else None
+
+def picker():
+    import tkinter as tk
+    from tkinter import filedialog
+    win = tk.Tk()
+    win.withdraw()
+    win.attributes("-topmost", True)
+    try:
+        value = filedialog.askdirectory(parent=win,title="Select one project folder",mustexist=True)
+        sys.stdout.buffer.write(json.dumps(str(value) if value else "").encode())
+    finally:
+        win.destroy()
+
+class Problem(Exception):
+    pass
+
+class Session:
+    def __init__(self,actions,choose):
+        self.api=actions
+        self.choose=choose
+        self.secret=secrets.token_urlsafe(32)
+        self.lock=threading.RLock()
+        self.cancel=threading.Event()
+        self.rows={}
+        self.pick=None
+        self.task=None
+        self.last=time.monotonic()
+        self.quit=False
+
+    def refresh(self):
+        fresh={}
+        result=[]
+        for row in self.api.list_folders():
+            root=Path(row["path"])
+            # Handles do not encode a path or let a client substitute a directory.
+            key=next((k for k,v in self.rows.items() if v==root),None) or secrets.token_hex(16)
+            fresh[key]=root
+            result.append(dict(row,key=key))
+        self.rows=fresh
+        return result
+
+    def pairing(self,value):
+        with self.lock:
+            if value is None:
+                self.task.pop("pair",None)
+                self.task.update(enrolling=True)
+            if self.cancel.is_set():
+                raise Problem("Connection cancelled.")
+            self.task.update(pair=value)
+
+    def run(self,op,root,opts):
+        result={}
+        try:
+            if op=="pick":
+                chosen=self.choose()
+                if chosen is not None:
+                    if (not chosen.is_absolute() or not chosen.is_dir() or chosen.resolve()!=chosen or
+                            chosen in (Path.home(),chosen.parent) or chosen in HERE.parents or HERE in chosen.parents):
+                        raise Problem("Choose a dedicated project folder outside the application directory.")
+                    info=chosen.stat()
+                    with self.lock:
+                        key=secrets.token_hex(16)
+                        self.pick=(key,chosen,info)
+                    result["picked"]={"key":key,"path":str(chosen),"name":chosen.name}
+            else:
+                # Task Scheduler runs on this worker thread, not the desktop main thread.
+                if op=="connect" and sys.platform=="win32":
+                    import pythoncom
+                    pythoncom.CoInitialize()
+                    try:
+                        result["message"]=self.api.perform(op,root,**opts)
+                    finally:
+                        pythoncom.CoUninitialize()
+                else:
+                    result["message"]=self.api.perform(op,root,**opts) or "Folder updated."
+        except (self.api.GuiError,Problem) as e:
+            result={"error":str(e)}
+        except (Exception,SystemExit):
+            result={"error":("The folder picker could not open. Check the desktop prerequisites and try again."
+                             if op=="pick" else "The operation could not finish. Refresh to check the folder before retrying.")}
+        finally:
+            with self.lock:
+                self.task={"state":"done",**result}
+
+    def handle(self,data):
+        if type(data) is not dict or type(data.get("action")) is not str:
+            raise Problem("Invalid operation.")
+        op=data["action"]
+        with self.lock:
+            self.last=time.monotonic()
+            if op=="status":
+                return self.task or {"state":"idle"}
+            if op=="cancel" and self.task and self.task.get("pair"):
+                self.cancel.set()
+                self.task.pop("pair",None)
+                return {}
+            if self.task and self.task["state"]=="busy":
+                raise Problem("Wait for the current operation to finish.")
+            if op=="close":
+                self.quit=True
+                return {}
+            if op=="list":
+                return {"rows":self.refresh(),"platform":sys.platform}
+            if op not in ACTIONS|{"pick"}:
+                raise Problem("Unknown operation.")
+            key=data.get("key","")
+            if not isinstance(key,str):
+                raise Problem("Invalid selection.")
+            opts={}
+            root=None
+            if op=="pick":
+                self.pick=None
+            elif op=="add":
+                if not self.pick or self.pick[0]!=key:
+                    raise Problem("Choose the folder again.")
+                _,root,info=self.pick
+                self.pick=None
+                if root.resolve()!=root or not os.path.samestat(info,root.stat()):
+                    raise Problem("The folder changed. Select it again.")
+                import re
+                alias=data.get("alias")
+                if not isinstance(alias,str) or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,39}",alias):
+                    raise Problem("Use a project ID of up to 40 letters, digits, underscores or dashes.")
+                opts["alias"]=alias
+            else:
+                root=self.rows.get(key)
+                if not root:
+                    raise Problem("Refresh and select an authorized folder.")
+            if op!="pick" and data.get("confirmed") is not True:
+                raise Problem("Review this change first.")
+            if op in ("add","start","share"):
+                if data.get("clients") not in CLIENTS:
+                    raise Problem("Choose a recording client.")
+                opts["clients"]=data["clients"]
+            if op=="connect":
+                self.cancel=threading.Event()
+                opts.update(origin="https://project-monitor-inbox.xrhek.workers.dev",match=data.get("match") is True,pairing=self.pairing,cancel=self.cancel)
+            self.task={"state":"busy","action":op}
+            threading.Thread(target=self.run,args=(op,root,opts),daemon=True).start()
+            return {"state":"busy"}
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def send(self,status,body,mime="application/json"):
+        if not isinstance(body,bytes):
+            body=json.dumps(body,ensure_ascii=True).encode()
+        self.send_response(status)
+        self.send_header("Content-Type",mime+"; charset=utf-8")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Cross-Origin-Opener-Policy","same-origin")
+        self.send_header("Cross-Origin-Resource-Policy","same-origin")
+        self.send_header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Length",str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def valid_host(self):
+        return self.headers.get_all("Host")==[self.server.site[7:]]
+
+    def do_GET(self):
+        if not self.valid_host() or self.path not in ASSETS:
+            return self.send(404,{})
+        name,mime=ASSETS[self.path]
+        self.send(200,(HERE/name).read_bytes(),mime)
+
+    def do_POST(self):
+        session=self.server.session
+        if (not self.valid_host() or self.path!="/control" or self.headers.get_all("Origin")!=[self.server.site]
+            or self.headers.get("Content-Type")!="application/json" or self.headers.get("Transfer-Encoding")
+            or not hmac.compare_digest(self.headers.get("X-Project-Monitor","").encode(),session.secret.encode())):
+            return self.send(403,{})
+        try:
+            n=int(self.headers.get("Content-Length","0"))
+            if not 0<n<=2048 or len(self.headers.get_all("Content-Length"))!=1:
+                return self.send(400,{})
+            result=session.handle(json.loads(self.rfile.read(n)))
+        except (Problem,session.api.GuiError) as exc:
+            return self.send(409,{"error":str(exc)})
+        except Exception:
+            return self.send(400,{"error":"The folder state is unavailable. Try refreshing."})
+        self.send(200,result)
+
+def create_server(api, choose=select_folder):
+    server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    server.site="http://127.0.0.1:"+str(server.server_port)
+    server.session=Session(api,choose)
+    server.timeout=1
+    return server
+
+def serve(server,opener):
+    session=server.session
+    with server:
+        opener(server.site+"/#"+session.secret)
+        while not session.quit:
+            server.handle_request()
+            if time.monotonic()-session.last>1800 and not (session.task and session.task["state"]=="busy"):
+                break
+        session.cancel.set()
+
+if __name__=="__main__":
+    os.umask(0o077)
+    if sys.argv[1:]==["--picker"]:
+        picker()
+    else:
+        try:
+            import gui_actions
+            def open_tab(url):
+                if not webbrowser.open_new_tab(url):
+                    raise RuntimeError("Browser unavailable")
+            serve(create_server(gui_actions),open_tab)
+        except Exception:
+            from tkinter import messagebox
+            messagebox.showerror("Project Monitor", "Could not start the dashboard. Check the desktop installation and your default browser, then reopen the shortcut.")

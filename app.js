@@ -1,0 +1,231 @@
+'use strict';
+const el = id => document.getElementById(id);
+const modal = el('modal');
+const token = location.hash.slice(1) || sessionStorage.getItem('launch');
+history.replaceState(null, '', '/');
+if (token) sessionStorage.setItem('launch', token);
+const expired = 'Reopen Project Monitor from its shortcut to start a new session.';
+let busy = false;
+let expanded = '';
+function node(tag, text='', style='') {
+  const n = document.createElement(tag);
+  n.textContent = text;
+  n.className = style;
+  return n;
+}
+function button(text, handle, style) {
+  const b = node('button', text, style);
+  b.onclick = handle;
+  return b;
+}
+function banner(text='', error=false) {
+  el('banner').textContent=text;
+  el('banner').hidden=!text;
+  el('banner').className=error?'error':'';
+}
+function lock(value) {
+  busy=value;
+  for (const id of ['refresh','add','exit']) el(id).disabled=value;
+  el('folders').inert=value;
+}
+modal.oncancel = ev => { if (busy) ev.preventDefault(); };
+modal.onclose = () => { if (!modal.open) el('inputs').replaceChildren(); };
+function dialog(title,path,body) {
+  el('title').textContent=title;
+  el('path').textContent=path||'';
+  el('description').textContent=body;
+  el('dialogStatus').textContent='';
+  el('buttons').replaceChildren();
+  el('inputs').replaceChildren();
+  if (!modal.open) modal.showModal();
+}
+async function api(payload) {
+  if (!token) throw Error(expired);
+  let r;
+  try {
+    r=await fetch('/control',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
+      headers:{'Content-Type':'application/json','X-Project-Monitor':token},body:JSON.stringify(payload)});
+  } catch { throw Error(expired); }
+  const data=await r.json();
+  if (data.error) throw Error(data.error);
+  if (!r.ok) throw Error(expired);
+  return data;
+}
+const clientNames={codex:'Codex',claude:'Claude Code','claude,codex':'Claude Code + Codex'};
+const actions={
+  add:['Start recording','Install the helper in .project-monitor, add local client hooks and update project instructions (AGENTS.md or its override, plus a Claude rule when selected). Future prompts and final replies are saved locally in plain text. Keep private information out of recorded chats. Avoid cloud-synced folders. No sender is connected by this step.'],
+  start:['Enable recording','Install local hooks for future prompts and final replies. Records are stored in plain text. Existing sharing settings still apply.'],
+  pause:['Pause recording','Pause new recording in this folder. Existing local records are retained. Use Stop sharing to block future sends.'],
+  resume:['Resume recording','Allow new local recording for the configured clients. Existing sharing settings still apply.'],
+  stop:['Disable hooks','Disable local conversation hooks and revoke future chat sharing. Existing records remain. Summary sharing is managed separately.'],
+  connect:['Connect','Register this project ID with the website. Start or reuse the background sender for this login. Future milestone summaries can be sent automatically. An administrator can choose detailed summaries. Sharing chat text requires a separate choice.'],
+  share:['Share chats','Allow automatic sharing of eligible future prompts and final replies from this exact folder. Select Actual chats + summaries on the website too. Wait for synchronization before starting a new chat. Site administrators can read shared chats. The owner can separately grant ChatGPT access.'],
+  unshare:['Revoke chat access','Block future chat uploads. Previously uploaded chats remain on the website. Summary sharing is managed separately.'],
+  stop_sharing:['Stop sharing','Block future sends for this folder. An upload already in progress may finish. Saved data remains. Local recording is managed separately.'],
+  resume_sharing:['Resume sharing','Allow the background sender to check this folder again. Pending summaries may require separate review.'],
+  update:['Update helper','Check and update project helpers and managed instructions in this folder. Reload your project in the AI client afterwards.'],
+  forget:['Remove from list','Remove this local selection from the dashboard. Local files and records will remain on disk.']
+};
+function field(labelText, control) {
+  const label=node('label', labelText);
+  label.append(control);
+  el('inputs').append(label);
+  return control;
+}
+function review(action, row) {
+  const [title, body]=actions[action];
+  dialog(title,row.path,action==='share'?'Recording clients · '+clientNames[row.clients]+'\n\n'+body:body);
+  const data={action,key:row.key,confirmed:true};
+  if(action==='share') data.clients=row.clients;
+  let alias, clients, match;
+  if (action==='add') {
+    alias=field('Project ID', node('input'));
+    alias.value=row.name.replace(/[^a-zA-Z0-9_-]/g,'-').replace(/^[-_]+/,'').slice(0,40);
+    alias.maxLength=40;
+    alias.autocomplete='off';
+    el('inputs').append(node('p','Use a unique ID without sensitive information. It will be visible if you connect.','sub'));
+  }
+  if (['add','start'].includes(action)) {
+    clients=field('Record conversations with',node('select'));
+    for (const [value,name] of Object.entries(clientNames)) clients.add(new Option(name,value));
+  }
+  if (action==='connect') {
+    match=node('input');
+    match.type='checkbox';
+    const label=node('label','Group copies of this GitHub repository');
+    label.prepend(match);
+    el('inputs').append(label,node('p','Send a hash of the GitHub origin to match other opted-in copies. Use this only for a repository you trust.','sub'));
+  }
+  el('buttons').append(button('Cancel',()=>modal.close()),button(title,()=>{
+    if (alias) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(alias.value)) {
+        el('dialogStatus').textContent='Start with a letter or digit. Use only letters, digits, underscores and dashes.';
+        alias.focus();
+        return;
+      }
+      data.alias=alias.value;
+    }
+    if (clients) data.clients=clients.value;
+    if (match) data.match=match.checked;
+    execute(data,row.path);
+  },'primary'));
+  if (alias) alias.focus();
+}
+function pairing(code) {
+  dialog('Pair this computer','','Open Setup and approve this code under Pair computer within 15 minutes. Keep this tab open while you approve.');
+  const input=field('Private pairing code',node('input'));
+  input.readOnly=true;
+  input.id='pair';
+  input.value=code;
+  const site=node('a','Open Setup ↗','button primary');
+  site.href='https://project-monitor-inbox.xrhek.workers.dev/settings#setup';
+  site.target='_blank';
+  site.rel='noopener noreferrer';
+  el('buttons').append(button('Cancel pairing',async()=>{
+    try {await api({action:'cancel'}); dialog('Cancelling','','Waiting for the sender to stop pairing…');}
+    catch (e) {el('dialogStatus').textContent=e.message;}
+  }),button('Copy code',async()=>{
+    input.select();
+    try {await navigator.clipboard.writeText(input.value); el('dialogStatus').textContent='Copied. Keep this code private.';}
+    catch {el('dialogStatus').textContent='Select and copy the code manually.';}
+  }),site);
+}
+async function execute(data,path) {
+  if (busy) return;
+  lock(true);
+  banner();
+  dialog(data.action==='pick'?'Choose a folder':actions[data.action][0],path,
+    data.action==='pick'?'Select a Git project in the file picker. You can review it before enabling recording.':'Working on this folder…');
+  let result;
+  try {
+    result=await api(data);
+    while(result.state==='busy') {
+      if (result.enrolling && el('pair')) dialog('Pairing approved',path,'Completing enrollment…');
+      if (result.pair && !el('pair')) pairing(result.pair);
+      await new Promise(resolve=>setTimeout(resolve,result.pair?1200:350));
+      result=await api({action:'status'});
+    }
+    banner(result.message);
+  } catch (e) { banner(e.message,true); }
+  finally { el('inputs').replaceChildren(); modal.close(); lock(false); }
+  if (result?.picked) review('add',result.picked);
+  else if (data.action!=='pick') await refresh();
+}
+function card(row) {
+  const card=node('article','','card');
+  const heading=node('div','','row');
+  const folder=node('div','','folder');
+  const pills=node('div','','pills');
+  const active=!!row.clients&&!row.paused;
+  if(!row.protected) pills.append(
+    node('span',row.paused?'Paused':active?clientNames[row.clients]+' recording':'Hooks off',active?'pill on':'pill'),
+    node('span',row.stopped?'Sharing stopped':row.connected?'Connected':row.registered?'Registered':'Local only',row.connected&&!row.stopped?'pill on':'pill'),
+    node('span',row.chats?'Chat permission on':'Chat permission off',row.chats?'pill on':'pill'));
+  folder.append(node('h3',row.alias),node('p',row.path,'path'),pills);
+  heading.append(folder);
+  card.append(heading);
+  if(row.issue) card.append(node('p',row.issue,'info warning'));
+  if(row.protected) return card;
+  const controls=node('div','','actions');
+  function option(action,style='') {controls.append(button(actions[action][0],()=>review(action,row),style));}
+  if(row.registered&&(!row.stopped||!row.issue)) option(row.stopped?'resume_sharing':'stop_sharing','danger');
+  if(row.registered) option('unshare','danger');
+  if(row.issue) {
+    option('pause');
+    option('stop');
+  }
+  if(!row.issue) {
+    if(!row.connected&&!row.stopped&&!row.paused&&!row.exclusive) option('connect','primary');
+    if(row.connected&&!row.stopped&&!row.paused&&!row.chats&&row.clients) option('share','primary');
+    if(row.paused||row.clients) option(row.paused?'resume':'pause');
+    option(row.clients?'stop':'start');
+    if(!row.clients&&!row.registered) option('forget','danger');
+  }
+  option('update');
+  const toggle=button('Manage',()=>{
+    controls.hidden=!controls.hidden;
+    expanded=controls.hidden?'':row.key;
+    toggle.setAttribute('aria-expanded',String(!controls.hidden));
+  });
+  controls.hidden=expanded!==row.key;
+  toggle.setAttribute('aria-expanded',String(!controls.hidden));
+  heading.append(toggle);
+  card.append(controls);
+  return card;
+}
+async function refresh() {
+  lock(true);
+  try {
+    const {rows,platform}=await api({action:'list'});
+    el('platform').textContent=({darwin:'THIS MAC',linux:'THIS LINUX COMPUTER',win32:'THIS WINDOWS PC'})[platform]||'THIS COMPUTER';
+    el('count').textContent=rows.length;
+    el('recording').textContent=rows.filter(r=>r.clients&&!r.paused).length;
+    el('connected').textContent=rows.filter(r=>r.connected&&!r.stopped).length;
+    el('chatCount').textContent=rows.filter(r=>r.chats).length;
+    const exclusive=rows.some(r=>r.protected);
+    el('folders').replaceChildren(...rows.map(row=>card({...row,exclusive})));
+    if (exclusive) el('folders').prepend(node('p','An exclusive basic sender is assigned to this login. Other folders can record locally, but cannot connect here.','info warning'));
+    if(!rows.length) {
+      const empty=node('div','','empty');
+      empty.append(node('h3','No folders selected'),node('p','Choose Add folder to set up your first project.','sub'));
+      el('folders').append(empty);
+    }
+    lock(false);
+  } catch(e) {
+    el('folders').replaceChildren();
+    banner(e.message,true);
+    el('refresh').disabled=false;
+    el('exit').disabled=false;
+    busy=false;
+  }
+}
+el('refresh').onclick=()=>{banner();refresh();};
+el('add').onclick=()=>execute({action:'pick'});
+el('exit').onclick=async()=>{
+  try {
+    await api({action:'close'});
+    sessionStorage.removeItem('launch');
+    document.body.replaceChildren(node('main','Dashboard closed. Your recording and sharing choices remain in effect. You can close this tab.','container'));
+  } catch(e) {banner(e.message,true);}
+};
+refresh();

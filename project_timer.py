@@ -13,6 +13,8 @@ import github_sender as sender
 import relay_sender as relay
 from relay_sender import require
 
+PLATFORM = sys.platform
+
 
 def units(name, script, args):
     """No shell, environment credentials, persistent catch-up or overlapping jobs."""
@@ -103,10 +105,15 @@ def check_timer_ready(scope):
         raise relay.DeliveryError("No verified delivery")
 
 
-def tick(scope):
-    results = relay.send_once(scope=scope)
-    require(scope[2] in results and not any(result.get(key) for result in results.values()
-            for key in ("unavailable", "unconfirmed", "blocked", "pending")))
+def tick(scope, *, basic_only=False):
+    results = relay.send_basic_once(scope) if basic_only else relay.send_once(scope=scope)
+    require(scope[2] in results)
+    # An optional status report can fail after a successful upload. Report the
+    # degraded pass without retrying work here or changing committed receipts.
+    for result in results.values():
+        require(result.get("automatic") != "unavailable")
+        require(not any(result.get(key) for key in
+                        ("unavailable", "unconfirmed", "blocked", "pending", "chat_status_unconfirmed")))
 
 
 def single_route():
@@ -147,11 +154,26 @@ def activate(files, recheck, *, reuse=False):
     require(systemctl("is-enabled", timer) == "enabled" and systemctl("is-active", timer) == "active")
 
 
-def ensure_sender(db, scope):
+def check_basic_sender(scope):
+    require(PLATFORM == "darwin")
+    import desktop_jobs
+    desktop_jobs.check_mac_job([sys.executable, "-I", "-B", str(HERE / "project_timer.py"),
+                                "--tick-basic", *scope])
+
+
+def ensure_sender(db, scope, *, basic_only=False):
     """Run under the registration lock after a successful settings acknowledgment."""
+    if basic_only:
+        require(PLATFORM == "darwin")
+        import desktop_jobs
+        return desktop_jobs.ensure_basic(db, scope, HERE / "project_timer.py")
     url, account, _, _ = scope
     project = relay.scoped_project(db, scope)
     require(relay.joined(db, project, url, account))
+    if PLATFORM in ("darwin", "win32"):
+        import desktop_jobs
+        return desktop_jobs.ensure(db, scope, HERE / "project_timer.py", PLATFORM)
+    require(PLATFORM.startswith("linux"))
     folder = unit_folder()
     service, timer = "project-monitor-send.service", "project-monitor-send.timer"
     present = [os.path.lexists(folder / name) for name in (service, timer)]
@@ -209,8 +231,13 @@ def main():
     operation.add_argument("--enable", action="store_true", help="enable five-minute checks for the sole paired project")
     operation.add_argument("--prepare", action="store_true", help="check registration offline and write inactive units")
     operation.add_argument("--tick", action="store_true", help="one scoped HTTPS pass")
+    operation.add_argument("--tick-basic", action="store_true", help="one macOS basic-summary pass")
     parser.add_argument("scope", nargs="*", metavar="PIN")
     args = parser.parse_args()
+    if (args.enable or args.prepare) and not PLATFORM.startswith("linux"):
+        parser.error("Legacy manual unit commands require Linux. Use the approved dashboard setup instead.")
+    if args.tick_basic and PLATFORM != "darwin":
+        parser.error("Basic-summary LaunchAgent checks require macOS.")
     scope = tuple(args.scope)
     if len(scope) != (0 if args.enable else 4):
         parser.error("Use --enable alone or supply origin, sender, project and workspace with --prepare or --tick.")
@@ -228,7 +255,7 @@ def main():
             stage(units("project-monitor-send", HERE / "project_timer.py", scope))
             print("Verified registration. Timer files ready. No systemctl command run.")
         else:
-            tick(scope)
+            tick(scope, basic_only=args.tick_basic)
     except sender.ERRORS:
         parser.exit(1, "Timer operation failed. Check the paired route, Setup enrollment and user units.\n")
 

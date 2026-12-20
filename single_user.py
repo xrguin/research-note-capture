@@ -3,7 +3,10 @@
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
+import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -54,12 +57,49 @@ def _regular(path):
         raise ValueError(f"Missing or linked workspace file {path.name}")
 
 
+FOLDER_BINDING = "local-folder-v1"
+
+
+def project_state(state):
+    return state.name == ".research-notes" and state.parent.name == ".project-monitor"
+
+
+def file_identity(path):
+    """Use filesystem object identity as well as canonical path, including on Windows."""
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Linked or noncanonical project path")
+    info = path.lstat()
+    if (not info.st_ino or stat.S_ISLNK(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise ValueError("Cannot verify project path identity")
+    return [os.path.normcase(str(path)), info.st_dev, info.st_ino]
+
+
+def folder_binding(state):
+    root = state.parent.parent
+    paths = [root, state.parent, state, state / "publisher.sqlite", state / "host.sqlite",
+             state / "lock.sqlite", state / "profile.json"]
+    return hashlib.sha256(json.dumps([file_identity(path) for path in paths]).encode()).hexdigest()
+
+
+def check_folder(pub, *, allow_unbound=False):
+    if not project_state(pub.root):
+        return True
+    current = folder_binding(pub.root)
+    pinned = pub.control(FOLDER_BINDING)
+    if pinned is None and allow_unbound:
+        return False
+    if pinned != current:
+        raise ValueError("Folder identity changed or requires explicit helper update")
+    return True
+
+
 class WorkspaceBusy(sqlite3.OperationalError):
     """Only raised before opening repositories, never after a partial save."""
 
 
 @contextmanager
-def workspace(state, *, initialize=None, lock_timeout=0):
+def workspace(state, *, initialize=None, lock_timeout=0, allow_unbound=False):
     """Open only an explicit, single-writer, locally owned workspace."""
     state = Path(state).absolute()
     if ".." in state.parts or state.resolve() != state:
@@ -97,12 +137,19 @@ def workspace(state, *, initialize=None, lock_timeout=0):
         host = stack.enter_context(closing(WorkspaceHost(publisher, digests, lock)))
         if initialize:
             notes.save(profile, json.dumps({"author": author, "project": project}) + "\n")
+        if project_state(state):
+            if initialize:
+                publisher.set_control(FOLDER_BINDING, folder_binding(state))
+            check_folder(publisher, allow_unbound=allow_unbound)
         yield publisher, host
 
 
 def run(args):
     init = (args.author, args.project) if args.command == "init" else None
-    with workspace(args.state, initialize=init) as (pub, host):
+    state = Path(args.state).absolute()
+    if project_state(state) and Path.cwd() != state.parent.parent:
+        raise ValueError("Run from the exact research project root")
+    with workspace(args.state, initialize=init, allow_unbound=args.command in ("status", "pause")) as (pub, host):
         cmd = args.command
         if cmd == "init" and args.example:
             from labpilot.scenario import draft_path, fixture
