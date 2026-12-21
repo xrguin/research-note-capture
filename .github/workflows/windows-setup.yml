@@ -1,4 +1,4 @@
-name: Windows installer checks
+name: Desktop installer checks
 on:
   push:
     branches:
@@ -62,3 +62,32 @@ jobs:
             Remove-LocalUser -SID $account.SID
             $password.Dispose()
           }
+
+  ubuntu-setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14.10']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify Ubuntu project setup, local control, consent, capture and removal
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          export HOME="$(mktemp -d)"
+          unset XDG_CONFIG_HOME XDG_DATA_HOME
+          python -VV
+          python -I -B test_windows_setup.py -v ProjectSetup
+          python -I -B test_setup_desktop.py -v
+          python -I -B test_dual_capture.py -v
+          python -I -B test_lifecycle_folder.py -v
+          python -I -B test_cli_diagnostics.py -v
+          python -I -B check_loopback.py

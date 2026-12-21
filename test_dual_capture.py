@@ -1,4 +1,4 @@
-"""Exercise the GUI-installed Mac hooks with fictional, current-turn payloads.
+"""Exercise the GUI-installed POSIX hooks with fictional, current-turn payloads.
 
 No native client trust, account, historic conversation reads, or network is
 involved. The command from each installed project hook is run on synthetic stdin.
@@ -28,7 +28,7 @@ CROSS_SESSION = ('<cross-session-message from="local_11111111-2222-4333-8444-555
                  'from-name="Fictional session">\nA research note.\n</cross-session-message>')
 
 
-@unittest.skipUnless(sys.platform == "darwin", "Mac installed-command fixture")
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX installed-command fixture")
 class DualCapture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="pm-dual-capture-")
