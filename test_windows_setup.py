@@ -105,6 +105,33 @@ class NativeWindows(unittest.TestCase):
                 setup.check_windows_owner()
                 self.assertTrue(desktop.check_owner(path,private=True))
 
+    def test_project_in_new_repository(self):
+        import subprocess
+        import threading
+        import gui_actions as gui
+        class ReachedPairing(Exception):
+            pass
+        for label, clients, share in (("Ordinary", "codex", True),
+                                      ("New Study", "claude,codex", True),
+                                      ("Trial", "claude", False)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                home=Path(tmp).resolve()
+                root=home/label
+                root.mkdir()
+                with (patch.dict(os.environ,HOME=str(home),USERPROFILE=str(home)),
+                      patch.object(gui.relay,"request",side_effect=AssertionError("No relay requests")),
+                      patch.object(gui.relay,"connect_project",side_effect=ReachedPairing) as stop):
+                    git,env=desktop.git_command()
+                    subprocess.run([*git,"init","-q","--initial-branch=main","."],cwd=root,env=env,check=True)
+                    self.assertTrue(gui.suggestions(root)["alias"])
+                    with self.assertRaises(ReachedPairing):
+                        gui.perform("setup",root,alias="Fictional",clients=clients,share=share,match=False,
+                                    origin=gui.ORIGIN,pairing=lambda _:None,cancel=threading.Event())
+                    stop.assert_called_once()
+                    self.assertEqual(gui.client_flags(root),clients)
+                    self.assertIn(str(root),gui.local_rows())
+                    self.assertFalse((home/"other-project").exists())
+
     def test_clean_and_retry(self):
         import win32api, win32security as w
         token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)
