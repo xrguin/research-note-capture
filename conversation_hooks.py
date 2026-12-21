@@ -150,7 +150,7 @@ def git_isolation(root, clients, apply, replace):
     """Protect untracked settings with local excludes. Never edit tracked files or the index."""
     def git(*args):
         command, env = git_command()
-        result = subprocess.run([*command, *args], cwd=root, env=env,
+        result = subprocess.run([*command, *args], executable=command[0], cwd=root, env=env,
                                 capture_output=True, timeout=5)
         return result
 

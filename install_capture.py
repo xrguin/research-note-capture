@@ -424,10 +424,11 @@ def install(root, label, apply, *, claude=False):
     extra = claude_rule(root) if claude else None
     slug(label)
     _now()  # Verify the Indianapolis clock before creating anything.
-    git = shutil.which("git", path=os.defpath) or shutil.which("git")
+    from labpilot.localgit import git_executable
+    git = git_executable()
     if not git:
         raise ValueError("Git 2.28 or newer is required.")
-    version = subprocess.check_output([git, "--version"], timeout=10)
+    version = subprocess.check_output([git, "--version"], executable=git, timeout=10)
     match = re.search(rb"git version (\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (2, 28):
         raise ValueError("Git 2.28 or newer is required.")

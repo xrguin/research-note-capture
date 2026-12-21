@@ -45,8 +45,8 @@ def check_owner(path, *, private=False):
 
 def git_command():
     # Keep the calling process's Git settings, hooks and transports out of probes.
-    git = shutil.which("git", path=os.defpath) if os.name != "nt" else None
-    git = git or shutil.which("git")
+    from labpilot.localgit import git_executable
+    git = git_executable()
     if not git or not Path(git).is_absolute():
         raise ValueError("Install Git and reopen the terminal.")
     env = {"PATH": str(Path(git).parent) + os.pathsep + os.defpath, "HOME": os.devnull,

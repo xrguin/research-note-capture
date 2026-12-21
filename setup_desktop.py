@@ -70,7 +70,8 @@ def check_mac_keyring():
 
 
 def check_git(root):
-    git = shutil.which("git", path=os.defpath) or shutil.which("git")
+    from labpilot.localgit import git_executable
+    git = git_executable()
     if not git or not Path(git).is_absolute():
         raise SetupError("Git is missing. Install the approved desktop Git package first.")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}

@@ -40,6 +40,13 @@ class WindowsPermissions(unittest.TestCase):
               patch.object(desktop,"sys",types.SimpleNamespace(version_info=version))):
             return desktop.check_owner(path,private=private)
 
+    def test_offline_audit_requires_explicit_absolute_git(self):
+        from labpilot.localgit import offline_only, git_executable
+        for value in (None, "", "git", "git.exe", sys.executable):
+            with self.assertRaises(RuntimeError):
+                offline_only("subprocess.Popen", (value, "git --version", None, {}))
+        offline_only("subprocess.Popen", (git_executable(), "git --version", None, {}))
+
     def test_current_login_and_cpython_private_directory(self):
         for version in ((3,13,0),(3,14,10)):
             with self.subTest(version=version):

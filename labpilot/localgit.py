@@ -9,11 +9,28 @@ from datetime import date, datetime
 from pathlib import Path
 
 
+def git_executable():
+    """Resolve an absolute Git binary without a Windows working-directory search."""
+    if os.name == "nt":
+        for directory in os.environ.get("PATH", "").split(os.pathsep):
+            base = Path(directory.strip('"'))
+            if not base.is_absolute() or base.drive.startswith("\\"):
+                continue
+            candidate = base / "git.exe"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+    return shutil.which("git", path=os.defpath) or shutil.which("git")
+
+
 def offline_only(event, args):
     """Block accidental network, shell and non-Git process calls in both offline CLIs."""
     if event.startswith("socket.") or event in ("os.system", "os.exec", "os.posix_spawn"):
         raise RuntimeError("Network and shell operations are disabled.")
-    if event == "subprocess.Popen" and Path(args[0]).name.lower() not in ("git", "git.exe"):
+    # Windows reports the explicit executable to the audit event. Do not
+    # infer one by parsing a platform-specific command line.
+    if event == "subprocess.Popen" and (not args or not isinstance(args[0], str)
+            or not Path(args[0]).is_absolute() or Path(args[0]).name.lower() not in ("git", "git.exe")):
         raise RuntimeError("Only isolated local Git operations are allowed.")
 
 
@@ -29,7 +46,7 @@ class LocalRepo:
         self.path = Path(path).absolute()
         if ".." in self.path.parts or self.path.resolve() != self.path:
             raise ValueError("Expected a run folder without symlinks or traversal")
-        self.git = shutil.which("git", path=os.defpath) or shutil.which("git")
+        self.git = git_executable()
         if not self.git:
             raise RuntimeError("The offline test needs an existing Git installation.")
         self._head = None
@@ -81,7 +98,7 @@ class LocalRepo:
             if stamp:
                 env[f"GIT_{role}_DATE"] = stamp
         result = subprocess.run(
-            [self.git, "-c", "core.hooksPath=" + os.devnull, *args], cwd=self.path,
+            [self.git, "-c", "core.hooksPath=" + os.devnull, *args], executable=self.git, cwd=self.path,
             env=env, input=data, capture_output=True, timeout=20, check=True,
         )
         return result.stdout.decode("utf-8")
