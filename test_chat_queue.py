@@ -214,6 +214,33 @@ class Queue(base.DualCapture):
         self.assertRegex(chat["asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
         self.assertEqual(set(chat), {"chat", "client", "asked", "reason", "text"})
 
+    def test_the_local_page_accepts_only_a_listed_chat_after_review(self):
+        import dashboard
+        self.site = {"Question 1": "invalid_upload"}
+        self.chats(1)
+        self.send()
+        session = dashboard.Session(gui, None)
+        row, = session.handle({"action": "list"})["rows"]
+        chat = row["aside"][0]["chat"]
+        good = dict(action="retry_chat", key=row["key"], chat=chat, confirmed=True)
+        for bad in (dict(good, chat=str(chat)), dict(good, chat=True), dict(good, confirmed=False), dict(good, extra=1),
+                    dict(good, key="unknown"), {k: v for k, v in good.items() if k != "chat"}):
+            with self.subTest(bad=bad), self.assertRaises(dashboard.Problem):
+                session.handle(bad)
+        self.assertEqual(len(self.aside()), 1)
+
+        def finish(data):
+            session.handle(data)
+            for _ in range(400):
+                state = session.handle({"action": "status"})
+                if state["state"] != "busy":
+                    return state
+                time.sleep(.02)
+            self.fail("The action did not finish")
+        self.assertIn("next check", finish(good)["message"])
+        self.assertEqual(self.aside(), [])
+        self.assertIn("no longer in the list", finish(dict(good, action="keep_chat"))["error"])
+
     def test_ending_consent_drops_the_list_and_sends_nothing(self):
         self.site = {"Question 1": "invalid_upload"}
         self.chats(1)

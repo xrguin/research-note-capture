@@ -145,6 +145,8 @@ const actions={
   unshare:['Revoke chat access','Block future chat uploads. Previously uploaded chats remain on the website. Summary sharing is managed separately.'],
   stop_sharing:['Stop sharing','Block future sends for this folder. An upload already in progress may finish. Saved data remains. Local recording is managed separately.'],
   resume_sharing:['Resume sharing','Allow the background sender to check this folder again. Pending summaries may require separate review.'],
+  retry_chat:['Retry'],
+  keep_chat:['Keep local','Keep this chat on this computer for good. It is never sent. The recording stays in the local history of this folder.'],
   update:['Update helper','Check and update project helpers and managed instructions in this folder. Reload your project in the AI client afterwards.'],
   forget:['Remove from list','Remove this local selection from the dashboard. Local files and records will remain on disk.']
 };
@@ -201,10 +203,38 @@ function addProject(row) {
   el('buttons').append(button('Change folder',()=>execute({action:'pick'})),button('Cancel',()=>modal.close()),local,
     button('Connect & Start',()=>start(true),'primary'));
 }
-function review(action, row) {
+// Why a chat could not be sent. The other chats of the folder go on.
+const asideReasons={
+  invalid_upload:'The website refused its format.',
+  relay_limit:'It is too long for the website.',
+  markdown_limit:'It is too long for the website.',
+  payload_limit:'It is too long for the website.',
+  upload_conflict:'The website reported a conflict three times.',
+  content_filter:'It holds a private mark, or something that looks like a password or a key.',
+  seal_changed:'Its local record changed after the chat ended.',
+  receipt_conflict:'Its local receipt does not match the record.'
+};
+function setAside(row) {
+  const box=node('div','','asideList');
+  const n=row.aside.length;
+  box.append(node('h4',n===1?'One chat was not sent':n+' chats were not sent'),
+    node('p','The other chats of this folder are sent as usual. Retry a chat, or keep it on this computer.','sub'));
+  for(const chat of row.aside.slice(0,20)) {
+    const line=node('div','','asideChat');
+    const text=node('div','','folder');
+    text.append(node('p',new Date(chat.asked).toLocaleString()+' · '+clientNames[chat.client],'path'),node('p',chat.text),
+      node('p',asideReasons[chat.reason]||'It could not be sent.','sub'));
+    line.append(text,button('Retry',()=>execute({action:'retry_chat',key:row.key,chat:chat.chat,confirmed:true},row.path)),
+      button('Keep local',()=>review('keep_chat',row,{chat:chat.chat})));
+    box.append(line);
+  }
+  if(n>20)box.append(node('p',(n-20)+' more. They appear here as you decide about these.','sub'));
+  return box;
+}
+function review(action, row, extra) {
   const [title, body]=actions[action];
   dialog(title,row.path,action==='share'?'Recording clients · '+clientNames[row.clients]+'\n\n'+body:body);
-  const data={action,key:row.key,confirmed:true};
+  const data={action,key:row.key,confirmed:true,...extra};
   if(action==='share') data.clients=row.clients;
   let clients, match;
   if (action==='start') {
@@ -434,6 +464,7 @@ function card(row) {
     if(row.synced) steps.append(node('p','Sharing is synchronized. Start a fresh chat in this folder. Only eligible new exchanges can be sent.'));
     card.append(steps);
   }
+  if(row.aside?.length) card.append(setAside(row));
   const controls=node('div','','actions');
   function option(action,style='') {controls.append(button(actions[action][0],()=>review(action,row),style));}
   if(row.registered&&(!row.stopped||!row.issue)) option(row.stopped?'resume_sharing':'stop_sharing','danger');

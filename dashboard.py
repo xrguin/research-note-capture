@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "application/javascript")}
 ACTIONS = {"setup","add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
-           "share","unshare","update","forget","remove","uninstall"}
+           "share","unshare","update","forget","remove","uninstall","retry_chat","keep_chat"}
 CLIENTS = ("codex","claude","claude,codex")
 DOCUMENT_GRACE = 4
 IDLE_TIMEOUT = 1800
@@ -363,6 +363,10 @@ class Session:
                         or type(data["share"]) is not bool or type(data["match"]) is not bool):
                     raise Problem("Review chat sharing and repository grouping for this folder.")
                 opts["share"]=data["share"]
+            if op in ("retry_chat","keep_chat"):
+                if set(data)!={"action","key","chat","confirmed"} or type(data["chat"]) is not int:
+                    raise Problem("Choose a chat from the list.")
+                opts["chat"]=data["chat"]
             if op in ("connect","setup"):
                 self.cancel=threading.Event()
                 opts.update(origin="https://project-monitor-inbox.xrhek.workers.dev",match=data.get("match") is True,pairing=self.pairing,cancel=self.cancel)
