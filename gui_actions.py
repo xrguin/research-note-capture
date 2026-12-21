@@ -380,10 +380,11 @@ def set_aside(root, pub):
         found = []
         for row in relay.chats_set_aside(db, hooks.automatic_stamp(pub)):
             turn = db.execute("SELECT client,asked,question FROM turns WHERE seq=?", (row["seq"],)).fetchone()
-            if turn:
-                text = "" if row["reason"] == "content_filter" else " ".join((turn[2] or "").split())
-                found.append(dict(chat=row["seq"], client=turn[0], asked=hooks.instant(turn[1]), reason=row["reason"],
-                                  text=text if len(text) <= 90 else text[:89] + "…"))
+            # A chat whose record is gone can still be kept local, which ends its report on the website.
+            client, asked, question = turn or ("", None, "")
+            text = "" if row["reason"] == "content_filter" else " ".join((question or "").split())
+            found.append(dict(chat=row["seq"], client=client, asked=hooks.instant(asked) if asked else None, reason=row["reason"],
+                              text=text if len(text) <= 90 else text[:89] + "…"))
         return found
 
 

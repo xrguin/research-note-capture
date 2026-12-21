@@ -41,8 +41,13 @@ CODEX_SUGGESTION = "This is an app-generated request for a suggested next user m
 _START = r"(?<![A-Za-z0-9])"
 _SPACES = r"\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 _SPACE, _CLOSE, _MARK = f"[{_SPACES}]", rf"[{_SPACES}\"'`*_]", rf"[{_SPACES}\"'“`*_]"
-_IS = f"{_CLOSE}*(?:[:=：]|是|为){_MARK}*(?!{_MARK})"
-_VALUE, _DIGIT = "[A-Za-z0-9._~+/=:%@!#$^&*?-]", "{0,200}?[0-9]"
+_IS = f"{_CLOSE}*(?:(?:[就改设]?[是为成]{_CLOSE}*)?[:=：]|[就改设]?[是为成]){_MARK}*(?!{_MARK})"
+_VALUE, _DIGIT = "[A-Za-z0-9._~+/=:%@!#$&?-]", "{0,200}?[0-9]"
+_PASSWORD = _START + "(?:password|passphrase|passwd)"
+_BLANK, _NEAR = r"[ \t\u00a0\u3000]", r"[ \t\u00a0\u3000\"'“`*_]"  # on the same line
+_AFTER = r"[ \t\u00a0\u3000\"'“`*]"  # what may follow the English word, so that password_hash stays a name
+_PLAIN = "[A-Za-z0-9._~+%@!#$&?-]"  # without = : / so that a link or an option such as min_length=12 ends early
+_OTHER = rf"[0-9]{{4}}[-.][0-9]|\$[A-Za-z_]|(?:sha|aes|rsa)-?[0-9]|pbkdf2|base64|chacha20|utf8|{_PLAIN}{{0,200}}[(\[]"
 CHAT_RULES = (
     # Marks that a person sets
     r"[\[［【](?:private|私密)[\]］】]|" + _START + r"off the record(?![A-Za-z])",
@@ -52,11 +57,12 @@ CHAT_RULES = (
         _START + r"gh[pousr]_[A-Za-z0-9]{12,}", _START + r"github_pat_[A-Za-z0-9_]{12,}",
         _START + r"sk-(?=[A-Za-z0-9_-]" + _DIGIT + r")[A-Za-z0-9_-]{12,}", _START + r"xox[abeoprs]-[A-Za-z0-9-]{8,}",
         _START + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", _START + r"AIza[A-Za-z0-9_-]{35}",
-        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}",
+        r"(?:(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}|" + _START + r"eyJ[A-Za-z0-9_-]{10,500})\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}",
         _START + f"authorization{_IS}(?:basic|bearer){_SPACE}+[A-Za-z0-9._~+/=-]{{12,}}",
         _START + f"bearer{_SPACE}+(?=[A-Za-z0-9._~+/-]{_DIGIT})[A-Za-z0-9._~+/-]{{12,}}"]),
-    # Passwords
-    _START + f"(?:password|passphrase|passwd){_CLOSE}*[:=：]|(?:密码|口令){_IS}[!-~]{{4,}}",
+    # Passwords after a sign, after 是 or 为, and a value with a digit right behind the word
+    f"{_PASSWORD}(?:{_BLANK}+is)?{_CLOSE}*[:=：]|(?:{_PASSWORD}|密码|口令){_IS}[!-~]{{4,}}"
+    f"|(?:{_START}(?:password|passphrase)(?:{_BLANK}+is)?(?={_AFTER})|密码|口令){_NEAR}*(?!{_NEAR}|{_OTHER})(?={_PLAIN}{_DIGIT}){_PLAIN}{{8,}}",
     # A label with a value that holds a digit
     f"(?:{_START}(?:secret(?:[_ -]?access)?(?:[_ -]?key)?|token|cookie|api[_ -]?key|access[_ -]?token|authorization)|密钥|令牌)"
     f"{_IS}(?:(?:basic|bearer|token){_SPACE}+)?(?={_VALUE}{_DIGIT}){_VALUE}{{10,}}",
@@ -406,16 +412,32 @@ def separate_worktree(root, cwd):
     return bool(home and here) and not here.samefile(home) and shared.samefile(own)
 
 
-def leave_out(db, chat, away):
-    """A chat that began in a separate worktree stays out, wherever its working directory moves."""
+def leave_out(db, chat, away, prompt):
+    """A chat that began in a separate worktree stays out, wherever its working directory moves.
+
+    Only a message marks a chat. A reply can come after Claude moved there with cd.
+    """
     key = "worktree-chat/" + chat
-    if away and not db.execute("SELECT 1 FROM turns WHERE chat=?", (chat,)).fetchone():
+    if away and prompt and not db.execute("SELECT 1 FROM turns WHERE chat=?", (chat,)).fetchone():
         db.execute("INSERT OR IGNORE INTO controls VALUES (?,'')", (key,))
     if not away and configured(db, key) is None:
         return False
     # A question whose reply is given in the worktree stays without it.
     db.execute("UPDATE turns SET answered='' WHERE chat=? AND answered IS NULL", (chat,))
     return True
+
+
+def adopt(db, chat, prompt):
+    """The first event of this version in a chat closes the questions that an earlier client left open.
+
+    Their replies were lost, and an earlier client stored a notice like a private message, without
+    text. A reply that arrives now still answers the latest question, the turn that ran during the update.
+    """
+    key = "chat-v23/" + chat
+    if configured(db, key) is None:
+        rows = db.execute("SELECT seq FROM turns WHERE chat=? AND answered IS NULL ORDER BY seq", (chat,)).fetchall()
+        db.executemany("UPDATE turns SET answered='' WHERE seq=?", rows if prompt else rows[:-1])
+        db.execute("INSERT INTO controls VALUES (?,'')", (key,))
 
 
 def record(db, client, chat, event, epoch, registration, stamp=None):
@@ -449,15 +471,15 @@ def record(db, client, chat, event, epoch, registration, stamp=None):
                 db.execute("INSERT INTO controls VALUES (?,?)", ("auto-start/"+str(row.lastrowid),
                            fingerprint(stamp, client, chat, now, question)))
         return
-    # Rows that an earlier client left open lie before the last reply and stay out.
     waiting = db.execute("SELECT seq,asked,question,epoch FROM turns WHERE chat=? AND answered IS NULL AND seq>"
                          "coalesce((SELECT max(seq) FROM turns WHERE chat=? AND answered>''),0) ORDER BY seq",
                          (chat, chat)).fetchall()
     db.executemany("UPDATE turns SET answered='' WHERE seq=?", [(seq,) for seq, *_ in waiting])
+    # A private message keeps its exchange local, also one from before a pause.
+    private = any(question is None for _, _, question, _ in waiting)
     waiting = [row for row in waiting if row[3] == epoch]
     if not waiting:
         return
-    private = any(question is None for _, _, question, _ in waiting)
     covered = [] if private or not stamp else [
         row for row in waiting if configured(db, "auto-start/"+str(row[0])) == fingerprint(stamp, client, chat, *row[1:3])]
     # Only questions under the current consent join an exchange that can be sent.
@@ -466,8 +488,9 @@ def record(db, client, chat, event, epoch, registration, stamp=None):
     answer = event.get("last_assistant_message")
     reply = clean(answer) if isinstance(answer, str) else None
     question = None if private else merged([row[1:3] for row in joined])
-    # Check the text as it would be sent, not only its parts.
-    if question is None or not (allowed(question) and allowed(reply)):
+    # Check the text as it would be sent, and the messages joined without their time lines,
+    # so that a label in one message and its value in the next count as one credential.
+    if question is None or not (allowed(question) and allowed("\n".join(row[2] for row in joined)) and allowed(reply)):
         db.execute("UPDATE turns SET answered=? WHERE seq=?", (now, seq))
         return
     db.execute("UPDATE turns SET question=?,answered=?,reply=? WHERE seq=?", (question, now, reply, seq))
@@ -524,7 +547,8 @@ def receive(client, expected):
                     if installed(root, client, configured(db, client)):
                         check_folder(pub)
                         require(configured(db, FOLDER_BINDING) == fingerprint(file_identity(root / DB)))
-                        if not leave_out(db, chat, separate_worktree(root, Path(event["cwd"]))):
+                        adopt(db, chat, kind == PROMPT)
+                        if not leave_out(db, chat, separate_worktree(root, Path(event["cwd"])), kind == PROMPT):
                             record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub),
                                    automatic_stamp(pub))
     if kind == STOP:

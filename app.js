@@ -222,7 +222,7 @@ function setAside(row) {
   for(const chat of row.aside.slice(0,20)) {
     const line=node('div','','asideChat');
     const text=node('div','','folder');
-    text.append(node('p',new Date(chat.asked).toLocaleString()+' · '+clientNames[chat.client],'path'),node('p',chat.text||'Its text is not shown here.'),
+    text.append(node('p',chat.asked?new Date(chat.asked).toLocaleString()+' · '+clientNames[chat.client]:'Its local record is gone.','path'),node('p',chat.text||'Its text is not shown here.'),
       node('p',asideReasons[chat.reason]||'It could not be sent.','sub'));
     line.append(text,button('Retry',()=>execute({action:'retry_chat',key:row.key,chat:chat.chat,confirmed:true},row.path)),
       button('Keep local',()=>review('keep_chat',row,{chat:chat.chat})));

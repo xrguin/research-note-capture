@@ -1055,7 +1055,11 @@ class ChatDrain:
             except AgentNotice:
                 retire()  # Only after validation of the original seal.
                 return
-            require(int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) >= self.since)
+            # By this computer's clock the question came before the website confirmed sharing.
+            # The consent does not cover it, and the website would refuse it. It stays local.
+            if int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) < self.since:
+                retire()
+                return
             item = data["item"]
             receipt = pub.control("archive/v1/receipt/"+item)
             if receipt is not None:

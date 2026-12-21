@@ -10,7 +10,7 @@ Finish any pending folder changes first. An idle dashboard can remain open. A re
 
 ### What version 23 changes
 
-Version 23 records every question together with its reply, also when a message is sent while the app works, when an answer was interrupted, or when the working directory moved. A chat that cannot be sent is set aside and listed in Local controls, and the other chats go on. The hook commands keep their exact text, so this update needs no new hook approval by itself. Check the hooks anyway, as the website describes under Upgrade.
+Version 23 records every question together with its reply, also when a message is sent while the app works, when an answer was interrupted, or when the working directory moved within the project. A chat that cannot be sent is set aside and listed in Local controls, and the other chats go on. The hook commands keep their exact text, so this update needs no new hook approval by itself. Check the hooks anyway, as the website describes under Upgrade.
 
 ### Windows background delivery
 

@@ -18,7 +18,7 @@ permissions:
 jobs:
   windows-setup:
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -57,7 +57,7 @@ jobs:
           $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
           & $python -VV
           & $python -I -B test_windows_setup.py -v NativeWindows.test_private_directory_descriptor
-      - name: Verify installation, retry and shortcut under a temporary standard login
+      - name: Verify installation, recording and delivery under a temporary standard login
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -71,9 +71,11 @@ jobs:
             $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
             $out = Join-Path $env:RUNNER_TEMP 'pm-test-output.txt'
             $err = Join-Path $env:RUNNER_TEMP 'pm-test-error.txt'
-            $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList '-I -B test_windows_setup.py -v' -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-            Get-Content -LiteralPath $out,$err
-            if ($proc.ExitCode -ne 0) { throw 'Windows setup test failed.' }
+            foreach ($test in @('test_windows_setup.py', 'test_chat_rules.py', 'test_chat_queue.py')) {
+              $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList "-I -B $test -v" -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+              Get-Content -LiteralPath $out,$err
+              if ($proc.ExitCode -ne 0) { throw "$test failed on Windows." }
+            }
           } finally {
             Remove-LocalUser -SID $account.SID
             $password.Dispose()
@@ -81,7 +83,7 @@ jobs:
 
   ubuntu-setup:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +125,8 @@ jobs:
           python -I -B test_windows_setup.py -v ProjectSetup WindowsPermissions.test_offline_audit_requires_explicit_absolute_git
           python -I -B test_setup_desktop.py -v
           python -I -B test_dual_capture.py -v
+          python -I -B test_chat_rules.py -v
+          python -I -B test_chat_queue.py -v
           python -I -B test_lifecycle_folder.py -v
           python -I -B test_cli_diagnostics.py -v
           python -I -B check_loopback.py

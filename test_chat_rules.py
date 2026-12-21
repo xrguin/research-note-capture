@@ -1,5 +1,6 @@
 """What the hooks record. Every case runs the installed hook commands on fictional input."""
 from pathlib import Path
+import json
 import os
 import shutil
 import sqlite3
@@ -65,6 +66,7 @@ class HumanText(unittest.TestCase):
         value, key = "9f8e7d6c5b4a3f2e", "Fictional" + "0" * 12
         for text in ["[private] a question", "A question [PRIVATE]", "[私密] 问题", "【私密】问题", "off the record, no",
                      "password: hunter2", "**Password**: hunter2", '"password": "hunter2"', "DB_PASSWORD=x", "password：x", "密码是 abcd1234",
+                     "密码是：Abc12345", "密码改为 Abc12345", "密码 `Abc12345`", "WiFi密码 88888888", "The password is Abc12345.",
                      f"token: {value}", f"**Token:** `{value}`", f"The token:\n\n```\n{value}\n```", f'{{"token": "{value}"}}',
                      f"令牌：{value}", f"我的secret: {value}", "secret: P@ssw0rd!2024", f"MY_API_KEY={value}", f"Bearer {value}",
                      "sk" + "-" + key, "我的密钥是sk" + "-" + key, "gh" + "p_" + key, "AK" + "IA" + "0" * 16, "-----BEGIN" + " KEY"]:
@@ -73,13 +75,15 @@ class HumanText(unittest.TestCase):
         for text in ["Do not save the figure yet.", "Never share the run folder.", "Set the token: budget to 8k tokens.", "The token: 8000 limit",
                      "token = tokenizer.decode(ids[0])", "api_key = os.environ['KEY1']", '{"token":"the","id":278,"position":3}',
                      "**Token:** 128,000 per run", "The cookie = none option", "A load bearer beam", "sk-learn-style PCA",
-                     "密码是什么格式？", "令牌数大约是 8000", "请不要保存这张图。", "Authorization: ask the owner."]:
+                     "密码是什么格式？", "令牌数大约是 8000", "请不要保存这张图。", "Authorization: ask the owner.",
+                     "密码 2026-12-21 到期", "The password has 12 characters.", "password VARCHAR2(64)", "--password $DB_PASS1",
+                     "Reset the password https://example.invalid/r1", "公钥密码RSA-2048", "token = 2*n_layer*d^2"]:
             with self.subTest(shared=text):
                 self.assertTrue(hooks.allowed(text))
 
     def test_the_privacy_rule_is_quick_on_odd_text(self):
         import time
-        for text in ("token=" * 16000, "-sk-" * 24000, "-eyJ" * 24000, "token:" + "*" * 98000, "密码是" + " " * 98000):
+        for text in ("token=" * 16000, "-sk-" * 24000, "-eyJ" * 24000, "token:" + "*" * 98000, "密码是" + " " * 98000, "password is " * 8000):
             started = time.monotonic()
             hooks.allowed(text)
             self.assertLess(time.monotonic() - started, 2, text[:12])
@@ -90,7 +94,6 @@ class HumanText(unittest.TestCase):
         self.assertEqual(hooks.clean("Ordinary Text · 中文 — ok\n"), "Ordinary Text · 中文 — ok\n")
 
 
-@unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX installed-command fixture")
 class Recording(base.DualCapture):
     """Shares the fixture of the capture tests, not their cases."""
 
@@ -119,6 +122,75 @@ class Recording(base.DualCapture):
                 # The next turn starts afresh.
                 self.turn(client, 2, "Next question", "Next reply")
                 self.assertEqual(self.answered(client)[1:], [("Next question", "Next reply")])
+
+    def test_a_label_and_its_value_in_two_messages_stay_local(self):
+        for n, (label, value) in enumerate([("Here is the API key:", "9f8e7d6c5b4a3f2e9f8e"), ("密钥：", "9f8e7d6c5b4a3f2e9f8e"),
+                                             ("The token:", "9f8e7d6c5b4a3f2e9f8e")]):
+            with self.subTest(label=label):
+                self.emit("claude", PROMPT, n, label)
+                self.emit("claude", PROMPT, n, value)
+                self.emit("claude", STOP, n, "Thanks.")
+        self.assertEqual(self.answered(), [])
+
+    def test_a_private_message_from_before_a_pause_still_counts(self):
+        self.emit("claude", PROMPT, 1, "[private] Draft the letter about the grant")
+        base.gui.perform("pause", self.root)
+        base.gui.perform("resume", self.root)
+        self.emit("claude", PROMPT, 1, "Keep it under 200 words")
+        self.emit("claude", STOP, 1, "Here is the letter about the grant.")
+        self.assertEqual(self.answered(), [])
+        self.turn("claude", 2, "Ordinary question", "Ordinary reply")
+        self.assertEqual(self.answered(), [("Ordinary question", "Ordinary reply")])
+
+    def test_the_same_event_twice_is_recorded_once(self):
+        self.emit("claude", PROMPT, 1, "Same question")
+        self.emit("claude", PROMPT, 1, "Same question")
+        self.emit("claude", STOP, 1, "Reply")
+        self.emit("claude", STOP, 1, "Reply")
+        self.assertEqual(self.pairs(), [("Same question", "Reply")])
+
+    def test_a_joined_exchange_keeps_the_time_of_its_first_question(self):
+        self.emit("claude", PROMPT, 1, "First")
+        self.emit("claude", PROMPT, 1, "Second")
+        self.emit("claude", STOP, 1, "Reply")
+        with hooks.store(self.root) as db:
+            rows = db.execute("SELECT seq,asked,reply FROM turns ORDER BY seq").fetchall()
+        self.assertEqual([reply for _, _, reply in rows], ["Reply", None])
+        self.assertLessEqual(rows[0][1], rows[1][1])
+
+    def test_the_application_folder_is_never_a_project(self):
+        import io
+        from unittest.mock import patch
+        here = Path(hooks.__file__).resolve().parent
+        event = json.dumps({"hook_event_name": PROMPT, "cwd": str(here), "prompt": "x", "session_id": "s"}).encode()
+        for root in (here, here.parent, here / "labpilot"):
+            # Nothing after this check may run. A later check would hide a missing one.
+            with self.subTest(root=root.name), patch.object(hooks, "project_root", return_value=root), \
+                    patch.object(hooks, "project", side_effect=RuntimeError("past the check")), \
+                    patch.object(hooks.sys, "stdin", io.TextIOWrapper(io.BytesIO(event))), self.assertRaises(ValueError):
+                hooks.receive("claude", "0" * 64)
+
+    def test_questions_an_earlier_client_left_open_close_at_the_first_event(self):
+        chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
+
+        def earlier(*questions):
+            with hooks.store(self.root) as db, db:
+                epoch = db.execute("SELECT value FROM controls WHERE key='pause-epoch'").fetchone()
+                epoch = epoch[0] if epoch else None
+                db.execute("DELETE FROM controls WHERE key=?", ("chat-v23/" + chat,))
+                for question in questions:
+                    db.execute("INSERT INTO turns(client,chat,asked,question,epoch) VALUES ('claude',?,?,?,"
+                               "(SELECT value FROM controls WHERE key='pause-epoch'))",
+                               (chat, "2026-12-20T00:00:00+00:00", question))
+        # Replies that the earlier client lost, and a notice it stored without text, then a new turn.
+        self.turn("claude", 1, "Recorded before", "Recorded reply")
+        earlier("Lost reply one", None, "Lost reply two")
+        self.turn("claude", 2, "Asked after the update", "New reply")
+        self.assertEqual(self.answered()[1:], [("Asked after the update", "New reply")])
+        # A question that was running during the update keeps its reply.
+        earlier("Lost reply three", "Running during the update")
+        self.emit("claude", STOP, 3, "Reply after the update")
+        self.assertEqual(self.answered()[2:], [("Running during the update", "Reply after the update")])
 
     def test_an_interrupted_question_joins_the_next_reply(self):
         for client in ("claude", "codex"):
@@ -175,11 +247,14 @@ class Recording(base.DualCapture):
     def test_the_project_comes_from_the_hook_not_the_working_directory(self):
         inside = dict(cwd=str(self.nested), execute_in=self.nested)
         # Claude Code reports the session folder. Its working directory moves, even to another project.
-        for n, (session, cwd) in enumerate([(self.root, self.nested), (self.root, self.other), (self.nested, self.nested)], 1):
+        cases = [(self.root, self.nested), (self.root, self.other), (self.nested, self.nested)]
+        if os.name == "nt":  # the same folder as Git Bash writes it
+            cases.append(("/" + self.root.drive[0].lower() + self.root.as_posix()[2:], self.nested))
+        for n, (session, cwd) in enumerate(cases, 1):
             os.environ["CLAUDE_PROJECT_DIR"] = str(session)
             self.addCleanup(os.environ.pop, "CLAUDE_PROJECT_DIR", None)
             self.turn("claude", n, f"Question {n}", f"Reply {n}", cwd=str(cwd), execute_in=cwd)
-        self.assertEqual(self.answered("claude"), [(f"Question {n}", f"Reply {n}") for n in (1, 2, 3)])
+        self.assertEqual(self.answered("claude"), [(f"Question {n}", f"Reply {n}") for n in range(1, len(cases) + 1)])
         # Codex reports the session folder as its working directory and ignores the variable of Claude Code.
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.other)
         self.turn("codex", 1, "Codex in a subfolder", "Reply", **inside)
@@ -230,6 +305,17 @@ class Recording(base.DualCapture):
         turn("fictional-project-chat", "Question 3", "Reply 3", self.other, self.other)
         self.assertEqual(self.answered()[-1], ("Question 3", "Reply 3"))
 
+    def test_a_reply_given_in_a_worktree_does_not_mark_the_chat(self):
+        worktree = self.root / ".claude" / "worktrees" / "one"
+        self.git(self.root, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Fictional")
+        self.git(self.root, "worktree", "add", "-q", "--detach", str(worktree))
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
+        self.addCleanup(os.environ.pop, "CLAUDE_PROJECT_DIR", None)
+        # The first message was not recorded, for example during a pause. The reply comes after a cd.
+        self.emit("claude", STOP, 1, "Tests ran in the worktree", cwd=str(worktree))
+        self.turn("claude", 2, "Back in the project", "Recorded")
+        self.assertEqual(self.answered(), [("Back in the project", "Recorded")])
+
     def test_questions_left_open_by_the_earlier_client_do_not_join_much_later(self):
         # The earlier client left a first message open and answered only the second.
         self.turn("claude", 1, "Answered before the update", "Old reply")
@@ -248,4 +334,4 @@ for name in [n for n in dir(base.DualCapture) if n.startswith("test_")]:
         setattr(Recording, name, None)
 
 if __name__ == "__main__":
-    unittest.main()
+    base.main()

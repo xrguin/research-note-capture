@@ -1,4 +1,4 @@
-"""Exercise the GUI-installed POSIX hooks with fictional, current-turn payloads.
+"""Exercise the GUI-installed hooks with fictional, current-turn payloads.
 
 No native client trust, account, historic conversation reads, or network is
 involved. The command from each installed project hook is run on synthetic stdin.
@@ -28,7 +28,27 @@ CROSS_SESSION = ('<cross-session-message from="local_11111111-2222-4333-8444-555
                  'from-name="Fictional session">\nA research note.\n</cross-session-message>')
 
 
-@unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX installed-command fixture")
+def runs_here():
+    """On Windows the hook commands need a standard login. With an elevated one, Administrators own new files."""
+    if sys.platform != "win32":
+        return True
+    import setup_desktop
+    try:
+        setup_desktop.check_windows_owner()
+        return True
+    except setup_desktop.SetupError:
+        return False
+
+
+def main():
+    if sys.platform == "win32":
+        # A test login inherits the temporary folder of the runner. Use its own.
+        from win32com.shell import shell, shellcon
+        tempfile.tempdir = shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, 0, 0)
+    unittest.main()
+
+
+@unittest.skipUnless(runs_here(), "Needs a standard Windows login")
 class DualCapture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="pm-dual-capture-")
@@ -434,4 +454,4 @@ class DualCapture(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

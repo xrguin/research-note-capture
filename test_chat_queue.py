@@ -14,7 +14,6 @@ import relay_sender as relay
 import test_dual_capture as base
 
 
-@unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX installed-command fixture")
 class Queue(base.DualCapture):
     """Shares the fixture of the capture tests, not their cases."""
 
@@ -133,6 +132,32 @@ class Queue(base.DualCapture):
         self.send()
         self.assertEqual([reason for _, reason in self.aside()], ["upload_conflict"])
         self.assertEqual(self.states[-1], ("blocked", "upload_conflict", 0))
+
+    def test_retry_counts_conflicts_from_the_start(self):
+        self.site = {"Question 1": "upload_conflict"}
+        self.chats(1)
+        for _ in range(3):
+            self.send()
+        (chat, reason), = self.aside()
+        gui.perform("retry_chat", self.root, chat=chat)
+        self.send()
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(self.states[-1], ("delayed", "upload_conflict", 1))
+
+    def test_a_sealed_chat_whose_record_is_gone_can_be_kept_local(self):
+        seq = self.seal_as_before("Recorded and sealed")
+        self.chats(1)
+        with hooks.store(self.root) as db, db:
+            db.execute("DELETE FROM turns WHERE seq=?", (seq,))
+        self.assertEqual(self.send(), ["Question 1"])
+        self.assertEqual(self.aside(), [(seq, "seal_changed")])
+        self.assertEqual(self.states[-1], ("blocked", "seal_aside", 0))
+        folder, = gui.list_folders()
+        self.assertEqual([(c["chat"], c["asked"], c["text"]) for c in folder["aside"]], [(seq, None, "")])
+        gui.perform("keep_chat", self.root, chat=seq)
+        self.send()
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
 
     def test_a_conflict_that_goes_away_is_delivered(self):
         self.site = {"Question 1": "upload_conflict"}
@@ -275,6 +300,17 @@ class Queue(base.DualCapture):
         self.emit("claude", base.hooks.STOP, 2, "Reply under the present consent")
         self.assertEqual(self.send(), ["Asked under the present consent"])
 
+    def test_a_website_clock_ahead_of_this_computer_holds_nothing_back(self):
+        self.since = int(datetime.now(timezone.utc).timestamp() * 1000) + 1500
+        with patch.object(relay, "auto_policy", return_value=self.since):
+            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
+        self.chats(1)  # before the moment of the website, by this computer's clock
+        time.sleep(1.6)
+        self.chats(2, 3)
+        self.assertEqual(self.send(), ["Question 2", "Question 3"])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+        self.assertEqual(self.aside(), [])
+
     def test_ending_consent_drops_the_list_and_sends_nothing(self):
         self.site = {"Question 1": "invalid_upload"}
         self.chats(1)
@@ -294,4 +330,4 @@ for name in [n for n in dir(base.DualCapture) if n.startswith("test_")]:
         setattr(Queue, name, None)
 
 if __name__ == "__main__":
-    unittest.main()
+    base.main()
