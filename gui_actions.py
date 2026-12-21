@@ -372,13 +372,16 @@ def list_folders():
 
 
 def set_aside(root, pub):
-    """Chats that could not be sent, with enough of the question to recognize each one."""
+    """Chats that could not be sent, with enough of the question to recognize each one.
+
+    Text that the privacy filter keeps local is not repeated, because it can hold a password.
+    """
     with hooks.store(root) as db:
         found = []
         for row in relay.chats_set_aside(db, hooks.automatic_stamp(pub)):
             turn = db.execute("SELECT client,asked,question FROM turns WHERE seq=?", (row["seq"],)).fetchone()
             if turn:
-                text = " ".join((turn[2] or "").split())
+                text = "" if row["reason"] == "content_filter" else " ".join((turn[2] or "").split())
                 found.append(dict(chat=row["seq"], client=turn[0], asked=hooks.instant(turn[1]), reason=row["reason"],
                                   text=text if len(text) <= 90 else text[:89] + "…"))
         return found

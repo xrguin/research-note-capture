@@ -227,6 +227,14 @@ class Queue(base.DualCapture):
         self.assertRegex(chat["asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
         self.assertEqual(set(chat), {"chat", "client", "asked", "reason", "text"})
 
+    def test_the_local_dashboard_does_not_repeat_text_that_the_filter_keeps(self):
+        self.seal_as_before("DB_PASSWORD=fictional1")
+        self.send()
+        folder, = gui.list_folders()
+        chat, = folder["aside"]
+        self.assertEqual((chat["reason"], chat["text"]), ("content_filter", ""))
+        self.assertNotIn("fictional1", str(folder))
+
     def test_the_local_page_accepts_only_a_listed_chat_after_review(self):
         import dashboard
         self.site = {"Question 1": "invalid_upload"}
