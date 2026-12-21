@@ -35,17 +35,34 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner required.' }
           $taskName = 'PMCycleTest-' + [guid]::NewGuid().ToString('N')
-          $receipts = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $taskName)).FullName
           $pythonw = Join-Path $env:RUNNER_TEMP '.project-monitor-cycle-env\Scripts\pythonw.exe'
           $script = Join-Path $env:GITHUB_WORKSPACE 'test_windows_silent.py'
-          $arguments = '-I -B "{0}" --cycle "{1}"' -f $script, $receipts
-          $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $env:GITHUB_WORKSPACE
-          $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Minutes 6)
-          $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
           $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
           if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) { throw 'Generated task already exists.' }
           $registered = $false
+          # Match the installer matrix. The hosted administrator is not the
+          # standard owner required by the client's private directory checks.
+          $name = 'PMCycle' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+          $password = ConvertTo-SecureString ('Aa9!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $account = New-LocalUser -Name $name -Password $password -Description 'Disposable scheduler test'
           try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+            $login = "$env:COMPUTERNAME\$name"
+            $credential = [pscredential]::new($login, $password)
+            $python = Join-Path $env:RUNNER_TEMP '.project-monitor-cycle-env\Scripts\python.exe'
+            $out = Join-Path $env:RUNNER_TEMP 'cycle-check.txt'
+            $err = Join-Path $env:RUNNER_TEMP 'cycle-error.txt'
+            $check = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList '-I -B test_windows_silent.py -v' -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            Get-Content -LiteralPath $out,$err
+            if ($check.ExitCode -ne 0) { throw 'Standard user preflight failed.' }
+            $profileDir = (Get-CimInstance Win32_UserProfile -Filter ("SID='{0}'" -f $account.SID.Value)).LocalPath
+            if (-not $profileDir) { throw 'Missing disposable profile.' }
+            $receipts = (New-Item -ItemType Directory -Path (Join-Path $profileDir $taskName)).FullName
+            $arguments = '-I -B "{0}" --cycle "{1}"' -f $script, $receipts
+            $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $env:GITHUB_WORKSPACE
+            $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Minutes 6)
+            # Use an offline batch logon only on the hosted disposable VM.
+            $principal = New-ScheduledTaskPrincipal -UserId $login -LogonType S4U -RunLevel Limited
             Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
             $registered = $true
             $deadline = (Get-Date).AddMinutes(8)
@@ -54,10 +71,13 @@ jobs:
               $files = @(Get-ChildItem -LiteralPath $receipts -Filter '*.json' -File)
               $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
               $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\'
+              if ($task.State -eq 'Ready' -and $info.LastRunTime.Year -gt 2000 -and $info.LastTaskResult -ne 0) {
+                throw ('Scheduled task failed with 0x{0:X8}.' -f $info.LastTaskResult)
+              }
               if ($files.Count -gt 2) { throw 'Unexpected additional cycle.' }
             } until (($files.Count -eq 2 -and $task.State -eq 'Ready') -or (Get-Date) -ge $deadline)
             if ($files.Count -ne 2 -or $task.State -ne 'Ready') {
-              throw ('Expected two natural triggers. Observed {0} receipts, state {1}, last result 0x{2:X8}. The hosted runner must have a usable interactive user token.' -f $files.Count, $task.State, $info.LastTaskResult)
+              throw ('Expected two natural triggers. Observed {0} receipts, state {1}, last result 0x{2:X8}.' -f $files.Count, $task.State, $info.LastTaskResult)
             }
             if ($info.LastTaskResult -ne 0) { throw ('Last scheduled task failed with 0x{0:X8}.' -f $info.LastTaskResult) }
             $runs = @($files | ForEach-Object {
@@ -71,5 +91,10 @@ jobs:
             if ($gap -lt 240 -or $gap -gt 360) { throw ('Cycle start times were {0} seconds apart.' -f $gap) }
             $runs | ConvertTo-Json -Compress
           } finally {
-            if ($registered) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
+            try {
+              if ($registered) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
+            } finally {
+              Remove-LocalUser -SID $account.SID
+              $password.Dispose()
+            }
           }
