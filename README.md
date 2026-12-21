@@ -1,8 +1,10 @@
 # Project Monitor · Local dashboard test branch
 
-Use **Setup → Copy setup prompt** on your Project Monitor website. Paste the prompt once into your local coding agent, then follow the [source setup guide](SOURCE_SETUP.md). This branch runs from source. It needs approved Git, Python and native desktop services. Stop if your organization does not permit any required step.
+Use **Setup → Copy setup prompt** on your Project Monitor website. Paste the prompt once into your local coding agent, then follow the [source setup guide](SOURCE_SETUP.md). This branch runs from source. It needs approved Google Chrome, Git, Python and native desktop services. Stop if your organization does not permit any required step.
 
-Open **Project Monitor** from the desktop launcher. It opens a private loopback page that expires after 30 minutes of inactivity. Do not share the launch URL. Installing the launcher does not select a project or enable uploads.
+Open **Project Monitor** from the desktop launcher. It opens a new Chrome window with a private loopback page that expires after 30 minutes of inactivity. Do not share the launch URL. Installing the launcher does not select a project or enable uploads.
+
+For an update, use the same setup prompt. Quit any open dashboard with **Quit dashboard** first. The installer detects verified earlier releases, keeps their registered folders, sharing choices and pairing, and stops on conflicting files. Do not uninstall first. If you already uninstalled, use the same prompt to reinstall, then select each folder you want to reconnect. A copied dashboard address has no authority to select folders. Launch Project Monitor again if needed.
 
 1. **Add Project** opens a local picker. Choose the exact Git root. Review the suggested ID and apps (Codex, Claude Code or both). Local capture installs project instructions and hooks. It stores plain text in the folder, which cloud storage may sync. Use **Keep local** for local recording only.
 2. **Connect & Start** enables background milestone delivery. Administrators can enable detailed summaries containing questions and ideas. Optional GitHub grouping uses a repository hash and keeps each copy's permissions separate. Approve the first pairing for this computer login on the signed-in website under **Setup → Pair computer** within 15 minutes. Never paste a pairing code into a chat.
@@ -15,7 +17,7 @@ The dashboard serves local assets only. Folder operations require the per-launch
 
 Claude Code prompts consisting entirely of machine-generated cross-session message envelopes are excluded from recording and delivery. Questions that include these envelopes alongside human text, and final replies that quote them, remain subject to the usual content filters and sharing consent. Previously sealed machine prompts are skipped during automatic delivery after their seal is verified. The sender also retires a matching manual chat approval when it verifies the original recording. An earlier attachment approval stays pending for your review. With the project as your working directory, use your approved Python interpreter and the absolute path to the separate client checkout’s `install_capture.py` with `--attach-to-chat status`. Use `--attach-to-chat cancel` only if you want to cancel that approval.
 
-This is a test branch. Native Windows and Ubuntu integration require verification on those systems. Do not replace a checkout or interpreter used by installed hooks or a running sender.
+This is a test branch. Native Windows and Ubuntu integration require verification on those systems. Keep the original interpreter and previous source directories available. Use the verified installer to update the managed runtime.
 
 ## Remove one project or uninstall
 

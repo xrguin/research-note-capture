@@ -1,13 +1,24 @@
 'use strict';
 const el = id => document.getElementById(id);
 const modal = el('modal');
-let token = location.hash.slice(1);
+let launchCode = location.hash.slice(1);
 history.replaceState(null, '', '/');
-try {
-  if (token) sessionStorage.setItem('launch', token);
-  else token=sessionStorage.getItem('launch');
-} catch { /* Storage disabled. Keep the launch token in this page only. */ }
-const expired = 'Reopen Project Monitor from its shortcut to start a new session.';
+let token = '';
+const expired = 'This tab has no active session. Open Project Monitor from its shortcut and use the Chrome window it opens. A copied address cannot open local controls.';
+async function activate() {
+  if (launchCode) {
+    const code=launchCode;
+    launchCode='';
+    const response=await fetch('/activate',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
+      headers:{'Content-Type':'application/json','X-Project-Monitor':code}});
+    if (!response.ok) throw Error(expired);
+    token=(await response.json()).access;
+    try { sessionStorage.setItem('launch', token); } catch { /* Keep access in this tab only. */ }
+  } else {
+    try { token=sessionStorage.getItem('launch'); } catch { /* A new launch is needed. */ }
+  }
+  if(!token)throw Error(expired);
+}
 let busy = false;
 let reviewToken, currentRows=[];
 let expanded = '';
@@ -50,7 +61,8 @@ async function api(payload) {
   try {
     r=await fetch('/control',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
       headers:{'Content-Type':'application/json','X-Project-Monitor':token},body:JSON.stringify(payload)});
-  } catch { throw Error(expired); }
+  } catch { throw Error("Cannot reach the local dashboard. Reopen Project Monitor from its shortcut."); }
+  if (r.status===403) throw Error("This request was rejected. Reopen Project Monitor from its shortcut in Chrome.");
   const data=await r.json();
   if (data.error && !(payload.action==='status' && data.state==='done')) throw Error(data.error);
   if (!r.ok) throw Error(expired);
@@ -340,4 +352,10 @@ el('exit').onclick=async()=>{
     document.body.replaceChildren(node('main','Dashboard closed. Your recording and sharing choices remain in effect. You can close this tab.','container'));
   } catch(e) {banner(e.message,true);}
 };
-refresh();
+lock(true);
+activate().then(()=>refresh()).catch(()=>{
+  el('folders').replaceChildren();
+  banner(expired,true);
+  busy=false;
+  el('refresh').disabled=false;
+});

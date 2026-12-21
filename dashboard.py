@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -46,6 +45,10 @@ class Session:
         self.api=actions
         self.choose=choose
         self.secret=secrets.token_urlsafe(32)
+        # Chrome may keep its initial command line. Never put a reusable
+        # dashboard credential there. Redeem the launch code once, promptly.
+        self.launch_code=secrets.token_urlsafe(32)
+        self.launch_until=time.monotonic()+120
         self.lock=threading.RLock()
         self.cancel=threading.Event()
         self.rows={}
@@ -218,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type",mime+"; charset=utf-8")
         self.send_header("Cache-Control","no-store")
-        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Referrer-Policy","same-origin")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Cross-Origin-Opener-Policy","same-origin")
         self.send_header("Cross-Origin-Resource-Policy","same-origin")
@@ -240,9 +243,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         session=self.server.session
-        if (not self.valid_host() or self.path!="/control" or self.headers.get_all("Origin")!=[self.server.site]
-            or self.headers.get("Content-Type")!="application/json" or self.headers.get("Transfer-Encoding")
-            or not hmac.compare_digest(self.headers.get("X-Project-Monitor","").encode(),session.secret.encode())):
+        key=self.headers.get("X-Project-Monitor","").encode()
+        if (not self.valid_host() or self.path not in ("/control","/activate")
+            or self.headers.get_all("Origin")!=[self.server.site]
+            or self.headers.get_all("Content-Type")!=["application/json"]
+            or self.headers.get_all("Transfer-Encoding") or len(self.headers.get_all("X-Project-Monitor",[]))!=1):
+            return self.send(403,{})
+        if self.path=="/activate":
+            with session.lock:
+                if (self.headers.get_all("Content-Length")!=["0"] or not session.launch_code
+                    or time.monotonic()>=session.launch_until or session.closing or session.removed
+                    or not hmac.compare_digest(key,session.launch_code.encode())):
+                    return self.send(403,{})
+                session.launch_code=None
+            return self.send(200,{"access":session.secret})
+        if not hmac.compare_digest(key,session.secret.encode()):
             return self.send(403,{})
         try:
             n=int(self.headers.get("Content-Length","0"))
@@ -274,9 +289,11 @@ def create_server(api, choose=select_folder):
 def serve(server,opener):
     session=server.session
     with server:
-        opener(server.site+"/#"+session.secret)
+        opener(server.site+"/#"+session.launch_code)
         while not session.quit:
             server.handle_request()
+            if session.launch_code and time.monotonic()>=session.launch_until:
+                break
             if time.monotonic()-session.last>1800 and not (session.task and session.task["state"]=="busy"):
                 break
         session.cancel.set()
@@ -287,11 +304,23 @@ if __name__=="__main__":
         picker()
     else:
         try:
-            import gui_actions
-            def open_tab(url):
-                if not webbrowser.open_new_tab(url):
-                    raise RuntimeError("Browser unavailable")
-            serve(create_server(gui_actions),open_tab)
-        except Exception:
+            import chrome_launch
+            import setup_desktop
+            system=setup_desktop.native_platform()
+            # Windows will not remove an application directory held as a
+            # working directory. Use a stable location for idle dashboards.
+            os.chdir(Path.home())
+            if system=="mac" and not sys.argv[1:]:
+                # Allow another Finder double click even while a previous
+                # browser window is open or has been closed without Quit.
+                subprocess.Popen([sys.executable,"-I","-B",str(HERE/"dashboard.py"),"--serve"],
+                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    close_fds=True,start_new_session=True)
+            else:
+                import gui_actions
+                serve(create_server(gui_actions),lambda url: chrome_launch.open_chrome(url,system))
+        except Exception as error:
             from tkinter import messagebox
-            messagebox.showerror("Project Monitor", "Could not start the dashboard. Check the desktop installation and your default browser, then reopen the shortcut.")
+            detail=str(error) if "chrome_launch" in globals() and isinstance(error,chrome_launch.ChromeLaunchError) else (
+                "Could not start the local dashboard. Run the verified Setup prompt to check this installation.")
+            messagebox.showerror("Project Monitor", detail)

@@ -19,10 +19,10 @@ from zoneinfo import ZoneInfo
 
 TITLE = "Project Monitor"
 REQUIRED_FILES = ("dashboard.py", "index.html", "style.css", "app.js",
-                  "gui_actions.py", "install_capture.py", "desktop_support.py")
+                  "gui_actions.py", "install_capture.py", "desktop_support.py", "chrome_launch.py")
 
 
-class SetupError(Exception):
+class SetupError(ValueError):
     pass
 
 
@@ -117,7 +117,11 @@ def prerequisites(root, python, system):
     minimum = (3, 13) if system == "windows" else (3, 11)
     if sys.version_info < minimum:
         local.append(f"Use native Python {minimum[0]}.{minimum[1]} or newer.")
+    from chrome_launch import chrome_executable
+    import desktop_support
     checks = [
+        (local, lambda: chrome_executable(system),
+         "Google Chrome stable was not found in a standard location. Ask before installing approved software."),
         (local, check_tk, "Tk unavailable. Use approved Python with Tk (Ubuntu package python3-tk)."),
         (local, lambda: ZoneInfo("America/Indiana/Indianapolis"),
          "Time zone data unavailable. Use approved Python with time zone data (Windows dependency tzdata)."),
@@ -128,6 +132,8 @@ def prerequisites(root, python, system):
             (local, lambda: import_modules("win32api", "win32security", "pythoncom",
                                            "win32com.client", "win32com.shell.shell"),
              "pywin32 unavailable. Ask for approval to prepare the project's desktop Python dependencies."),
+            (local, lambda: desktop_support.hook_command([str(python),str(Path.home()/".project-monitor-gui"/"runtime"/"conversation_hooks.py")],True),
+             "Windows recording needs a supported Python and home path without shell metacharacters."),
             (local, lambda: check_windows_launcher(python),
              "pythonw.exe is missing. Use the native complete Windows Python installation."),
             (delivery, check_windows_keyring,
@@ -143,7 +149,9 @@ def prerequisites(root, python, system):
         checks.extend([
             (delivery, check_secret_service,
              "Secret Service Python bindings unavailable. Ask for approved Ubuntu packages python3-gi and gir1.2-secret-1; delivery also needs an unlocked login keyring."),
-            (delivery, check_systemd,
+            (local, check_ubuntu_paths,
+             "Use the default Ubuntu configuration folder and an applications path without symlinks."),
+            (local, check_systemd,
              "The systemd user timer service is unavailable. Automatic delivery needs an active desktop user session."),
         ])
     for problems, probe, message in checks:
@@ -201,7 +209,7 @@ def ensure_file(path, data, mode=0o600):
     write_exclusive(path, data, mode)
 
 
-def mac_launcher(root, python, desktop):
+def mac_launcher(root, python, desktop, *, verify_only=False):
     app = desktop / (TITLE + ".app")
     files = {
         "Contents/Info.plist": (plistlib.dumps({
@@ -226,6 +234,8 @@ def mac_launcher(root, python, desktop):
                            for name, (content, mode) in files.items())):
             raise SetupError(f"Existing application conflicts: {app}. Keep it or move it manually.")
         return app
+    if verify_only:
+        raise SetupError("The Mac shortcut disappeared during verification.")
     app.mkdir(mode=0o700)
     created_dirs = [app]
     created_files = []
@@ -262,7 +272,18 @@ def desktop_exec(args):
     return desktop_value(" ".join(quoted))
 
 
-def ubuntu_launcher(root, python, applications):
+def check_ubuntu_paths():
+    import project_timer
+    project_timer.unit_folder()
+    configured = Path(os.environ.get("XDG_DATA_HOME", ""))
+    base = configured if configured.is_absolute() else Path.home()/".local/share"
+    if (base/"applications").resolve() != base/"applications":
+        raise SetupError("The Ubuntu applications path is redirected.")
+
+
+def ubuntu_launcher(root, python, applications, *, verify_only=False):
+    if applications.resolve() != applications:
+        raise SetupError("The Ubuntu applications path is redirected.")
     path = applications / "org.projectmonitor.desktop"
     content = (
         "[Desktop Entry]\nType=Application\nName=Project Monitor\n"
@@ -271,6 +292,10 @@ def ubuntu_launcher(root, python, applications):
         "Path=" + desktop_value(str(root)) + "\n"
         "Terminal=false\nCategories=Utility;\n"
     ).encode()
+    if verify_only:
+        if not ordinary_path(path) or path.read_bytes()!=content:
+            raise SetupError("The Ubuntu launcher changed during verification.")
+        return path
     applications.mkdir(mode=0o700, parents=True, exist_ok=True)
     ensure_file(path, content)
     return path
@@ -281,7 +306,7 @@ def windows_desktop():
     return Path(shell.SHGetFolderPath(0, shellcon.CSIDL_DESKTOPDIRECTORY, 0, 0))
 
 
-def windows_launcher(root, python, desktop):
+def windows_launcher(root, python, desktop, *, verify_only=False):
     import win32com.client
     path = desktop / (TITLE + ".lnk")
     target = str(python.with_name("pythonw.exe"))
@@ -302,6 +327,8 @@ def windows_launcher(root, python, desktop):
         if not ordinary_path(path) or not same(properties(shell.CreateShortcut(str(path)))):
             raise SetupError(f"Existing shortcut conflicts: {path}. Keep it or move it manually.")
         return path
+    if verify_only:
+        raise SetupError("The Windows shortcut disappeared during verification.")
     with tempfile.TemporaryDirectory(prefix=".project-monitor-", dir=desktop) as temporary:
         pending = Path(temporary) / path.name
         shortcut = shell.CreateShortcut(str(pending))
@@ -314,14 +341,14 @@ def windows_launcher(root, python, desktop):
     return path
 
 
-def install_launcher(root, python, system, home):
+def install_launcher(root, python, system, home, *, verify_only=False):
     if system == "mac":
-        return mac_launcher(root, python, home / "Desktop")
+        return mac_launcher(root, python, home / "Desktop", verify_only=verify_only)
     if system == "windows":
-        return windows_launcher(root, python, windows_desktop())
+        return windows_launcher(root, python, windows_desktop(), verify_only=verify_only)
     configured = Path(os.environ.get("XDG_DATA_HOME", ""))
     data = configured if configured.is_absolute() else home / ".local/share"
-    return ubuntu_launcher(root, python, data / "applications")
+    return ubuntu_launcher(root, python, data / "applications", verify_only=verify_only)
 
 
 def main(argv=None):
@@ -354,9 +381,13 @@ def main(argv=None):
         if local or args.check and delivery:
             return 1
         if args.check:
-            print("Local dashboard and delivery prerequisites are ready.")
+            status,_,_=lifecycle_install.inspect_install(root,python)
+            print("Installation:",status)
+            print("Chrome dashboard and delivery prerequisites are ready.")
             print("Credential access and pairing will be checked when you explicitly connect.")
             return 0
+        if delivery and (lifecycle_install.location()/"installed.json").is_file():
+            raise SetupError("Resolve the reported prerequisites before updating an installed client.")
         root = lifecycle_install.install(root, python)
         launcher = install_launcher(root, python, system, Path.home())
         print(f"Launcher ready: {launcher}")

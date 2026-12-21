@@ -19,10 +19,25 @@ with tempfile.TemporaryDirectory() as home:
     server=dashboard.create_server(gui_actions,lambda:project)
     t=threading.Thread(target=dashboard.serve,args=(server,lambda url:None),daemon=True)
     t.start()
+    def activate(code,expected,origin=None):
+        c=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=10)
+        c.request('POST','/activate',b'',{'Origin':origin or server.site,'X-Project-Monitor':code,
+                                          'Content-Type':'application/json'})
+        r=c.getresponse()
+        assert r.status==expected,r.status
+        assert r.getheader('Referrer-Policy')=='same-origin'
+        return json.loads(r.read())
+    code=server.session.launch_code
+    activate(code,403,"null")
+    activate(code,403,"https://other.invalid")
+    activate('wrong',403)
+    access=activate(code,200)['access']
+    assert access and access!=code
+    activate(code,403)
     def call(op,expected=200,headers=None,**kwargs):
         c=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=10)
         data={'action':op,**kwargs}
-        h={'Origin':server.site,'X-Project-Monitor':server.session.secret,'Content-Type':'application/json'}
+        h={'Origin':server.site,'X-Project-Monitor':access,'Content-Type':'application/json'}
         c.request('POST','/control',json.dumps(data),h | (headers or {}))
         r=c.getresponse()
         assert r.status==expected,(op,r.status,expected)
@@ -34,7 +49,7 @@ with tempfile.TemporaryDirectory() as home:
             if s['state']=='done':return s
             time.sleep(.08)
         raise TimeoutError()
-    for h in [{'Origin':'https://fiction.invalid'},{'X-Project-Monitor':''},{'Host':'invalid.local'},{'Content-Type':'text/plain'}]:
+    for h in [{'Origin':'null'},{'X-Project-Monitor':code},{'Origin':'https://fiction.invalid'},{'X-Project-Monitor':''},{'Host':'invalid.local'},{'Content-Type':'text/plain'}]:
         call('list',403,h)
     assert not call('list')['rows']
     call('add',409,path=str(project),confirmed=True,clients='codex',alias='Paper-bridge')
@@ -63,4 +78,4 @@ with tempfile.TemporaryDirectory() as home:
     assert not call('list')['rows']
     call('close')
     t.join(3)
-    print("PASS local-only requests, hostile headers, consent, stale path, single use picker and folder lifecycle")
+    print("PASS one-use activation, same-origin policy, rejected null and foreign origins, local-only requests, hostile headers, consent, stale path, single use picker and folder lifecycle")

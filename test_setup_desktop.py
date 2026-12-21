@@ -20,12 +20,19 @@ class Launchers(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.base = Path(self.temporary.name)
+        self.base = Path(self.temporary.name).resolve()
         self.root = self.base / "Fictional source ' and $"
         self.python = self.root / "environment/bin/python"
         self.root.mkdir()
         self.desktop = self.base / "Synthetic Desktop"
         self.desktop.mkdir()
+
+    def test_check_does_not_recreate_a_disappearing_launcher(self):
+        for name, build in [("mac", setup.mac_launcher), ("ubuntu", setup.ubuntu_launcher)]:
+            with self.subTest(system=name):
+                with self.assertRaises((setup.SetupError, FileNotFoundError)):
+                    build(self.root, self.python, self.desktop, verify_only=True)
+                self.assertEqual(list(self.desktop.iterdir()),[])
 
     def test_minimum_git(self):
         with patch.object(setup.shutil, "which", return_value=str(self.python)), patch.object(setup.subprocess,"run") as run:
@@ -66,6 +73,19 @@ class Launchers(unittest.TestCase):
         with self.assertRaises(setup.SetupError):
             setup.ubuntu_launcher(self.root, self.python, self.desktop)
         self.assertEqual(path.read_text(), "Unrelated")
+
+    @unittest.skipIf(sys.platform=="win32","POSIX symlink fixture")
+    def test_ubuntu_rejects_redirected_parent_before_writing(self):
+        alias = self.base / "other"
+        alias.symlink_to(self.desktop,target_is_directory=True)
+        with self.assertRaises(setup.SetupError):
+            setup.ubuntu_launcher(self.root, self.python, alias)
+        self.assertEqual(list(self.desktop.iterdir()),[])
+
+    def test_ubuntu_unsupported_config_is_detected(self):
+        with patch.dict("os.environ", {"XDG_CONFIG_HOME":str(self.base/"unrelated")}):
+            with self.assertRaises(Exception):
+                setup.check_ubuntu_paths()
 
     def test_ubuntu_existing_link_is_never_followed(self):
         path = self.desktop / "org.projectmonitor.desktop"
