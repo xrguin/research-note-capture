@@ -105,6 +105,15 @@ def check_launchctl():
         raise SetupError("launchctl is missing.")
 
 
+def check_windows_owner():
+    """An elevated token may make Administrators the owner of new files."""
+    import win32api, win32security as w
+    token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)
+    uid=w.GetTokenInformation(token,w.TokenUser)[0]
+    if w.GetTokenInformation(token,w.TokenOwner)!=uid:
+        raise SetupError("Windows would assign files to a different owner.")
+
+
 def check_windows_launcher(python):
     if not python.with_name("pythonw.exe").is_file():
         raise SetupError("pythonw.exe is missing beside the selected interpreter.")
@@ -134,6 +143,8 @@ def prerequisites(root, python, system):
              "pywin32 unavailable. Ask for approval to prepare the project's desktop Python dependencies."),
             (local, lambda: desktop_support.hook_command([str(python),str(Path.home()/".project-monitor-gui"/"runtime"/"conversation_hooks.py")],True),
              "Windows recording needs a supported Python and home path without shell metacharacters."),
+            (local, check_windows_owner,
+             "PM-OWNER: Use a normal Windows login, without Run as administrator. Keep existing files and security settings."),
             (local, lambda: check_windows_launcher(python),
              "pythonw.exe is missing. Use the native complete Windows Python installation."),
             (delivery, check_windows_keyring,

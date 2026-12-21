@@ -90,9 +90,18 @@ class NativeWindows(unittest.TestCase):
                                           (acl.GetAce(i) for i in range(acl.GetAceCount()))],flush=True)
             self.assertEqual(w.ACCESS_ALLOWED_ACE_TYPE,0)
             self.assertEqual(w.ACCESS_DENIED_ACE_TYPE,1)
-            self.assertTrue(desktop.check_owner(path,private=True))
+            if w.GetTokenInformation(token,w.TokenOwner)!=uid:
+                with self.assertRaises(setup.SetupError): setup.check_windows_owner()
+                self.assertFalse(desktop.check_owner(path,private=True))
+            else:
+                setup.check_windows_owner()
+                self.assertTrue(desktop.check_owner(path,private=True))
 
     def test_clean_and_retry(self):
+        import win32api, win32security as w
+        token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)
+        self.assertFalse(w.GetTokenInformation(token,w.TokenElevation),"Use a standard login for this test")
+        setup.check_windows_owner()
         for retry in (False,True):
             with self.subTest(retry=retry), tempfile.TemporaryDirectory() as tmp:
                 base=Path(tmp).resolve()
@@ -141,4 +150,9 @@ class NativeWindows(unittest.TestCase):
 
 
 if __name__=="__main__":
+    if sys.platform=="win32":
+        # A child process can inherit the runner's temporary directory.
+        # Use the current test login's own local folder for fixtures.
+        from win32com.shell import shell, shellcon
+        tempfile.tempdir=shell.SHGetFolderPath(0,shellcon.CSIDL_LOCAL_APPDATA,0,0)
     unittest.main()

@@ -29,9 +29,30 @@ jobs:
           python -I -B -m venv $pythonHome
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$pythonHome\Scripts\python.exe" -I -B -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-desktop.txt
-      - name: Verify the native private folder, retry and shortcut
+      - name: Check the runner's default owner and reject mismatched owners
         shell: pwsh
         run: |
           $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
           & $python -VV
-          & $python -I -B test_windows_setup.py -v
+          & $python -I -B test_windows_setup.py -v NativeWindows.test_private_directory_descriptor
+      - name: Verify installation, retry and shortcut under a temporary standard login
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner required.' }
+          $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
+          $name = 'PMTest' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+          $password = ConvertTo-SecureString ('Aa9!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $account = New-LocalUser -Name $name -Password $password -Description 'Disposable installer test'
+          try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+            $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
+            $out = Join-Path $env:RUNNER_TEMP 'pm-test-output.txt'
+            $err = Join-Path $env:RUNNER_TEMP 'pm-test-error.txt'
+            $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList '-I -B test_windows_setup.py -v' -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            Get-Content -LiteralPath $out,$err
+            if ($proc.ExitCode -ne 0) { throw 'Windows setup test failed.' }
+          } finally {
+            Remove-LocalUser -SID $account.SID
+            $password.Dispose()
+          }
