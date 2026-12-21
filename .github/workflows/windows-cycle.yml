@@ -1,0 +1,75 @@
+name: Windows scheduled desktop cycle
+on:
+  push:
+    branches:
+      - test/windows-setup-pm15
+    paths:
+      - '.github/workflows/windows-cycle.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-cycle:
+    if: github.ref == 'refs/heads/test/windows-setup-pm15'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Prepare an isolated interpreter
+        shell: pwsh
+        run: |
+          $pythonHome = Join-Path $env:RUNNER_TEMP '.project-monitor-cycle-env'
+          python -I -B -m venv $pythonHome
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$pythonHome\Scripts\python.exe" -I -B -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-desktop.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Observe two natural five-minute triggers
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub-hosted runner required.' }
+          $taskName = 'PMCycleTest-' + [guid]::NewGuid().ToString('N')
+          $receipts = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP $taskName)).FullName
+          $pythonw = Join-Path $env:RUNNER_TEMP '.project-monitor-cycle-env\Scripts\pythonw.exe'
+          $script = Join-Path $env:GITHUB_WORKSPACE 'test_windows_silent.py'
+          $arguments = '-I -B "{0}" --cycle "{1}"' -f $script, $receipts
+          $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $env:GITHUB_WORKSPACE
+          $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Minutes 6)
+          $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+          $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+          if (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue) { throw 'Generated task already exists.' }
+          $registered = $false
+          try {
+            Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+            $registered = $true
+            $deadline = (Get-Date).AddMinutes(8)
+            do {
+              Start-Sleep -Seconds 3
+              $files = @(Get-ChildItem -LiteralPath $receipts -Filter '*.json' -File)
+              $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
+              $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath '\'
+              if ($files.Count -gt 2) { throw 'Unexpected additional cycle.' }
+            } until (($files.Count -eq 2 -and $task.State -eq 'Ready') -or (Get-Date) -ge $deadline)
+            if ($files.Count -ne 2 -or $task.State -ne 'Ready') {
+              throw ('Expected two natural triggers. Observed {0} receipts, state {1}, last result 0x{2:X8}. The hosted runner must have a usable interactive user token.' -f $files.Count, $task.State, $info.LastTaskResult)
+            }
+            if ($info.LastTaskResult -ne 0) { throw ('Last scheduled task failed with 0x{0:X8}.' -f $info.LastTaskResult) }
+            $runs = @($files | ForEach-Object {
+              $record = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+              if ($record.ok -ne $true -or $record.tick_ok -ne $true -or $record.git_calls -lt 6 -or $record.silent_git_calls -ne $record.git_calls -or $record.tick_git_calls -lt 6 -or $record.started -le 0) {
+                throw 'Scheduled cycle receipt did not pass.'
+              }
+              $record
+            } | Sort-Object started)
+            $gap = [double]$runs[1].started - [double]$runs[0].started
+            if ($gap -lt 240 -or $gap -gt 360) { throw ('Cycle start times were {0} seconds apart.' -f $gap) }
+            $runs | ConvertTo-Json -Compress
+          } finally {
+            if ($registered) { Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false }
+          }

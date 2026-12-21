@@ -9,3 +9,5 @@ For maintenance, use disposable home directories, fictional Git projects and moc
 PM-20 uses a single verified setup_release.py invocation with the full website revision. Only exit 0 and PM-READY establish success. Report PM-RETAINED separately and keep everything it lists. Never force-stop processes, remove files manually or treat a read-only check as installation. Run release_lint.py and the isolated release, tab lifetime and cleanup tests before publishing.
 
 PM-20.1 accepts only the two exact legacy Git control file variants when retiring the pinned 9f3963f checkout. Current-source verification stays byte exact. Preserve any other discrepancy. Run test_legacy_clone.py only in a disposable fixture.
+
+PM-21. All noninteractive Git launches must keep the selected absolute executable, offline guard and isolated environment. Use no_console() on each call. Run test_windows_silent.py and the isolated pythonw cycle before release. Preserve the original five-minute scheduler and all user grants. Never run the trial on a real registration.

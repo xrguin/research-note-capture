@@ -9,6 +9,13 @@ from datetime import date, datetime
 from pathlib import Path
 
 
+def no_console():
+    """Only for noninteractive child processes. Keep the caller's pipes and audit path."""
+    # A windowless Windows parent does not prevent console programs such as
+    # Git from allocating a new console. Redirection alone is insufficient.
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+
+
 def git_executable():
     """Resolve an absolute Git binary without a Windows working-directory search."""
     if os.name == "nt":
@@ -99,7 +106,7 @@ class LocalRepo:
                 env[f"GIT_{role}_DATE"] = stamp
         result = subprocess.run(
             [self.git, "-c", "core.hooksPath=" + os.devnull, *args], executable=self.git, cwd=self.path,
-            env=env, input=data, capture_output=True, timeout=20, check=True,
+            env=env, input=data, capture_output=True, timeout=20, check=True, **no_console(),
         )
         return result.stdout.decode("utf-8")
 

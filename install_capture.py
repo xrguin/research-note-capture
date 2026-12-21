@@ -424,14 +424,14 @@ def install(root, label, apply, *, claude=False):
     extra = claude_rule(root) if claude else None
     slug(label)
     _now()  # Verify the Indianapolis clock before creating anything.
-    from labpilot.localgit import git_executable
+    from labpilot.localgit import git_executable, no_console
     git = git_executable()
     if not git:
         raise ValueError("Git 2.28 or newer is required.")
     # Use the same explicit working directory as the other offline Git
     # calls. On newer POSIX Python, an implicit cwd can also invoke
     # os.posix_spawn, which remains forbidden by the offline audit hook.
-    version = subprocess.check_output([git, "--version"], executable=git, cwd=root, timeout=10)
+    version = subprocess.check_output([git, "--version"], executable=git, cwd=root, timeout=10, **no_console())
     match = re.search(rb"git version (\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (2, 28):
         raise ValueError("Git 2.28 or newer is required.")

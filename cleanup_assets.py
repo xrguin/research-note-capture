@@ -26,6 +26,7 @@ LEGACY_CRLF = {
     ".gitignore": "623c9a2bc3a3163d4c13fcb28c511d53a69d6b1502f9409ded814ef3a9f3afc6",
 }
 KNOWN = {
+    "1540ac03e73032243b1dede5325ff3196a3c2f7b",
     "14255a10511f5de6b90cebb6ce380281acde7b55",
     "2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123",
     "51957ad4554da556e59664088d9adfd349d96aa6",
@@ -96,12 +97,12 @@ def git(repo, *args):
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0",
                GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0",
                GIT_NO_LAZY_FETCH="1", LC_ALL="C")
-    from labpilot.localgit import git_executable
+    from labpilot.localgit import git_executable, no_console
     executable = git_executable()
     check(executable and Path(executable).is_absolute())
     return subprocess.run([executable, "-c", "core.hooksPath="+os.devnull,
-                           "-c", "core.fsmonitor=false", *args], cwd=repo, env=env,
-                          capture_output=True, check=True, timeout=30).stdout
+                           "-c", "core.fsmonitor=false", *args], executable=executable, cwd=repo, env=env,
+                          capture_output=True, check=True, timeout=30, **no_console()).stdout
 
 
 def config(repo):

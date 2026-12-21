@@ -106,7 +106,7 @@ def apply_release(source, revision, python, system, *, new_env=False):
                 print("Retained:", name, "-", reasons.get(name, "could not verify safe removal"))
             print("PM-RETAINED: Installation verified. Cleanup incomplete. Preserve the remaining files.")
             return 2
-    print("PM-READY: Local controls · 20.1 verified. Upgrade cleanup complete.")
+    print("PM-READY: Local controls · 21 verified. Upgrade cleanup complete.")
     return 0
 
 

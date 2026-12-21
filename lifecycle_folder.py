@@ -13,13 +13,16 @@ import codex_note
 import desktop_support as desktop
 import github_sender as sender
 import install_capture as installer
+from labpilot.localgit import no_console
 from labpilot import notes
 from single_user import file_identity, workspace
 
 REMOVED = "desktop/removed-v1"
 PREEXISTING_RULE = "desktop/preexisting-rule"
-PM15_LOCALGIT_BYTES = 7652
-PM15_LOCALGIT_SHA256 = "a4036a430544091e2dff1aabf686057c3557b5c35cbb37c68eadecb31b9468fa"
+PREVIOUS_LOCALGIT = {
+    7652: "a4036a430544091e2dff1aabf686057c3557b5c35cbb37c68eadecb31b9468fa",  # PM-15
+    8442: "92bd11b34e611ca1dae35b2eddb2570170d8edf298e5570e5e5795544fd252e7",  # PM-18 to 20.1
+}
 
 
 def require(condition):
@@ -42,7 +45,8 @@ def checked(path, directory=False, private=False):
 
 def git(root, *args):
     command, env = desktop.git_command()
-    result = subprocess.run([*command, *args], cwd=root, env=env, capture_output=True, timeout=10)
+    result = subprocess.run([*command, *args], executable=command[0], cwd=root, env=env,
+                            capture_output=True, timeout=10, **no_console())
     require(result.returncode == 0)
     return result.stdout
 
@@ -173,17 +177,16 @@ def purge_inventory(root, pub, host):
     # SQLite owns this file and must remove it when the lock closes.
     inventory.pop(state / "lock.sqlite-journal", None)
     files = installer.payload()
-    # PM-15 installed the same seven other files but a different local Git
+    # Older releases installed the same seven other files but a different local Git
     # helper. Recognize just those exact previously released bytes, and verify
     # the original receipt against the entire resulting payload below.
     name = "labpilot/localgit.py"
     path = folder / name
     require(path in inventory and stat.S_ISREG(inventory[path].st_mode))
     with path.open("rb") as stream:
-        installed = stream.read(max(len(files[name]), PM15_LOCALGIT_BYTES) + 1)
+        installed = stream.read(max(len(files[name]), *PREVIOUS_LOCALGIT) + 1)
     if installed != files[name]:
-        require(len(installed) == PM15_LOCALGIT_BYTES and
-                hashlib.sha256(installed).hexdigest() == PM15_LOCALGIT_SHA256)
+        require(hashlib.sha256(installed).hexdigest() == PREVIOUS_LOCALGIT.get(len(installed)))
         files[name] = installed
     files[installer.MANIFEST] = installer.hashes(files)
     files[".gitignore"] = b"*\n"

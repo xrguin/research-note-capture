@@ -21,10 +21,10 @@ def lint():
     require(all((BASE/name).is_file() for name in install.FILES), "Incomplete runtime.")
     require({v for v in install.PREVIOUS.values()} <= {v[:7] for v in assets.KNOWN}, "Missing historical revision.")
     page = (BASE/"index.html").read_text(encoding="utf-8")
-    require("Local controls · 20.1" in page and 'id="add"' in page and "Add Project" in page,
+    require("Local controls · 21" in page and 'id="add"' in page and "Add Project" in page,
             "Missing version or project control.")
     guide = (BASE/"SOURCE_SETUP.md").read_text(encoding="utf-8")
-    for label in ("setup_release.py", "PM-READY", "PM-RETAINED", "Local controls · 20.1"):
+    for label in ("setup_release.py", "PM-READY", "PM-RETAINED", "Local controls · 21"):
         require(label in guide, "Missing setup instruction " + label)
     script = (BASE/"app.js").read_text(encoding="utf-8")
     for action in ("pagehide", "attach_document", "detach_document", "setupProbe", "action:'ready'"):

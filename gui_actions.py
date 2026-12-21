@@ -15,6 +15,7 @@ import conversation_hooks as hooks
 import desktop_support as desktop
 import github_sender as sender
 import relay_sender as relay
+from labpilot.localgit import no_console
 from labpilot import notes
 from labpilot.engine import encode
 from single_user import check_folder, file_identity
@@ -104,7 +105,7 @@ def exact_root(root):
     require(git_marker.exists() and not git_marker.is_symlink(), "Choose the exact Git project root.")
     command, env = desktop.git_command()
     result = subprocess.run([*command, "rev-parse", "--show-toplevel"], cwd=root, env=env,
-                            capture_output=True, timeout=10, check=False)
+                            executable=command[0], capture_output=True, timeout=10, check=False, **no_console())
     require(result.returncode == 0 and desktop.same_root(result.stdout, root),
             "Choose the exact Git project root.")
     return root
@@ -191,7 +192,7 @@ def cli(root, *args):
     # folder names. The subprocess output stays private to the wrapper.
     cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(INSTALLER), *args]
     try:
-        result = subprocess.run(cmd, cwd=root, capture_output=True, encoding="utf-8", timeout=120)
+        result = subprocess.run(cmd, cwd=root, capture_output=True, encoding="utf-8", timeout=120, **no_console())
     except subprocess.TimeoutExpired:
         raise GuiError(f"{code}: The helper did not finish in time. {guidance}") from None
     except (OSError, subprocess.SubprocessError, UnicodeError):

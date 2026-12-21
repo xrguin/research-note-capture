@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from codex_note import ENROLLMENT, _ready, _unique, session_label
+from labpilot.localgit import no_console
 from labpilot.engine import _open_state, encode
 from labpilot.notes import CREDENTIAL
 from single_user import check_folder, file_identity, FOLDER_BINDING, workspace
@@ -151,7 +152,7 @@ def git_isolation(root, clients, apply, replace):
     def git(*args):
         command, env = git_command()
         result = subprocess.run([*command, *args], executable=command[0], cwd=root, env=env,
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=5, **no_console())
         return result
 
     repo = git("rev-parse", "--show-toplevel")

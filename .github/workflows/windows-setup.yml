@@ -39,7 +39,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B test_legacy_clone.py --stage
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123")) {
+          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123","14255a10511f5de6b90cebb6ce380281acde7b55","1540ac03e73032243b1dede5325ff3196a3c2f7b")) {
             $zip = $rev.Substring(0,7) + ".zip"
             git archive --format=zip --output=$zip $rev
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -94,17 +94,18 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ matrix.python }}
-      - name: Check release and exercise both previous desktop versions
+      - name: Check release and exercise four previous desktop versions
         shell: bash
         run: |
           set -eu
           umask 077
           export HOME="$(mktemp -d)" PM_TEST_ARCHIVES="$RUNNER_TEMP"
           unset XDG_CONFIG_HOME XDG_DATA_HOME
-          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123; do
+          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123 14255a10511f5de6b90cebb6ce380281acde7b55 1540ac03e73032243b1dede5325ff3196a3c2f7b; do
             git archive --format=zip --output="$PM_TEST_ARCHIVES/${rev:0:7}.zip" "$rev"
           done
           python -I -B release_lint.py
+          python -I -B test_windows_silent.py -v
           python -I -B test_tab_session.py -v
           python -I -B test_release.py -v
           python -I -B test_release.py --native-upgrade

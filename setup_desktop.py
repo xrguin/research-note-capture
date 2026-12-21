@@ -70,15 +70,15 @@ def check_mac_keyring():
 
 
 def check_git(root):
-    from labpilot.localgit import git_executable
+    from labpilot.localgit import git_executable, no_console
     git = git_executable()
     if not git or not Path(git).is_absolute():
         raise SetupError("Git is missing. Install the approved desktop Git package first.")
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
-    probe = subprocess.run([git, "--version"], cwd=root, env=env, check=True,
-                           capture_output=True, timeout=15)
+    probe = subprocess.run([git, "--version"], executable=git, cwd=root, env=env, check=True,
+                           capture_output=True, timeout=15, **no_console())
     version = re.search(rb"git version (\d+)\.(\d+)", probe.stdout)
     if not version or tuple(map(int, version.groups())) < (2, 28):
         raise SetupError("Use Git 2.28 or newer.")

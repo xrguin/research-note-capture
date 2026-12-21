@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 
 import codex_note
 import github_sender as sender
+from labpilot.localgit import no_console
 from labpilot.engine import encode
 from labpilot.note_transport import DeliveryError, PATH, blob_id
 
@@ -1127,7 +1128,8 @@ def github_fingerprint(root):
 
     def git(*args):
         command, env = git_command()
-        return subprocess.run([*command, *args], cwd=root, env=env, stdin=subprocess.DEVNULL,
+        return subprocess.run([*command, *args], executable=command[0], cwd=root, env=env,
+                              stdin=subprocess.DEVNULL, **no_console(),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=5).stdout
     try:
         if (not root.is_absolute() or root != root.resolve() or

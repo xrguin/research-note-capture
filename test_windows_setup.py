@@ -192,6 +192,21 @@ class NativeWindows(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
                            env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
 
+    def test_windowless_scheduled_interpreter(self):
+        import json
+        import subprocess
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        self.assertTrue(pythonw.is_file())
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([str(pythonw), "-I", "-B", str(SOURCE/"test_windows_silent.py"),
+                            "--cycle", folder], check=True, timeout=100)
+            receipt, = Path(folder).glob("*.json")
+            record = json.loads(receipt.read_text())
+            self.assertTrue(record["tick_ok"])
+            self.assertGreaterEqual(record["tick_git_calls"], 6)
+            self.assertEqual(record["silent_git_calls"], record["git_calls"])
+            print("PASS pythonw scheduled sender", record, flush=True)
+
     def test_clean_and_retry(self):
         import win32api, win32security as w
         token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)
