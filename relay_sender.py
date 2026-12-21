@@ -958,6 +958,10 @@ class ChatDrain:
             if newest and (not captured or newest > captured):
                 captured = newest
                 db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (latest_key, captured))
+            # A chat from before the website's start of sharing, by this computer's clock, stays local.
+            # The website accepts no report that names it as the newest.
+            if captured and millis(captured) < self.since:
+                captured = None
             self.status = dict(project=self.project[0], workspace=self.project[3], version=self.version,
                                since=self.since, pending=count, oldest=millis(oldest), captured=millis(captured))
             self.info["chat_pending"] = count

@@ -52,7 +52,7 @@ class Queue(base.DualCapture):
 
     def send(self, new_pass=True):
         """One check of the timer: the real plan and the real queue. Only HTTPS is replaced."""
-        self.states = []
+        self.states, self.reports = [], []
         self.passes += new_pass
 
         def request(origin, action, token, data, before=None):
@@ -60,6 +60,7 @@ class Queue(base.DualCapture):
                 return {"version": 1, "since": self.since}
             if action == "chat-status":
                 self.states.append((data["state"], data.get("reason"), data["pending"]))
+                self.reports.append(data)
                 return {"version": 1}
             self.assertEqual(action, "auto-chat")
             before()
@@ -301,15 +302,26 @@ class Queue(base.DualCapture):
         self.assertEqual(self.send(), ["Asked under the present consent"])
 
     def test_a_website_clock_ahead_of_this_computer_holds_nothing_back(self):
-        self.since = int(datetime.now(timezone.utc).timestamp() * 1000) + 1500
+        # Five seconds leave room for a slow first hook, such as on Windows under load.
+        self.since = int(datetime.now(timezone.utc).timestamp() * 1000) + 5000
         with patch.object(relay, "auto_policy", return_value=self.since):
             self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
         self.chats(1)  # before the moment of the website, by this computer's clock
-        time.sleep(1.6)
+        with hooks.store(self.root) as db:
+            asked, = db.execute("SELECT asked FROM turns WHERE question='Question 1'").fetchone()
+        if datetime.fromisoformat(asked).timestamp() * 1000 >= self.since:
+            self.skipTest("The first hook took longer than five seconds")
+        time.sleep(max(0, self.since / 1000 - time.time() + 0.1))
+        # The chat stays local, and the report names no newest chat, which the website would refuse.
+        self.assertEqual(self.send(), [])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+        self.assertIsNone(self.reports[-1]["captured"])
         self.chats(2, 3)
         self.assertEqual(self.send(), ["Question 2", "Question 3"])
         self.assertEqual(self.states[-1], ("waiting", None, 0))
         self.assertEqual(self.aside(), [])
+        # The website refuses a report whose newest chat lies before its start of sharing.
+        self.assertGreaterEqual(self.reports[-1]["captured"], self.since)
 
     def test_ending_consent_drops_the_list_and_sends_nothing(self):
         self.site = {"Question 1": "invalid_upload"}
