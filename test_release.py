@@ -1,6 +1,7 @@
 """Installer acceptance gates. Use temporary login folders only."""
 import contextlib
 import io
+import shutil
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,43 @@ import setup_release as release
 import setup_desktop as setup
 import lifecycle_install as install
 import cleanup_assets as assets
+
+
+class CloneVerification(unittest.TestCase):
+    def test_exact_single_branch_clone_and_ignored_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp).resolve()/"Temporary Login"
+            home.mkdir(mode=0o700)
+            with patch.object(Path,"home",return_value=home), patch.dict(os.environ, HOME=str(home),
+                    USERPROFILE=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                    GIT_AUTHOR_NAME="Ficción",GIT_COMMITTER_NAME="Ficción",
+                    GIT_AUTHOR_EMAIL="fixture@example.invalid",GIT_COMMITTER_EMAIL="fixture@example.invalid"):
+                def git(cwd, *args):
+                    return subprocess.check_output(["git",*args], cwd=cwd).decode().strip()
+                repo = home/"fixture"
+                repo.mkdir(mode=0o700)
+                git(repo,"init","-q","--template=","-b",assets.BRANCH)
+                for name in (".gitignore", ".gitattributes", "setup_release.py", "app.js", "index.html"):
+                    shutil.copyfile(HERE/name, repo/name)
+                git(repo,"add",".")
+                git(repo,"commit","-qm","sample")
+                revision=git(repo,"rev-parse","HEAD")
+                source=home/(".project-monitor-client-"+revision[:12])
+                git(home,"-c","url."+repo.as_uri()+".insteadOf="+assets.REMOTE,
+                    "clone","--quiet","--single-branch","--branch",assets.BRANCH,"--no-tags","--template=",
+                    assets.REMOTE,str(source))
+                release.verify_source(source,revision)
+                with self.assertRaisesRegex(setup.SetupError,"PM-SOURCE"):
+                    release.verify_source(source,"0"*40)
+                config=source/".git/config"
+                original=config.read_bytes()
+                config.write_bytes(original.replace(b"[core]",b"[core] # preserve local note"))
+                with self.assertRaisesRegex(setup.SetupError,"PM-SOURCE"):
+                    release.verify_source(source,revision)
+                config.write_bytes(original)
+                (source/".env").write_text("private work")
+                with self.assertRaisesRegex(setup.SetupError,"PM-SOURCE"):
+                    release.verify_source(source,revision)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -97,6 +135,11 @@ class ReleaseTests(unittest.TestCase):
     def test_busy_setup_or_missing_prerequisite_never_writes_runtime(self):
         with release.release_lock(), self.assertRaisesRegex(setup.SetupError, "PM-BUSY"):
             self.run_setup()
+        self.verification.reset_mock()
+        with patch.object(setup, "prerequisites", return_value=(["pywin32 unavailable"], [])):
+            with self.assertRaisesRegex(setup.SetupError, "PM-CHECK"):
+                self.run_setup()
+        self.verification.assert_not_called()
         with patch.object(setup, "prerequisites", return_value=([], ["missing"])):
             with self.assertRaisesRegex(setup.SetupError, "PM-CHECK"):
                 self.run_setup()

@@ -41,7 +41,10 @@ def release_lock():
         yield lock
     finally:
         if os.path.samestat(lock.lstat(), identity):
-            lock.rmdir()
+            try:
+                lock.rmdir()
+            except OSError:
+                raise setup.SetupError("PM-BUSY: The setup folder contains unexpected files. Keep them for review.") from None
 
 
 def validate_runtime(source, python, instance):
@@ -58,21 +61,23 @@ def await_chrome(runtime, python, system, lock, instance):
     path = lock/probe
     setup.spawn_dashboard(runtime, python, system, probe=probe)
     deadline = time.monotonic() + READY_TIMEOUT
-    while time.monotonic() < deadline:
+    while True:
         if path.exists() and setup.ordinary_path(path) and path.read_bytes() == instance.encode("ascii"):
             path.unlink()
             return
+        if time.monotonic() >= deadline:
+            break
         time.sleep(.15)
     raise setup.SetupError("PM-CHROME: No ready signal from the new dashboard. Old copies retained. Retry the same Setup prompt.")
 
 
 def apply_release(source, revision, python, system, *, new_env=False):
-    verify_source(source, revision)
     local, delivery = setup.prerequisites(source, python, system)
     if local or delivery:
         for issue in local + delivery:
             print(issue)
         raise setup.SetupError("PM-CHECK: Resolve prerequisites before installing.")
+    verify_source(source, revision)
     status, old, _ = install.inspect_install(source, python)
     print("Preflight only:", status, flush=True)
     with release_lock() as lock:

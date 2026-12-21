@@ -99,7 +99,7 @@ class UpgradePruneTests(unittest.TestCase):
         runtime=assets.install.location()
         runtime.mkdir()
         (runtime/"active.txt").write_text("keep")
-        self.assertEqual(self.prune(),(sorted([previous.name,old.name]),[]))
+        self.assertEqual(self.prune(),(sorted([previous.name,old.name]),[not_a_candidate.name]))
         self.assertFalse(previous.exists())
         self.assertFalse(old.exists())
         for path in (self.source,unrelated,not_a_candidate,runtime,environment):

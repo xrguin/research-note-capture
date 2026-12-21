@@ -9,7 +9,6 @@ import re
 import secrets
 import shlex
 import sqlite3
-import shutil
 import subprocess
 import sys
 
@@ -89,7 +88,8 @@ def git(repo, *args):
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0",
                GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0",
                GIT_NO_LAZY_FETCH="1", LC_ALL="C")
-    executable = shutil.which("git", path=os.defpath) or shutil.which("git")
+    from labpilot.localgit import git_executable
+    executable = git_executable()
     check(executable and Path(executable).is_absolute())
     return subprocess.run([executable, "-c", "core.hooksPath="+os.devnull,
                            "-c", "core.fsmonitor=false", *args], cwd=repo, env=env,
@@ -116,7 +116,7 @@ def config(repo):
         seen.add(key)
     check("remote.origin.url" in seen)
     # Preserve custom comments, including user notes in Git metadata.
-    check(not any(line.lstrip().startswith(("#",";")) for line in path.read_text().splitlines()))
+    check(not re.search(r"[#;]", path.read_text(encoding="utf-8")))
 
 
 # Default Git sample files have no installation-specific content.
@@ -141,7 +141,7 @@ SAMPLES = {
 REFS = {"refs/heads/"+BRANCH,"refs/remotes/origin/"+BRANCH,"refs/remotes/origin/HEAD"}
 FIXED = {"HEAD","index","config","packed-refs","shallow",*SAMPLES,*REFS,"logs/HEAD",
          *("logs/"+s for s in REFS)}
-FOLDERS = {"hooks","info","objects","objects/pack","objects/info","refs/tags",
+FOLDERS = {"branches","hooks","info","objects","objects/pack","objects/info","refs/tags",
            *(p.as_posix() for name in FIXED for p in Path(name).parents)}
 
 
@@ -184,7 +184,7 @@ def checkout(repo, revisions, *, enrolling=False):
         check(name in REFS and revision in (revisions | {head}))
     for path in entries:
         if path.is_file() and path.is_relative_to(db/"logs"):
-            for line in path.read_text().splitlines():
+            for line in path.read_text(encoding="utf-8").splitlines():
                 check(re.fullmatch(HEX+" "+HEX+r" [^\t]+\t(?:clone: from "+re.escape(REMOTE)+
                                    r"|checkout: moving from [\w./-]+ to [\w./-]+)",line))
     check(not git(repo,"fsck","--full","--no-reflogs","--unreachable","--no-progress").strip())
@@ -474,9 +474,8 @@ def prune_upgrades(source):
     try:
         safe(parent, True)
         check(desktop.check_owner(parent, private=True))
-        backups=sorted(p for p in parent.iterdir()
-                       if re.fullmatch(r"rollback-[a-f0-9]{24}",p.name))
-        checkouts=sorted(p for p in Path.home().iterdir() if SOURCE_NAME.fullmatch(p.name))
+        backups=sorted(parent.glob("rollback-*"))
+        checkouts=sorted(Path.home().glob(".project-monitor-client*"))
     except ERRORS:
         return removed, [parent.name]
 
@@ -501,7 +500,9 @@ def prune_upgrades(source):
             retained.append(root.name)
 
     def verify_backup(root):
+        check(re.fullmatch(r"rollback-[a-f0-9]{24}",root.name))
         safe(root,True)
+        check({p.name for p in root.iterdir()}=={"previous"})
         return backup(root)
 
     try:
@@ -510,6 +511,7 @@ def prune_upgrades(source):
         pinned={}
     old_names={".project-monitor-client-"+revision[:12] for revision in KNOWN}
     def verify_checkout(root):
+        check(SOURCE_NAME.fullmatch(root.name))
         if root.name == ".project-monitor-client":
             # An ordinary checkout at the old generic name is ambiguous.
             # Only an exact prior dedicated-source record authorizes pruning.
@@ -533,4 +535,4 @@ def prune_upgrades(source):
     # enrollment record. Preserve it, even if the old launcher was retired.
     if not includes_source(legacy()) and os.path.lexists(legacy()):
         retained.append(legacy().name)
-    return sorted(removed), sorted(set(retained))
+    return sorted(removed), sorted({ascii(name)[1:-1] for name in retained})
