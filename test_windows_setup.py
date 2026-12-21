@@ -183,6 +183,15 @@ class NativeWindows(unittest.TestCase):
                 setup.check_windows_owner()
                 self.assertTrue(desktop.check_owner(path,private=True))
 
+    @unittest.skipUnless((SOURCE/"51957ad.zip").exists() and (SOURCE/"2b1ade4.zip").exists(),
+                         "Requires archived desktop releases on a disposable runner")
+    def test_native_releases(self):
+        import subprocess
+        for script, mode in (("test_tab_session.py", "-v"), ("test_release.py", "-v"),
+                             ("test_release.py", "--native-upgrade")):
+            subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
+                           env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
+
     def test_clean_and_retry(self):
         import win32api, win32security as w
         token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)

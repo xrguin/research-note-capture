@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -17,6 +18,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 ACTIONS = {"setup","add","start","pause","resume","stop_sharing","resume_sharing","stop","connect",
            "share","unshare","update","forget","remove","uninstall"}
 CLIENTS = ("codex","claude","claude,codex")
+DOCUMENT_GRACE = 4
+IDLE_TIMEOUT = 1800
 
 def select_folder(cancel=None):
     # The picker is a separate process. Cancel only the child started here.
@@ -80,9 +83,74 @@ class Session:
         self.removal=None
         self.removed=False
         self.instance=None
+        self.setup_probe=os.environ.pop("PROJECT_MONITOR_SETUP_PROBE","")
+        self.documents=set()
+        self.detached_documents=set()
+        self.document_deadline=None
         if HERE==Path.home()/".project-monitor-gui/runtime":
             import lifecycle_install as app
             self.instance=app.manifest(HERE)["instance"]
+
+    def busy(self):
+        return bool(self.task and self.task["state"]=="busy")
+
+    def installation_state(self):
+        if not self.instance:
+            return "current"
+        from lifecycle_install import location, RECEIPT
+        try:
+            instance=json.loads((location()/RECEIPT).read_bytes())["instance"]
+        except (OSError, ValueError, KeyError, TypeError):
+            # The runtime can be temporarily absent during a verified swap or rollback.
+            return "unavailable"
+        if not isinstance(instance,str) or not re.fullmatch("[a-f0-9]{32}",instance):
+            return "unavailable"
+        return "current" if instance==self.instance else "changed"
+
+    def document_event(self, data):
+        op=data["action"]
+        document=data.get("document")
+        if (set(data)!={"action","document"} or not isinstance(document,str) or
+                not re.fullmatch("[a-f0-9]{32}",document)):
+            raise Problem("Invalid dashboard document.")
+        now=time.monotonic()
+        if op=="detach_document":
+            if document in self.detached_documents:
+                return {}
+            self.detached_documents.add(document)
+            self.documents.discard(document)
+            self.last=now
+            if not self.documents and self.document_deadline is None:
+                self.document_deadline=now+DOCUMENT_GRACE
+            return {}
+        if document in self.detached_documents:
+            # pagehide can overtake a still-in-flight attach. Do not resurrect it.
+            return {"attached":False}
+        if (self.removed or self.installation_state()=="changed" or
+                (self.document_deadline is not None and now>=self.document_deadline and not self.busy())):
+            raise Problem("The installation changed. Reopen Project Monitor.")
+        self.documents.add(document)
+        self.document_deadline=None
+        self.last=now
+        return {"attached":True}
+
+    def should_stop(self):
+        with self.lock:
+            if self.quit:
+                return True
+            if self.closing:
+                # Explicit Quit must finish its HTTP response before exiting.
+                return False
+            now=time.monotonic()
+            if self.busy():
+                return False
+            if (self.launch_code and now>=self.launch_until or
+                    self.document_deadline is not None and now>=self.document_deadline or
+                    self.installation_state()=="changed" or now-self.last>IDLE_TIMEOUT):
+                self.closing=True
+                self.quit=True
+                return True
+            return False
 
     def refresh(self):
         fresh={}
@@ -161,6 +229,8 @@ class Session:
         with self.lock:
             if self.closing:
                 raise Problem("Dashboard is closing.")
+            if op in ("attach_document","detach_document"):
+                return self.document_event(data)
             self.last=time.monotonic()
             if op=="status":
                 return self.task or {"state":"idle"}
@@ -178,19 +248,33 @@ class Session:
                 self.cancel.set()
                 self.task.pop("pair",None)
                 return {}
-            if self.task and self.task["state"]=="busy":
+            if self.busy():
                 raise Problem("Wait for the current operation to finish.")
             if op=="close":
                 self.closing=True
                 return {}
             if self.removed:
                 raise Problem("Project Monitor has been uninstalled. Close this tab.")
+            state=self.installation_state()
+            if state=="changed":
+                raise Problem("The installation changed. Reopen Project Monitor.")
+            if state=="unavailable":
+                raise Problem("The installation is temporarily unavailable. Wait and refresh.")
             if self.instance:
-                from lifecycle_install import location, RECEIPT
-                if json.loads((location()/RECEIPT).read_bytes())["instance"]!=self.instance:
-                    raise Problem("The installation changed. Reopen Project Monitor.")
+                from lifecycle_install import location
+                if (location().parent/".upgrading").exists() and op not in ("list","ready"):
+                    raise Problem("Setup is verifying this installation. Try again in a moment.")
             if op=="list":
-                return {"rows":self.refresh(),"platform":sys.platform,"review":self.review[0]}
+                return {"rows":self.refresh(),"platform":sys.platform,"review":self.review[0],
+                        "setupProbe":bool(self.setup_probe)}
+            if op=="ready":
+                if (set(data)!={"action"} or not self.setup_probe or not self.instance or
+                        not self.review or self.removed):
+                    raise Problem("Setup confirmation is unavailable.")
+                import setup_desktop
+                setup_desktop.confirm_ready(self.instance,self.setup_probe)
+                self.setup_probe=""
+                return {}
             if op not in ACTIONS|{"pick","preview_removal"}:
                 raise Problem("Unknown operation.")
             key=data.get("key","")
@@ -367,12 +451,8 @@ def serve(server,opener):
     session=server.session
     with server:
         opener(server.site+"/#"+session.launch_code)
-        while not session.quit:
+        while not session.should_stop():
             server.handle_request()
-            if session.launch_code and time.monotonic()>=session.launch_until:
-                break
-            if time.monotonic()-session.last>1800 and not (session.task and session.task["state"]=="busy"):
-                break
         session.cancel.set()
 
 if __name__=="__main__":

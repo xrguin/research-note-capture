@@ -69,6 +69,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "62107104b22ee0d7970d8302275e7a02e83d660f1dd2d605684989ca1f546f0a": "2b1ade4",
     "76178b5ce9866696f2ac036bef258d7e428c4939334e2269975cf941abb25394": "51957ad",
     "2ffe400a655e952133ca9956143dddb12f0f548841495660fceb9747068a4758": "e121eae",
     "abdbee5f0dce5a48038752ced90c3cbef811f44482a6622ba8cc5ee0f5c95969": "8d7221c",
@@ -266,28 +267,36 @@ def _promote(stage,target,previous,backup, *, direct=False, python=None):
                 with direct_idle(db):
                     _promote_direct(stage, target, python)
                 return
-            check(_read_manifest(target,tuple(previous["files"]))==previous)
-            verify_launcher(target,previous)
-            check(not os.path.lexists(backup))
-            target.rename(backup)
-            try:
-                check(not os.path.lexists(target))
-                stage.rename(target)
-                manifest(target)
-                # Finalize the private backup while a rollback can still
-                # restore the previous app under the same sender lock.
-                rollback=target.parent/("rollback-"+secrets.token_hex(12))
-                check(not os.path.lexists(rollback))
-                backup.parent.rename(rollback)
-            except BaseException:
-                if not os.path.lexists(target):
-                    backup.rename(target)
-                elif not os.path.lexists(stage):
-                    target.rename(stage)
-                    backup.rename(target)
-                raise
+            # A pre-upgrade dashboard has no cooperative close protocol.
+            # Hold the existing selection transaction during the swap. Old
+            # authenticated sessions reject edits to a new receipt instance.
+            with gui_actions.index():
+                _swap_verified(stage, target, previous, backup)
     except (sqlite3.Error,PermissionError) as e:
-        raise setup.SetupError("Close the other dashboard windows, let any active delivery finish, then retry Setup.") from e
+        raise setup.SetupError("Close the other dashboard only if it is busy. Let active delivery finish and retry Setup.") from e
+
+
+def _swap_verified(stage, target, previous, backup):
+    check(_read_manifest(target,tuple(previous["files"]))==previous)
+    verify_launcher(target,previous)
+    check(not os.path.lexists(backup))
+    target.rename(backup)
+    try:
+        check(not os.path.lexists(target))
+        stage.rename(target)
+        manifest(target)
+        # Finalize the private backup while a rollback can still
+        # restore the previous app under the same sender lock.
+        rollback=target.parent/("rollback-"+secrets.token_hex(12))
+        check(not os.path.lexists(rollback))
+        backup.parent.rename(rollback)
+    except BaseException:
+        if not os.path.lexists(target):
+            backup.rename(target)
+        elif not os.path.lexists(stage):
+            target.rename(stage)
+            backup.rename(target)
+        raise
 
 
 def install(source, python):

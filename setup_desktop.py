@@ -183,13 +183,29 @@ def dashboard_command(root, python):
     return [str(python), "-I", "-B", str(root / "dashboard.py")]
 
 
-def spawn_dashboard(root, python, system):
+def confirm_ready(instance, probe):
+    """Only the current, newly launched installed session can acknowledge Setup."""
+    import lifecycle_install as app
+    if not re.fullmatch(r"[a-f0-9]{48}", probe):
+        return
+    root = app.location()
+    lock = root.parent / ".upgrading"
+    if not lock.exists() or root != Path(__file__).resolve().parent:
+        return
+    app.private_directory(lock, "setup folder")
+    if app.manifest(root)["instance"] == instance:
+        write_exclusive(lock / probe, instance.encode("ascii"))
+
+
+def spawn_dashboard(root, python, system, *, probe=None):
     options = dict(cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, close_fds=True)
     if system == "windows":
         options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
+    if probe:
+        options["env"] = dict(os.environ, PROJECT_MONITOR_SETUP_PROBE=probe)
     subprocess.Popen(dashboard_command(root, python), **options)
 
 
@@ -401,7 +417,7 @@ def main(argv=None):
         if args.check:
             status,_,_=lifecycle_install.inspect_install(root,python)
             print("Installation:",status)
-            print("Chrome dashboard and delivery prerequisites are ready.")
+            print("CHECK ONLY. No installation, upgrade or cleanup ran. Run setup_release.py from the verified source.")
             print("Credential access and pairing will be checked when you explicitly connect.")
             return 0
         if delivery and ((lifecycle_install.location()/"installed.json").is_file()

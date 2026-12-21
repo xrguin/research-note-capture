@@ -1,4 +1,5 @@
 """Identify dedicated installation assets. Never traverse monitored projects."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import plistlib
 import re
 import secrets
 import shlex
+import sqlite3
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import setup_desktop as setup
 REMOTE = "https://github.com/xrguin/research-note-capture.git"
 BRANCH = "test/local-dashboard"
 KNOWN = {
+    "2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123",
     "51957ad4554da556e59664088d9adfd349d96aa6",
     "e121eaec1c549a58ac18c833211055ae407e85d7",
     install.DIRECT_COMMIT, "0ea8a0a4e43ba7f5e61e62e9cd8d63011729ce7e",
@@ -366,6 +369,25 @@ def describe(plan):
     return detail
 
 
+def remove_verified(kind, root, entries):
+    for path in sorted(entries, key=lambda p:len(p.parts), reverse=True):
+        if kind in ("backups", "checkouts"):
+            safe(path, entries[path][-1]=="directory")
+        check(path.parent.resolve()==path.parent and fingerprint(path)==entries[path])
+        if entries[path][-1]=="directory":
+            path.rmdir()
+        else:
+            try:
+                path.unlink()
+            except PermissionError:
+                # Git packs can be read-only on Windows. Only change a verified Git object.
+                if (os.name!="nt" or kind!="checkouts" or not path.is_relative_to(root/".git/objects")
+                        or path.is_symlink() or fingerprint(path)!=entries[path]):
+                    raise
+                path.chmod(0o600)
+                path.unlink()
+
+
 def remove(plan, *, before_environment=None):
     current=inventory()
     check(describe(current)==describe(plan))
@@ -377,19 +399,138 @@ def remove(plan, *, before_environment=None):
         if kind in ("environment","receipt") and before_environment:
             before_environment()
             before_environment=None
-        for path in sorted(entries,key=lambda p:len(p.parts),reverse=True):
-            check(path.parent.resolve()==path.parent and fingerprint(path)==entries[path])
-            if entries[path][-1]=="directory":
-                path.rmdir()
-            else:
-                try:
-                    path.unlink()
-                except PermissionError:
-                    # Git packs can be read-only on Windows. Only change a verified Git object.
-                    if (os.name!="nt" or kind!="checkouts" or not path.is_relative_to(root/".git/objects")
-                            or path.is_symlink() or fingerprint(path)!=entries[path]):
-                        raise
-                    path.chmod(0o600)
-                    path.unlink()
+        remove_verified(kind,root,entries)
     if before_environment:
         before_environment()
+
+
+def native_tool(*paths):
+    return next((p for p in paths if Path(p).is_file()), None)
+
+
+def windows_idle(entries):
+    # Exclusive native handles establish that these exact files and folders
+    # are available. No process listing or unrelated paths are needed.
+    try:
+        import win32con
+        import win32file
+        import pywintypes
+    except ImportError:
+        return False
+    try:
+        for path in entries:
+            # FILE_FLAG_BACKUP_SEMANTICS opens directories. OPEN_REPARSE_POINT
+            # avoids following a redirected entry if a path changes during the probe.
+            flags = 0x02000000 | 0x00200000
+            handle = win32file.CreateFile(str(path), win32con.GENERIC_READ | 0x00010000,
+                                          0, None, win32con.OPEN_EXISTING, flags, None)
+            handle.Close()
+    except pywintypes.error:
+        return False
+    return True
+
+
+def upgrade_idle(root, entries):
+    """Retain the candidate if process or open-handle evidence is unavailable."""
+    if os.name == "nt":
+        return windows_idle(entries)
+    lsof = native_tool("/usr/sbin/lsof", "/usr/bin/lsof", "/bin/lsof")
+    if not lsof:
+        return False
+    # lsof exits 1 with no output for a successful query with no matches.
+    # Warnings, missing evidence or any match prevent pruning.
+    result = subprocess.run([lsof, "-nP", "-t", "+D", str(root)],
+                            capture_output=True, timeout=30)
+    return result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip()
+
+
+@contextmanager
+def protected_roots():
+    """Read only the path columns in the two existing, locked private indexes."""
+    import github_sender as sender
+    import gui_actions
+    with sender.registry() as registry, gui_actions.index() as selected:
+        rows=[]
+        if registry is not None:
+            rows.extend(registry.execute("SELECT root FROM projects"))
+        if selected is not None:
+            rows.extend(selected.execute("SELECT root FROM selected"))
+        roots=[]
+        for (raw,) in rows:
+            check(isinstance(raw,str) and "\0" not in raw)
+            root=Path(raw)
+            check(root.is_absolute() and ".." not in root.parts)
+            roots.append(root)
+        yield roots
+
+
+def prune_upgrades(source):
+    """Remove only unchanged old versions after verified setup, under its exclusive lock."""
+    source=Path(source)
+    check(source.is_absolute() and source.resolve()==source)
+    removed=[]
+    retained=[]
+    parent=gui()
+    try:
+        safe(parent, True)
+        check(desktop.check_owner(parent, private=True))
+        backups=sorted(p for p in parent.iterdir()
+                       if re.fullmatch(r"rollback-[a-f0-9]{24}",p.name))
+        checkouts=sorted(p for p in Path.home().iterdir() if SOURCE_NAME.fullmatch(p.name))
+    except ERRORS:
+        return removed, [parent.name]
+
+    def includes_source(root):
+        return source.is_relative_to(root) or root.is_relative_to(source)
+
+    def attempt(kind, root, verify, protected):
+        if includes_source(root):
+            return
+        try:
+            check(not any(root.is_relative_to(p) or p.is_relative_to(root) for p in protected))
+            snapshot=verify(root)
+            check(upgrade_idle(root,snapshot))
+            check(verify(root)==snapshot)
+            check(upgrade_idle(root,snapshot))
+            remove_verified(kind,root,snapshot)
+            check(not os.path.lexists(root))
+            removed.append(root.name)
+        except ERRORS:
+            # A failed removal may have removed some verified files. Do not
+            # widen the deletion or retry an incomplete tree on later setup.
+            retained.append(root.name)
+
+    def verify_backup(root):
+        safe(root,True)
+        return backup(root)
+
+    try:
+        pinned=sources(parent/"sources.json")
+    except ERRORS:
+        pinned={}
+    old_names={".project-monitor-client-"+revision[:12] for revision in KNOWN}
+    def verify_checkout(root):
+        if root.name == ".project-monitor-client":
+            # An ordinary checkout at the old generic name is ambiguous.
+            # Only an exact prior dedicated-source record authorizes pruning.
+            check(pinned.get(root.name) in KNOWN)
+        else:
+            check(root.name in old_names)
+        head,snapshot=checkout(root,KNOWN)
+        check(pinned.get(root.name,head)==head)
+        return snapshot
+
+    try:
+        with protected_roots() as protected:
+            for root in backups:
+                attempt("backups",root,verify_backup,protected)
+            for root in checkouts:
+                attempt("checkouts",root,verify_checkout,protected)
+    except (*ERRORS, sqlite3.Error):
+        retained.extend(p.name for p in (*backups,*checkouts)
+                        if not includes_source(p) and p.name not in removed)
+    # The legacy generic repository path does not have a dedicated-source
+    # enrollment record. Preserve it, even if the old launcher was retired.
+    if not includes_source(legacy()) and os.path.lexists(legacy()):
+        retained.append(legacy().name)
+    return sorted(removed), sorted(set(retained))

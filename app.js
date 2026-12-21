@@ -4,6 +4,7 @@ const modal = el('modal');
 let launchCode = location.hash.slice(1);
 history.replaceState(null, '', '/');
 let token = '';
+let documentId=null, activation=null;
 const expired = 'This tab has no active session. Open Project Monitor from its shortcut and use the Chrome window it opens. A copied address cannot open local controls.';
 async function activate() {
   if (launchCode) {
@@ -73,19 +74,61 @@ function dialog(title,path,body) {
   if (!modal.open) modal.showModal();
 }
 async function api(payload) {
-  if (!token || disconnected) throw lostSession();
+  const id=documentId;
+  const failure=()=>documentId===id && id?lostSession():new Error(expired);
+  if (!id || !token || disconnected) throw failure();
   let r;
   try {
-    r=await fetch('/control',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',
-      headers:{'Content-Type':'application/json','X-Project-Monitor':token},body:JSON.stringify(payload)});
-  } catch { throw lostSession(); }
-  if (r.status===403 || r.status===410) throw lostSession();
+    r=await control(payload);
+  } catch { throw failure(); }
+  if(documentId!==id)throw Error(expired);
+  if (r.status===403 || r.status===410) throw failure();
   const data=await r.json();
-  if (r.status===409 && data.error==='The installation changed. Reopen Project Monitor.') throw lostSession();
+  if(documentId!==id)throw Error(expired);
+  if (r.status===409 && data.error==='The installation changed. Reopen Project Monitor.') throw failure();
   if (data.error && !(payload.action==='status' && data.state==='done')) throw Error(data.error);
   if (!r.ok) throw Error(expired);
   return data;
 }
+function control(payload,keepalive=false) {
+  return fetch('/control',{method:'POST',mode:'same-origin',credentials:'omit',redirect:'error',keepalive,
+    headers:{'Content-Type':'application/json','X-Project-Monitor':token},body:JSON.stringify(payload)});
+}
+function detachDocument(id) {
+  if(id && token)control({action:'detach_document',document:id},true).catch(()=>{});
+}
+async function enterDocument() {
+  // A duplicate tab or a reload has a fresh document ID, even when Chrome
+  // restores the same authenticated session from sessionStorage.
+  const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+  documentId=id;
+  lock(true);
+  try {
+    if(!activation)activation=activate();
+    await activation;
+    if(documentId!==id){detachDocument(id);return;}
+    const response=await control({action:'attach_document',document:id});
+    const data=await response.json();
+    if(documentId!==id)return;
+    if(!response.ok || data.attached!==true)throw Error(expired);
+    await refresh();
+  } catch {
+    // A delayed response for a page that was already hidden must not erase
+    // the refreshed document's sessionStorage token.
+    if(documentId===id)lostSession();
+  }
+}
+window.addEventListener('pagehide',()=>{
+  const id=documentId;
+  documentId=null;
+  detachDocument(id);
+});
+window.addEventListener('pageshow',event=>{
+  if(event.persisted){
+    if(modal.open)modal.close();
+    enterDocument();
+  }
+});
 const clientNames={codex:'Codex',claude:'Claude Code','claude,codex':'Claude Code + Codex'};
 const actions={
   setup:['Connect & Start'],
@@ -309,6 +352,7 @@ function pairing(code) {
 }
 async function execute(data,path,current) {
   if (busy) return;
+  const id=documentId;
   lock(true);
   banner();
   dialog(data.action==='pick'?'Choose a folder':actions[data.action][0],path,
@@ -316,6 +360,7 @@ async function execute(data,path,current) {
   let result, pickRequest, cancelling=false;
   try {
     result=current || await api(data);
+    if(documentId!==id)return;
     if (result.state==='busy' && result.action==='pick' && result.request) {
       const request=pickRequest=result.request;
       const cancel=button('Cancel',async()=>{
@@ -331,7 +376,9 @@ async function execute(data,path,current) {
       if (result.enrolling && el('pair')) dialog('Pairing approved',path,'Completing enrollment…');
       if (result.pair && !el('pair')) pairing(result.pair);
       await new Promise(resolve=>setTimeout(resolve,result.pair?1200:350));
+      if(documentId!==id)return;
       result=await api({action:'status'});
+      if(documentId!==id)return;
       if (pickRequest && result.request!==pickRequest) {
         result=undefined;
         throw Error('Folder selection changed in another tab. Refresh to continue.');
@@ -339,8 +386,9 @@ async function execute(data,path,current) {
     }
     if (result.error) throw Error(result.error);
     banner(result.message);
-  } catch (e) { banner(e.message,true); }
-  finally { el('inputs').replaceChildren(); modal.close(); lock(false); }
+  } catch (e) { if(documentId===id)banner(e.message,true); }
+  finally { if(documentId===id){el('inputs').replaceChildren(); modal.close(); lock(false);} }
+  if(documentId!==id)return;
   if(result?.uninstalled) {
     token='';
     try { sessionStorage.removeItem('launch'); } catch {}
@@ -415,17 +463,20 @@ function card(row) {
   return card;
 }
 async function refresh(recover=true) {
+  const id=documentId;
   lock(true);
   try {
     if (recover) {
       const current=await api({action:'status'});
+      if(documentId!==id)return;
       if (current.state==='busy') {
         lock(false);
         return execute({action:'status'},'',current);
       }
       if (current.error) banner(current.error,true);
     }
-    const {rows,platform,review}=await api({action:'list'});
+    const {rows,platform,review,setupProbe}=await api({action:'list'});
+    if(documentId!==id)return;
     currentRows=rows;reviewToken=review;
     el('platform').textContent=({darwin:'THIS MAC',linux:'THIS LINUX COMPUTER',win32:'THIS WINDOWS PC'})[platform]||'THIS COMPUTER';
     el('count').textContent=rows.length;
@@ -441,7 +492,11 @@ async function refresh(recover=true) {
       el('folders').append(empty);
     }
     lock(false);
+    // Setup's one-time readiness proof is optional. Failure to confirm it
+    // must not disconnect an otherwise usable dashboard.
+    if(setupProbe===true)control({action:'ready'}).catch(()=>{});
   } catch(e) {
+    if(documentId!==id)return;
     el('folders').replaceChildren();
     banner(e.message,true);
     el('refresh').disabled=false;
@@ -459,5 +514,4 @@ el('exit').onclick=async()=>{
     document.body.replaceChildren(node('main','Dashboard closed. Your recording and sharing choices remain in effect. You can close this tab.','container'));
   } catch(e) {banner(e.message,true);}
 };
-lock(true);
-activate().then(()=>refresh()).catch(lostSession);
+enterDocument();
