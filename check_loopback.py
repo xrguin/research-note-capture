@@ -55,6 +55,9 @@ with tempfile.TemporaryDirectory() as home:
     call('add',409,path=str(project),confirmed=True,clients='codex',alias='Paper-bridge')
     # Cancelling never accepts a late pick or grants a reusable handle.
     release=threading.Event()
+    inspected=[]
+    suggestions=gui_actions.suggestions
+    gui_actions.suggestions=lambda path: inspected.append(path) or {}
     server.session.choose=lambda: (release.wait(3),project)[1]
     call('pick',409,path=str(project))
     active=call('pick')
@@ -62,7 +65,10 @@ with tempfile.TemporaryDirectory() as home:
     call('cancel_pick',403,{'Origin':'null'},request=active['request'])
     call('cancel_pick',request=active['request'])
     release.set()
-    assert 'picked' not in wait() and server.session.pick is None
+    cancelled=wait()
+    assert 'picked' not in cancelled and server.session.pick is None
+    assert not inspected and active['request']==cancelled['request']
+    gui_actions.suggestions=suggestions
     assert not call('list')['rows']
     call('cancel_pick',409,request=active['request'])
     server.session.choose=lambda:project
@@ -71,6 +77,13 @@ with tempfile.TemporaryDirectory() as home:
         return wait()['picked']['key']
     def add(key,expected=200,confirmed=True):
         call('add',expected,key=key,confirmed=confirmed,clients='codex',alias='Paper-bridge')
+    finished=call('pick')
+    late=wait()
+    assert late['request']==finished['request']!=cancelled['request']
+    call('cancel_pick',409,request=cancelled['request'])
+    call('cancel_pick',request=finished['request'])
+    assert 'picked' not in call('status') and server.session.pick is None
+    add(late['picked']['key'],409)
     add(pick(),409,False)
     key=pick()
     project.rename(project.with_name('other'))

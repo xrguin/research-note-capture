@@ -20,6 +20,8 @@ CLIENTS = ("codex","claude","claude,codex")
 
 def select_folder(cancel=None):
     # The picker is a separate process. Cancel only the child started here.
+    if cancel and cancel.is_set():
+        return None
     end=time.monotonic()+300
     with subprocess.Popen([sys.executable,"-I","-B",str(HERE/"dashboard.py"),"--picker"],
                           stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
@@ -109,17 +111,19 @@ class Session:
         try:
             if op=="pick":
                 chosen=self.choose(self.cancel) if self.choose is select_folder else self.choose()
-                if chosen is not None:
+                if chosen is not None and not self.cancel.is_set():
                     if (not chosen.is_absolute() or not chosen.is_dir() or chosen.resolve()!=chosen or
                             chosen in (HERE,Path.home(),chosen.parent) or chosen in HERE.parents or HERE in chosen.parents):
                         raise Problem("Choose a dedicated project folder outside the application directory.")
                     info=chosen.stat()
+                    key=secrets.token_hex(16)
+                    picked={"key":key,"path":str(chosen),"name":chosen.name}
+                    if hasattr(self.api, "suggestions") and not self.cancel.is_set():
+                        picked.update(self.api.suggestions(chosen))
                     with self.lock:
-                        key=secrets.token_hex(16)
-                        self.pick=(key,chosen,info)
-                    result["picked"]={"key":key,"path":str(chosen),"name":chosen.name}
-                    if hasattr(self.api, "suggestions"):
-                        result["picked"].update(self.api.suggestions(chosen))
+                        if not self.cancel.is_set():
+                            self.pick=(key,chosen,info)
+                            result["picked"]=picked
             else:
                 # Task Scheduler runs on this worker thread, not the desktop main thread.
                 if op in ("setup","connect","remove","uninstall") and sys.platform=="win32":
@@ -141,6 +145,8 @@ class Session:
                 if op=="pick" and self.cancel.is_set():
                     self.pick=None
                     result={"message":"Folder selection cancelled. Nothing was added."}
+                if op=="pick":
+                    result.update(action="pick",request=self.task["request"])
                 if op=="uninstall" and "message" in result:
                     self.removed=True
                     result["uninstalled"]=True
@@ -158,10 +164,13 @@ class Session:
                 return self.task or {"state":"idle"}
             if op=="cancel_pick":
                 if (set(data)!={"action","request"} or not self.task or
-                        self.task.get("state")!="busy" or self.task.get("action")!="pick"
+                        self.task.get("action")!="pick" or
+                        (self.task.get("state")!="busy" and not (self.pick and self.task.get("picked")))
                         or self.task.get("request")!=data["request"]):
                     raise Problem("No matching folder selection is open.")
                 self.cancel.set()
+                self.pick=None
+                self.task.pop("picked",None)
                 return {}
             if op=="cancel" and self.task and self.task.get("pair"):
                 self.cancel.set()

@@ -245,12 +245,13 @@ async function execute(data,path,current) {
   banner();
   dialog(data.action==='pick'?'Choose a folder':actions[data.action][0],path,
     data.action==='pick'?'Select a Git project in the file picker. You can review it before enabling recording.':'Working on this folder…');
-  let result;
+  let result, pickRequest, cancelling=false;
   try {
     result=current || await api(data);
     if (result.state==='busy' && result.action==='pick' && result.request) {
-      const request=result.request;
+      const request=pickRequest=result.request;
       const cancel=button('Cancel',async()=>{
+        cancelling=true;
         cancel.disabled=true;
         try { await api({action:'cancel_pick',request}); }
         catch(e) { if (cancel.isConnected) {cancel.disabled=false;el('dialogStatus').textContent=e.message;} }
@@ -263,6 +264,10 @@ async function execute(data,path,current) {
       if (result.pair && !el('pair')) pairing(result.pair);
       await new Promise(resolve=>setTimeout(resolve,result.pair?1200:350));
       result=await api({action:'status'});
+      if (pickRequest && result.request!==pickRequest) {
+        result=undefined;
+        throw Error('Folder selection changed in another tab. Refresh to continue.');
+      }
     }
     if (result.error) throw Error(result.error);
     banner(result.message);
@@ -274,7 +279,7 @@ async function execute(data,path,current) {
     document.body.replaceChildren(node('main',result.message+' You can close this tab.','container'));
     return;
   }
-  if (result?.picked) {
+  if (result?.picked && !cancelling) {
     // Reloaded tabs need the list behind the picker review, even if dismissed.
     if (data.action==='status') await refresh(false);
     addProject(result.picked);

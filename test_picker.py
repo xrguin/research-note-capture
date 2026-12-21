@@ -12,6 +12,12 @@ class Picker(unittest.TestCase):
         proc.returncode=0
         return proc
 
+    def test_pre_cancel_does_not_spawn(self):
+        stop=threading.Event()
+        stop.set()
+        with patch.object(dashboard.subprocess, "Popen", side_effect=AssertionError("Unexpected picker")):
+            self.assertIsNone(dashboard.select_folder(stop))
+
     def test_cancel_during_wait_ends_this_child(self):
         stop=threading.Event()
         proc=self.child()
