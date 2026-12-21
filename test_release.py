@@ -146,6 +146,42 @@ class ReleaseTests(unittest.TestCase):
         self.probe.assert_not_called()
         self.assertFalse(install.location().exists())
 
+    def test_busy_directory_moves_receipt_last_and_preserves_locked_files(self):
+        self.run_setup()
+        runtime = install.location()
+        original = install.manifest(runtime)
+        stage = self.home/"pending"/"new"
+        stage.parent.mkdir(mode=0o700)
+        backup = stage.parent/"previous"
+        shutil.copytree(runtime, stage)
+        replacement = dict(original, instance="b"*32)
+        (stage/install.RECEIPT).write_text(json.dumps(replacement))
+        rename = Path.rename
+        locked = [runtime/"gui_actions.py", stage/"index.html", stage.parent]
+        for block in [*locked, None]:
+            with self.subTest(block=block):
+                moved = []
+                def move(path, dest):
+                    if path == block:
+                        raise PermissionError("Synthetic busy file")
+                    moved.append((path, dest))
+                    return rename(path, dest)
+                with patch.object(Path, "rename", move):
+                    if block:
+                        with self.assertRaises(PermissionError):
+                            install._replace_in_directory(stage, runtime, original, backup)
+                        self.assertEqual(install.manifest(runtime),original)
+                        self.assertEqual(install.manifest(stage),replacement)
+                        self.assertFalse(backup.exists())
+                    else:
+                        install._replace_in_directory(stage, runtime, original, backup)
+                        self.assertEqual(install.manifest(runtime),replacement)
+                        self.assertEqual(moved[0][0],runtime/install.RECEIPT)
+                        self.assertEqual(moved[-2][1],runtime/install.RECEIPT)
+                        copies = list(runtime.parent.glob("rollback-*"))
+                        self.assertEqual(len(copies),1)
+                        self.assertEqual(install.manifest(copies[0]/"previous"),original)
+
     def test_cleanup_failure_never_reports_complete(self):
         with patch.object(assets, "prune_upgrades", return_value=([], ["old-version"])):
             self.assertEqual(self.run_setup(), 2)
@@ -188,7 +224,7 @@ os.chdir(Path.home())
 import dashboard, gui_actions
 session=dashboard.Session(gui_actions, None)
 print('active',flush=True)
-input()
+if input()=='skip': sys.exit(0)
 try:
     session.handle({'action':'list'})
 except dashboard.Problem as exc:
@@ -213,7 +249,7 @@ else:
                     assert not list(runtime.parent.glob("rollback-*"))
                     assert install.inspect_install(HERE, python)[0]=="Already current"
                 finally:
-                    old.communicate("\n", timeout=20)
+                    old.communicate("\n" if install.manifest(runtime)["instance"]!=previous["instance"] else "skip\n", timeout=20)
                 assert old.returncode==0, old.returncode
             print("PASS real previous runtime and idle session",version,system,flush=True)
 

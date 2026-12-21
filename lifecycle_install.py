@@ -276,11 +276,65 @@ def _promote(stage,target,previous,backup, *, direct=False, python=None):
         raise setup.SetupError("Close the other dashboard only if it is busy. Let active delivery finish and retry Setup.") from e
 
 
+def _replace_in_directory(stage, target, previous, backup):
+    """A Windows venv launcher can hold the directory even after Python chdirs.
+
+    Leave that directory in place. Withdraw the old receipt before changing
+    any code and publish the new receipt last. Never force a locked file.
+    """
+    check(set(previous["files"]) == set(FILES))
+    check(manifest(target) == previous)
+    replacement = manifest(stage)
+    verify_launcher(target, previous)
+    rollback = target.parent / ("rollback-" + secrets.token_hex(12))
+    check(not os.path.lexists(rollback))
+    backup.mkdir(mode=0o700)
+    saved, placed = [], []
+    try:
+        (backup/"labpilot").mkdir(mode=0o700)
+        for name in (RECEIPT, *FILES):
+            check(not os.path.lexists(backup/name))
+            (target/name).rename(backup/name)
+            saved.append(name)
+        check(manifest(backup) == previous)
+        for name in (*FILES, RECEIPT):
+            check(not os.path.lexists(target/name))
+            (stage/name).rename(target/name)
+            placed.append(name)
+        check(manifest(target) == replacement)
+        verify_launcher(target, replacement)
+        (stage/"labpilot").rmdir()
+        stage.rmdir()
+        backup.parent.rename(rollback)
+    except BaseException:
+        # If even recovery is blocked, leave the private journal and all
+        # remaining files intact. A later installer refuses an interrupted swap.
+        stage.mkdir(mode=0o700, exist_ok=True)
+        (stage/"labpilot").mkdir(mode=0o700, exist_ok=True)
+        for name in reversed(placed):
+            check(not os.path.lexists(stage/name))
+            (target/name).rename(stage/name)
+        for name in reversed(saved):
+            check(not os.path.lexists(target/name))
+            (backup/name).rename(target/name)
+        check(manifest(target) == previous)
+        if (backup/"labpilot").exists():
+            (backup/"labpilot").rmdir()
+        backup.rmdir()
+        raise
+
+
 def _swap_verified(stage, target, previous, backup):
     check(_read_manifest(target,tuple(previous["files"]))==previous)
     verify_launcher(target,previous)
     check(not os.path.lexists(backup))
-    target.rename(backup)
+    try:
+        target.rename(backup)
+    except PermissionError as exc:
+        if (setup.native_platform() == "windows" and getattr(exc, "winerror", None) == 32
+                and PREVIOUS.get(map_digest(previous["files"])) in ("51957ad", "2b1ade4")):
+            return _replace_in_directory(stage, target, previous, backup)
+        raise
     try:
         check(not os.path.lexists(target))
         stage.rename(target)

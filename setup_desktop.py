@@ -201,6 +201,8 @@ def spawn_dashboard(root, python, system, *, probe=None):
     options = dict(cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, close_fds=True)
     if system == "windows":
+        # The venv launcher waits for Python. Keep its cwd out of the runtime.
+        options["cwd"] = Path.home()
         options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
