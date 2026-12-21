@@ -69,6 +69,29 @@ class WindowsPermissions(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform=="win32","Requires native Windows and pywin32")
 class NativeWindows(unittest.TestCase):
+    def test_private_directory_descriptor(self):
+        import win32api, win32security as w
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp).resolve()/"Private"
+            path.mkdir(mode=0o700)
+            sd=w.GetFileSecurity(str(path),w.OWNER_SECURITY_INFORMATION | w.DACL_SECURITY_INFORMATION)
+            token=w.OpenProcessToken(win32api.GetCurrentProcess(),8)
+            uid=w.GetTokenInformation(token,w.TokenUser)[0]
+            acl=sd.GetSecurityDescriptorDacl()
+            labels={w.ConvertSidToStringSid(uid):"login",ADMIN:"administrators",SYSTEM:"system",
+                    OWNER_RIGHTS:"owner-rights","S-1-3-0":"creator-owner"}
+            def label(sid):
+                return labels.get(w.ConvertSidToStringSid(sid),"other")
+            print("Fixture owner",label(sd.GetSecurityDescriptorOwner()),
+                  "owner equals login",sd.GetSecurityDescriptorOwner()==uid,
+                  "default token owner",label(w.GetTokenInformation(token,w.TokenOwner)),
+                  "elevated",bool(w.GetTokenInformation(token,w.TokenElevation)),flush=True)
+            print("Fixture permissions",[(entry[0],entry[1],label(entry[-1])) for entry in
+                                          (acl.GetAce(i) for i in range(acl.GetAceCount()))],flush=True)
+            self.assertEqual(w.ACCESS_ALLOWED_ACE_TYPE,0)
+            self.assertEqual(w.ACCESS_DENIED_ACE_TYPE,1)
+            self.assertTrue(desktop.check_owner(path,private=True))
+
     def test_clean_and_retry(self):
         for retry in (False,True):
             with self.subTest(retry=retry), tempfile.TemporaryDirectory() as tmp:
