@@ -110,12 +110,99 @@ def exact_root(root):
     return root
 
 
+CLI_FAILURES = {
+    "Stopped. Keep the helper checkout and research project separate.":
+        "Select the exact research folder, separate from the Project Monitor checkout.",
+    "Stopped. Run from a dedicated research project folder.":
+        "Select the exact Git research folder and retry.",
+    "Stopped. Existing capture files found. No new installation.":
+        "Review the existing capture files in the selected folder. Use Manage → Update helper for a verified existing installation.",
+    "Stopped. Git 2.28 or newer is required.":
+        "Check that Git 2.28 or newer is installed and available to the approved Python environment.",
+    "Stopped. Use Python 3.13+ on Windows for a private capture folder.":
+        "Run Setup with the approved Windows Python 3.13 or newer environment.",
+    "Stopped. Install pywin32 in this Python for Windows permission checks.":
+        "Check that pywin32 is available in the approved Windows Python environment and rerun Setup with that interpreter.",
+    "Stopped. Windows private folder permissions could not be verified.":
+        "Windows could not verify the private capture folder permissions. Use your normal Windows login and review the selected folder's ownership and permissions before retrying.",
+    "Stopped. Expected unlinked Claude rules directories.":
+        "Review the existing project-local Claude Code rules directories for links and access conflicts.",
+    "Stopped. Existing Claude capture rule is customized or linked. Review manually.":
+        "Review the existing Claude Code capture rule before retrying.",
+    "Stopped. The instruction file must be a regular, unlinked file.":
+        "Review the selected folder's project instruction file and verify that it is a regular, unlinked file.",
+    "Stopped. Shadowed capture rule. Review AGENTS.md and AGENTS.override.md.":
+        "Review AGENTS.md and AGENTS.override.md for conflicting capture rules.",
+    "Stopped. Existing capture rule differs from this version. Review before installing.":
+        "Review the existing project capture rule and helper version before retrying.",
+    "Stopped. Existing custom capture instructions found. Review before installing.":
+        "Review the existing custom capture instructions before retrying.",
+    "Stopped. Expected regular, unlinked project instructions.":
+        "Review the project instruction files and verify that they are regular, unlinked files.",
+    "Stopped. A capture rule exists outside the active instruction file. Review manually.":
+        "Review which project instruction file is active and which contains the capture rule.",
+    "Stopped. Missing capture instructions. Review manually.":
+        "Review the existing installation and its missing capture instructions before retrying.",
+    "Stopped. Missing, edited or duplicate capture rule. Review manually. No files replaced.":
+        "Review the existing capture instructions and resolve missing, edited or duplicate rules.",
+    "Stopped. Expected a regular unlinked file.":
+        "Review the managed files for links or other access conflicts.",
+    "Stopped. Project files changed during update.":
+        "Finish other work on the selected folder, then review the helper update again.",
+    "Stopped. Expected an installed capture helper.":
+        "Verify that the selected folder has an installed capture helper.",
+    "Stopped. Unknown installation.":
+        "Review the original helper version and installation receipt before retrying.",
+    "Stopped. Expected an intact, unlinked installation.":
+        "Verify the existing helper files against the installation receipt and review any linked files.",
+    "Stopped. Local helper edits detected. Nothing replaced.":
+        "Review local helper edits against the approved installation before updating.",
+    "Stopped. Folder identity changed during update":
+        "Verify the selected folder identity and reopen its existing dashboard entry.",
+    "Stopped. Project instructions changed during setup.":
+        "Review the selected folder's instructions after other edits finish, then retry.",
+    "Missing time zone data for America/Indiana/Indianapolis.":
+        "Check that time zone data is available in the approved Python environment, then retry.",
+    "Review --preview-update and update the installed pause guard first.":
+        "Use Manage → Update helper to review and update the installed helper before enabling hooks.",
+    "Hook setup or access stopped. Check the installation, recording state, local Git exclusions and native hook settings.":
+        "Check the installed helper, recording state, local Git exclusions and the selected client's hook settings.",
+    "Setup stopped. Check folder access, Git and SQLite.":
+        "Check access to the selected folder, the approved Git installation and SQLite availability.",
+    "Sender stopped. Check registration, unique ID and workspace readiness.":
+        "Review the local registration, project alias and workspace readiness.",
+}
+
+
 def cli(root, *args):
     # Invoke only the trusted distribution, never Python or scripts in a selected folder.
-    cmd = [sys.executable, "-I", "-B", str(INSTALLER), *args]
-    result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
-    require(result.returncode == 0,
-            "Local setup unavailable. Check the folder, existing managed files, and helper version.")
+    stages = {
+        ("--hooks", "preview"): ("PM-HOOK-PREVIEW", "Check the installed helper and client hook settings before retrying."),
+        ("--hooks", "enable"): ("PM-HOOK-ENABLE", "Review the installed helper and selected client's hook settings, then retry Enable recording."),
+        ("--hooks", "disable"): ("PM-HOOK-DISABLE", "Review the existing client hook settings, then retry Disable hooks."),
+        ("--preview-update",): ("PM-HELPER-PREVIEW", "Review the existing helper and its installation receipt before retrying Update helper."),
+        ("--update",): ("PM-HELPER-UPDATE", "Review the existing helper, access and installation receipt before retrying Update helper."),
+        ("--install",): ("PM-ADD-INSTALL", "Check the selected folder, private folder permissions and existing managed files before retrying Add Project."),
+        ("--project",): ("PM-ADD-PREVIEW", "Check the selected Git folder, approved Python and project instructions before retrying Add Project."),
+    }
+    code, guidance = stages.get(args[:2], stages.get(args[:1],
+        ("PM-LOCAL-HELPER", "Check the selected folder, helper version and local registration before retrying.")))
+    # UTF-8 mode applies inside isolated Python too, including non-ASCII Windows
+    # folder names. The subprocess output stays private to the wrapper.
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(INSTALLER), *args]
+    try:
+        result = subprocess.run(cmd, cwd=root, capture_output=True, encoding="utf-8", timeout=120)
+    except subprocess.TimeoutExpired:
+        raise GuiError(f"{code}: The helper did not finish in time. {guidance}") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise GuiError(f"{code}: The helper could not be started or read. {guidance}") from None
+    if result.returncode != 0:
+        # The installer emits one known English line for these failures. Any
+        # other output, including paths, tracebacks, warnings, or partial
+        # matches, falls back to the fixed stage guidance.
+        line = result.stderr[:-2] if result.stderr.endswith("\r\n") else result.stderr.removesuffix("\n")
+        detail = CLI_FAILURES.get(line, guidance)
+        raise GuiError(f"{code}: {detail}")
     return result.stdout
 
 

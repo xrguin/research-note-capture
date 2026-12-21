@@ -120,6 +120,7 @@ class NativeWindows(unittest.TestCase):
             pass
         for label, clients, share in (("Ordinary", "codex", True),
                                       ("New Study", "claude,codex", True),
+                                      ("Fictional-项目", "codex", True),
                                       ("Trial", "claude", False)):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp).resolve()
@@ -138,6 +139,31 @@ class NativeWindows(unittest.TestCase):
                     self.assertEqual(gui.client_flags(root),clients)
                     self.assertIn(str(root),gui.local_rows())
                     self.assertFalse((home/"other-project").exists())
+
+    def test_local_and_connected_choices(self):
+        # Exercise the real Windows helper, synthetic pairing, and chat consent.
+        from test_dual_capture import DualCapture
+        import gui_actions as gui
+        import subprocess
+        for mode in ("local", "chats", "summaries"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                home=Path(tmp).resolve()
+                self.other=home/"Fictional Project"
+                self.other.mkdir()
+                with patch.dict(os.environ, HOME=str(home), USERPROFILE=str(home)):
+                    git,env=desktop.git_command()
+                    subprocess.run([*git,"init","-q","--template=","--initial-branch=main","."],
+                                   cwd=self.other,env=env,check=True)
+                    if mode=="local":
+                        with patch.object(gui.relay,"request",side_effect=AssertionError("No relay requests")):
+                            gui.perform("add",self.other,alias="Other",clients="claude,codex")
+                        self.assertFalse((home/".project-monitor-sender").exists())
+                    else:
+                        DualCapture.connect_mock(self,setup=True,share=mode=="chats")
+                    row,=gui.list_folders()
+                    self.assertEqual(row["clients"],"claude,codex")
+                    self.assertEqual(bool(row["connected"]),mode!="local")
+                    self.assertEqual(bool(row["chats"]),mode=="chats")
 
     def test_clean_and_retry(self):
         import win32api, win32security as w

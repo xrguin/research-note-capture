@@ -131,7 +131,7 @@ function addProject(row) {
     return input;
   }
   const modes=node('fieldset','','modes');
-  modes.append(node('legend','What to share when connected'));
+  modes.append(node('legend','Share with Connect & Start'));
   function mode(labelText, selected) {
     const label=node('label',labelText);
     const radio=node('input');
@@ -139,11 +139,11 @@ function addProject(row) {
     label.prepend(radio); modes.append(label);
     return radio;
   }
-  const notes=mode('Summaries only',true);
+  mode('Summaries only',true);
   const share=mode('Chats + summaries',false);
   el('inputs').append(modes);
   const match=row.github && choice('Group matching GitHub copies on the website using a repository hash');
-  el('inputs').append(node('p','Connect starts background delivery. Detailed summaries can include questions and ideas. Chats include new prompts and final replies after website approval. Lab members can read shared content in ChatGPT. No old chats or source files are imported.','sub'));
+  el('inputs').append(node('p','Keep local records here without pairing or uploading. Connect & Start sends updates in the background. Detailed summaries can include questions and ideas. Chat sharing includes new prompts and final replies after website approval. Lab members can read shared content in ChatGPT. No old chats or source files are imported.','sub'));
   const local=button('Keep local',()=>start(false));
   function start(connect) {
     if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(alias.value)) {
@@ -155,7 +155,6 @@ function addProject(row) {
     if(connect)Object.assign(data,{share:share.checked,match:!!match?.checked});
     execute(data,row.path);
   }
-  notes.onchange=share.onchange=()=>{local.disabled=share.checked;};
   el('buttons').append(button('Change folder',()=>execute({action:'pick'})),button('Cancel',()=>modal.close()),local,
     button('Connect & Start',()=>start(true),'primary'));
 }
