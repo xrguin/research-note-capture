@@ -18,13 +18,21 @@ import setup_desktop as setup
 
 REMOTE = "https://github.com/xrguin/research-note-capture.git"
 BRANCH = "test/local-dashboard"
+LEGACY_EOL_REVISION = "9f3963f4adbe9fabb5d2ae4d00cfe66bbd4e6c5c"
+# Only the two Git control files in this revision had no EOL rule.
+# Pin their exact all-CRLF variants. Never normalize a user's working tree.
+LEGACY_CRLF = {
+    ".gitattributes": "96c93b76829759bc765d7d733d5cfa13129c2fee7eb606ef3836e66c5fa5a1f0",
+    ".gitignore": "623c9a2bc3a3163d4c13fcb28c511d53a69d6b1502f9409ded814ef3a9f3afc6",
+}
 KNOWN = {
+    "14255a10511f5de6b90cebb6ce380281acde7b55",
     "2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123",
     "51957ad4554da556e59664088d9adfd349d96aa6",
     "e121eaec1c549a58ac18c833211055ae407e85d7",
     install.DIRECT_COMMIT, "0ea8a0a4e43ba7f5e61e62e9cd8d63011729ce7e",
     "52f297cfb57d0f68b873a909b45effe38861ccf4", "32bad93bd40074bfd487b4da67cde2898e932d8a",
-    "9f3963f4adbe9fabb5d2ae4d00cfe66bbd4e6c5c", "8d7221cc8bbd2350d3ee2cc6341642a75bfbfa09",
+    LEGACY_EOL_REVISION, "8d7221cc8bbd2350d3ee2cc6341642a75bfbfa09",
 }
 SOURCE_NAME = re.compile(r"\.project-monitor-client(?:-[a-f0-9]{12})?")
 HEX = r"[a-f0-9]{40}"
@@ -152,7 +160,7 @@ def metadata(name, folder):
         r"objects/(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:idx|pack|rev))",name))
 
 
-def checkout(repo, revisions, *, enrolling=False):
+def checkout(repo, revisions, *, enrolling=False, retiring=False):
     safe(repo, True)
     config(repo)
     db = repo/".git"
@@ -204,13 +212,19 @@ def checkout(repo, revisions, *, enrolling=False):
             return repo/name in entries
         return name in (dirs if folder else files)
     snapshot = tree(repo,permit)
+    converted = set()
     for name,(mode,blob) in files.items():
         path = repo/name
         check(path in snapshot and path.is_file())
         if os.name != "nt":
             check(bool(path.stat().st_mode & 0o100) == (mode == "100755"))
         data = path.read_bytes()
-        check(hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest() == blob)
+        if hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data).hexdigest() != blob:
+            check(retiring and not enrolling and head == LEGACY_EOL_REVISION and
+                  repo.name == ".project-monitor-client-" + head[:12] and
+                  LEGACY_CRLF.get(name) == hashlib.sha256(data).hexdigest())
+            converted.add(name)
+    check(not converted or converted == set(LEGACY_CRLF))
     return head,snapshot
 
 
@@ -464,7 +478,7 @@ def protected_roots():
         yield roots
 
 
-def prune_upgrades(source):
+def prune_upgrades(source, *, reasons=None):
     """Remove only unchanged old versions after verified setup, under its exclusive lock."""
     source=Path(source)
     check(source.is_absolute() and source.resolve()==source)
@@ -482,19 +496,31 @@ def prune_upgrades(source):
     def includes_source(root):
         return source.is_relative_to(root) or root.is_relative_to(source)
 
+    def idle_or_fail(root, snapshot):
+        if not upgrade_idle(root,snapshot):
+            raise BlockingIOError("Cannot prove exclusive access")
+
     def attempt(kind, root, verify, protected):
         if includes_source(root):
             return
         try:
+            reason = "protected project location"
             check(not any(root.is_relative_to(p) or p.is_relative_to(root) for p in protected))
+            reason = "version or files could not be verified"
             snapshot=verify(root)
-            check(upgrade_idle(root,snapshot))
+            idle_or_fail(root, snapshot)
+            reason = "files changed during checks"
             check(verify(root)==snapshot)
-            check(upgrade_idle(root,snapshot))
+            idle_or_fail(root, snapshot)
+            reason = "removal interrupted"
             remove_verified(kind,root,snapshot)
             check(not os.path.lexists(root))
             removed.append(root.name)
-        except ERRORS:
+        except ERRORS as error:
+            if reasons is not None:
+                if isinstance(error, (BlockingIOError, PermissionError, subprocess.TimeoutExpired)):
+                    reason = "in use or access could not be verified"
+                reasons[ascii(root.name)[1:-1]] = reason
             # A failed removal may have removed some verified files. Do not
             # widen the deletion or retry an incomplete tree on later setup.
             retained.append(root.name)
@@ -518,7 +544,7 @@ def prune_upgrades(source):
             check(pinned.get(root.name) in KNOWN)
         else:
             check(root.name in old_names)
-        head,snapshot=checkout(root,KNOWN)
+        head,snapshot=checkout(root,KNOWN,retiring=True)
         check(pinned.get(root.name,head)==head)
         return snapshot
 

@@ -69,6 +69,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "1537103cecfb96de24cb96af7450e389da8d2e522bdf5d4f802c5849d8e6af33": "14255a1",
     "62107104b22ee0d7970d8302275e7a02e83d660f1dd2d605684989ca1f546f0a": "2b1ade4",
     "76178b5ce9866696f2ac036bef258d7e428c4939334e2269975cf941abb25394": "51957ad",
     "2ffe400a655e952133ca9956143dddb12f0f548841495660fceb9747068a4758": "e121eae",

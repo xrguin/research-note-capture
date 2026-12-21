@@ -94,7 +94,8 @@ def apply_release(source, revision, python, system, *, new_env=False):
         await_chrome(runtime, python, system, lock, instance)
         verify_source(source, revision)
         validate_runtime(source, python, instance)
-        removed, retained = assets.prune_upgrades(source)
+        reasons = {}
+        removed, retained = assets.prune_upgrades(source, reasons=reasons)
         validate_runtime(source, python, instance)
         print("Already current. Verified runtime, launcher and Chrome ·", revision[:12])
         print("Removed verified obsolete copies:", len(removed))
@@ -102,10 +103,10 @@ def apply_release(source, revision, python, system, *, new_env=False):
             print("Removed:", name)
         if retained:
             for name in retained:
-                print("Retained for review (changed, in use or unverified):", name)
+                print("Retained:", name, "-", reasons.get(name, "could not verify safe removal"))
             print("PM-RETAINED: Installation verified. Cleanup incomplete. Preserve the remaining files.")
             return 2
-    print("PM-READY: Local controls · 20 verified. Upgrade cleanup complete.")
+    print("PM-READY: Local controls · 20.1 verified. Upgrade cleanup complete.")
     return 0
 
 

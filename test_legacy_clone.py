@@ -46,6 +46,12 @@ def run(bundle):
                 converted.append(filename)
         assert sorted(converted) == [b".gitattributes", b".gitignore"], converted
         print("Verified exactly two CRLF metadata files from the legacy checkout", flush=True)
+        try:
+            assets.checkout(old, {REVISION})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Active source verification must stay byte exact")
         # Report class of handle failure only, never local paths.
         if os.name == "nt":
             for path in [old, *old.rglob("*")]:
@@ -62,6 +68,14 @@ def run(bundle):
                 assert assets.prune_upgrades(HERE) == ([], [old.name])
                 assert target.read_bytes() == altered
                 target.write_bytes(original)
+        rules = old/".gitattributes"
+        original = rules.read_bytes()
+        rules.write_bytes(original.replace(b"\r\n",b"\n"))
+        assert assets.prune_upgrades(HERE) == ([], [old.name])
+        rules.write_bytes(original)
+        with rules.open("rb") as held:
+            assert assets.prune_upgrades(HERE) == ([], [old.name])
+            assert held.read() == original
         assert assets.prune_upgrades(HERE) == ([old.name], [])
         assert not old.exists()
         print("PASS removed only the verified, idle historical checkout")

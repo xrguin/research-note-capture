@@ -159,7 +159,10 @@ class UpgradePruneTests(unittest.TestCase):
                 (old/"cache").write_text("arrived during upgrade")
             return root!=blocked
         self.idle.side_effect=probe
-        self.assertEqual(self.prune(),([clean.name],sorted([old.name,blocked.name])))
+        reasons={}
+        self.assertEqual(assets.prune_upgrades(self.source,reasons=reasons),([clean.name],sorted([old.name,blocked.name])))
+        self.assertIn("access",reasons[blocked.name])
+        self.assertIn("changed",reasons[old.name])
         self.assertEqual((old/"cache").read_text(),"arrived during upgrade")
         self.assertTrue(blocked.is_dir())
 
