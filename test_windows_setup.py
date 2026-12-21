@@ -188,7 +188,7 @@ class NativeWindows(unittest.TestCase):
     def test_native_releases(self):
         import subprocess
         for script, mode in (("test_tab_session.py", "-v"), ("test_release.py", "-v"),
-                             ("test_release.py", "--native-upgrade")):
+                             ("test_release.py", "--native-upgrade"), ("test_legacy_clone.py", "--verify")):
             subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
                            env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
 

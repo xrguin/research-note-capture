@@ -37,6 +37,8 @@ jobs:
         run: |
           python -I -B release_lint.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B test_legacy_clone.py --stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123")) {
             $zip = $rev.Substring(0,7) + ".zip"
             git archive --format=zip --output=$zip $rev
@@ -107,6 +109,8 @@ jobs:
           python -I -B test_release.py -v
           python -I -B test_release.py --native-upgrade
           python -I -B test_upgrade_prune.py -v
+          python -I -B test_legacy_clone.py --stage
+          python -I -B test_legacy_clone.py --verify
       - name: Verify Ubuntu project setup, local control, consent, capture and removal
         shell: bash
         run: |
