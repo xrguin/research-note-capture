@@ -53,6 +53,19 @@ with tempfile.TemporaryDirectory() as home:
         call('list',403,h)
     assert not call('list')['rows']
     call('add',409,path=str(project),confirmed=True,clients='codex',alias='Paper-bridge')
+    # Cancelling never accepts a late pick or grants a reusable handle.
+    release=threading.Event()
+    server.session.choose=lambda: (release.wait(3),project)[1]
+    call('pick',409,path=str(project))
+    active=call('pick')
+    call('cancel_pick',409,request='stale')
+    call('cancel_pick',403,{'Origin':'null'},request=active['request'])
+    call('cancel_pick',request=active['request'])
+    release.set()
+    assert 'picked' not in wait() and server.session.pick is None
+    assert not call('list')['rows']
+    call('cancel_pick',409,request=active['request'])
+    server.session.choose=lambda:project
     def pick():
         call('pick')
         return wait()['picked']['key']

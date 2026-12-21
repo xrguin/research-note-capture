@@ -159,7 +159,8 @@ class Launchers(unittest.TestCase):
 
     def test_local_dashboard_with_missing_delivery_dependencies(self):
         for check, result in [(True, 1), (False, 0)]:
-            with (patch.object(setup, "native_platform", return_value="mac"),
+            with (patch.object(Path, "home", return_value=self.base),
+                  patch.object(setup, "native_platform", return_value="mac"),
                   patch("lifecycle_install.install",return_value=self.root),
                   patch.object(setup, "console_python", return_value=self.python),
                   patch.object(setup, "validate_checkout"),

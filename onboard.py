@@ -209,7 +209,7 @@ def connect(root, alias, origin, authorize_chats):
         run(root, "--register-sender", alias, "--include-discussion")
     run(root, "--connect-project", origin, "--join-timer", "--setup-future-discussion", alias, "--ensure-sender")
     print("Check the next sender report on the website. To opt in to future chats, separately choose "
-          "Actual chats + summaries, save the project, then run share here.")
+          "Chats + summaries, save the project, then run share here.")
 
 
 def main():

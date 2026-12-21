@@ -386,7 +386,8 @@ def main(argv=None):
             print("Chrome dashboard and delivery prerequisites are ready.")
             print("Credential access and pairing will be checked when you explicitly connect.")
             return 0
-        if delivery and (lifecycle_install.location()/"installed.json").is_file():
+        if delivery and ((lifecycle_install.location()/"installed.json").is_file()
+                         or existing_path(lifecycle_install.launcher_path(system))):
             raise SetupError("Resolve the reported prerequisites before updating an installed client.")
         root = lifecycle_install.install(root, python)
         launcher = install_launcher(root, python, system, Path.home())

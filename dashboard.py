@@ -18,12 +18,29 @@ ACTIONS = {"setup","add","start","pause","resume","stop_sharing","resume_sharing
            "share","unshare","update","forget","remove","uninstall"}
 CLIENTS = ("codex","claude","claude,codex")
 
-def select_folder():
-    result = subprocess.run([sys.executable, "-I", "-B", str(HERE/"dashboard.py"), "--picker"],
-                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=300,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    value = json.loads(result.stdout)
-    return Path(value) if value else None
+def select_folder(cancel=None):
+    # The picker is a separate process. Cancel only the child started here.
+    end=time.monotonic()+300
+    with subprocess.Popen([sys.executable,"-I","-B",str(HERE/"dashboard.py"),"--picker"],
+                          stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as child:
+        try:
+            while not (cancel and cancel.is_set()):
+                if time.monotonic()>=end:
+                    raise Problem("The folder picker timed out. Choose Add Project to try again.")
+                try:
+                    result,_=child.communicate(timeout=.2)
+                except subprocess.TimeoutExpired:
+                    continue
+                if child.returncode:
+                    raise Problem("The folder picker could not open. Check Python and Tk in Setup.")
+                value=json.loads(result)
+                return Path(value) if value else None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    return None
 
 def picker():
     import tkinter as tk
@@ -91,7 +108,7 @@ class Session:
         result={}
         try:
             if op=="pick":
-                chosen=self.choose()
+                chosen=self.choose(self.cancel) if self.choose is select_folder else self.choose()
                 if chosen is not None:
                     if (not chosen.is_absolute() or not chosen.is_dir() or chosen.resolve()!=chosen or
                             chosen in (HERE,Path.home(),chosen.parent) or chosen in HERE.parents or HERE in chosen.parents):
@@ -121,6 +138,9 @@ class Session:
                              if op=="pick" else "The operation could not finish. Refresh to check the folder before retrying.")}
         finally:
             with self.lock:
+                if op=="pick" and self.cancel.is_set():
+                    self.pick=None
+                    result={"message":"Folder selection cancelled. Nothing was added."}
                 if op=="uninstall" and "message" in result:
                     self.removed=True
                     result["uninstalled"]=True
@@ -136,6 +156,13 @@ class Session:
             self.last=time.monotonic()
             if op=="status":
                 return self.task or {"state":"idle"}
+            if op=="cancel_pick":
+                if (set(data)!={"action","request"} or not self.task or
+                        self.task.get("state")!="busy" or self.task.get("action")!="pick"
+                        or self.task.get("request")!=data["request"]):
+                    raise Problem("No matching folder selection is open.")
+                self.cancel.set()
+                return {}
             if op=="cancel" and self.task and self.task.get("pair"):
                 self.cancel.set()
                 self.task.pop("pair",None)
@@ -176,6 +203,9 @@ class Session:
                 self.review=None
                 self.pick=None
             elif op=="pick":
+                if set(data)!={"action"}:
+                    raise Problem("Open the local folder picker.")
+                self.cancel=threading.Event()
                 self.pick=None
             elif op in ("add","setup"):
                 if not self.pick or self.pick[0]!=key:
@@ -208,8 +238,10 @@ class Session:
                 self.cancel=threading.Event()
                 opts.update(origin="https://project-monitor-inbox.xrhek.workers.dev",match=data.get("match") is True,pairing=self.pairing,cancel=self.cancel)
             self.task={"state":"busy","action":op}
+            if op=="pick":
+                self.task["request"]=secrets.token_hex(16)
             threading.Thread(target=self.run,args=(op,root,opts),daemon=True).start()
-            return {"state":"busy"}
+            return dict(self.task)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):

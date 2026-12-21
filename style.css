@@ -1,4 +1,4 @@
-:root{color-scheme:light;--ink:#193640;--muted:#506873;--line:#d5e2e3;--teal:#06695d;--mint:#ddf6ed}
+:root{color-scheme:only light;--ink:#193640;--muted:#506873;--line:#d5e2e3;--teal:#06695d;--mint:#ddf6ed}
 *{box-sizing:border-box}
 body{margin:0;background:#f4f8f8;color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
 .container{width:min(970px,92%);margin:auto}
@@ -94,3 +94,15 @@ input:not([type=checkbox]),select{min-height:54px;font-size:18px}
 #modal .dialogActions{gap:8px}
 #inputs label:has(input[type=checkbox]){margin-top:10px}
 @media(max-height:610px){.dialogActions{position:static}}
+
+#recovery{max-width:660px;margin:32px auto;padding:clamp(22px,4vw,42px)}
+#recovery h1{font-size:clamp(25px,4vw,32px);margin:.3em 0 .7em}
+#recovery p{margin-bottom:16px}
+#add:disabled{background:#e4eeec;color:#2d4b50;opacity:1;border-color:#a9c5c0}
+#add:enabled{color:#fff;background:#006958}
+#add:enabled:hover{background:#004c40}
+.modes{display:flex;flex-wrap:wrap;gap:10px;border:0;margin:16px 0 0;padding:0;min-width:0}
+.modes legend{padding:0;font-weight:600;font-size:16px}
+#inputs .modes label{display:flex;gap:10px;flex:1 1 200px;align-items:center;margin:7px 0 0;border:1px solid #b2c9cc;border-radius:10px;min-height:56px;padding:10px;cursor:pointer}
+#inputs .modes label:has(input:checked){color:#064d43;border-color:#006958;background:#eaf7f2}
+#inputs .modes input[type=radio]{width:20px;height:20px;min-height:20px;padding:0;margin:0;accent-color:#006958;flex-shrink:0}

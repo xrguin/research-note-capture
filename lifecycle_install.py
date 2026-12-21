@@ -1,6 +1,7 @@
 """Only a private installed runtime and a verified launcher belong to the app.
 The checkout, interpreter, Git projects, website and OS accounts are independent.
 """
+from contextlib import contextmanager
 from pathlib import Path
 import hashlib
 import json
@@ -57,11 +58,99 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "ff176d47f50b081f7df5efb550bcf7096d6c12354486fadbd87df8893fcfcf97": "9f3963f",
     "08fcd35dca16ed7b8da7536dd6a784a0b3e78c7dcb0fc41f8ab5b1db3e988f7d": "0ea8a0a",
     "37c21788fdbfabce122a43736dfde63c3aa5e4d2691eb6228a8d4902b3ee7701": "52f297c",
     "d616fd2d8d5f9b92915a9480029cc7d415d6a65f7ab776a8ba056c7cd76ee704": "32bad93",
 }
 LEGACY_FILES = tuple(p for p in FILES if p!="chrome_launch.py")
+
+
+DIRECT_COMMIT = "349c4c5527f357abbc675031e0549eb9a36ec249"
+DIRECT_DIGEST = "80b3d78a9b780a4c666534ea8c30efe4725659c34ad2e3b6b9c7b768616d2172"
+DIRECT_PYTHON = Path("/opt/anaconda3/bin/python3")
+DIRECT_STATUS = "Verified direct Mac launcher upgrade from " + DIRECT_COMMIT[:7]
+DIRECT_FILES = (
+    ".gitattributes", ".gitignore", "AGENTS.md", "CLAUDE.md", "DRAFTING_RULE.md", "README.md",
+    "SOURCE_SETUP.md", "app.js", "chat_extras.py", "check_loopback.py", "codex_note.py",
+    "conversation_hooks.py", "dashboard.py", "desktop_jobs.py", "desktop_support.py",
+    "github_sender.py", "gui_actions.py", "index.html", "install_capture.py",
+    "labpilot/__init__.py", "labpilot/engine.py", "labpilot/localgit.py",
+    "labpilot/note_transport.py", "labpilot/notes.py", "labpilot/render.py", "onboard.py",
+    "project_timer.py", "relay_sender.py", "requirements-desktop.txt", "setup_desktop.py",
+    "single_user.py", "style.css", "test_desktop.py", "test_gui_actions.py", "test_setup_desktop.py",
+)
+
+
+def map_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def verify_direct_head(repo):
+    git = repo / ".git"
+    check(git.is_dir() and git.resolve() == git)
+
+    def read(path):
+        check(path.resolve() == path and setup.ordinary_path(path) and path.stat().st_size < 1048576)
+        return path.read_text(encoding="ascii").splitlines()
+
+    head, = read(git / "HEAD")
+    if head == DIRECT_COMMIT:
+        return
+    match = re.fullmatch(r"ref: (refs/heads/[a-zA-Z0-9_./-]+)", head)
+    check(match is not None)
+    ref = match.group(1)
+    check(all(part not in ("", ".", "..") for part in ref.split("/")))
+    if os.path.lexists(git / ref):
+        check(read(git / ref) == [DIRECT_COMMIT])
+    else:
+        check([line for line in read(git / "packed-refs") if line.endswith(" " + ref)]
+              == [DIRECT_COMMIT + " " + ref])
+
+
+def verify_direct_launcher():
+    repo = Path.home() / "Applications" / "research-note-capture"
+    app = launcher_path("mac")
+    try:
+        check(repo.resolve() == repo and repo.is_dir() and desktop.check_owner(repo))
+        verify_direct_head(repo)
+        check(map_digest({p: digest(repo / p) for p in DIRECT_FILES}) == DIRECT_DIGEST)
+        check(DIRECT_PYTHON.is_file() and os.access(DIRECT_PYTHON, os.X_OK))
+        check(verify_launcher(repo, {"python": str(DIRECT_PYTHON)}) == app)
+        for path in (app, app / "Contents", app / "Contents/MacOS", app / "Contents/Info.plist",
+                     app / "Contents/MacOS/launcher"):
+            check(desktop.check_owner(path))
+    except (OSError, ValueError) as error:
+        raise setup.SetupError("The existing Mac shortcut or its original checkout could not be verified. "
+                               "Keep the installation and review the conflict.") from error
+    return app
+
+
+@contextmanager
+def direct_idle(registry):
+    import desktop_jobs as jobs
+    import gui_actions
+    import relay_sender as relay
+
+    if registry is not None:
+        for table in ("projects", "desktop_job", "desktop_basic_job", "timer_projects"):
+            if relay.table_exists(registry, table) and registry.execute(
+                    "SELECT 1 FROM " + table + " LIMIT 1").fetchone():
+                raise setup.SetupError("The direct Mac installation has registered folders or scheduled work. "
+                                       "Keep the existing installation and review its sender before upgrading.")
+    # The old release bound hooks to its source interpreter and install_capture.py.
+    # A selection may own hooks. Do not open those projects or their client settings.
+    with gui_actions.index() as index:
+        if index is not None and index.execute("SELECT 1 FROM selected LIMIT 1").fetchone():
+            raise setup.SetupError("The direct Mac installation has selected folders that may use its original hooks. "
+                                   "Keep the installation and review those bindings before upgrading.")
+        directory, plist, domain, destination = jobs.mac_paths()
+        if (directory.resolve() != directory or (directory.exists() and
+                (not directory.is_dir() or not desktop.check_owner(directory))) or os.path.lexists(plist)):
+            raise setup.SetupError("An existing or redirected Mac sender configuration needs review before upgrading.")
+        if not jobs.mac_service_missing(jobs.launchctl("print", destination, check=False), domain):
+            raise setup.SetupError("The existing Mac sender could not be confirmed inactive. Keep the installation.")
+        yield
 
 
 def identify(target, verified):
@@ -70,10 +159,11 @@ def identify(target, verified):
     check(target.resolve()==target and target.is_dir() and desktop.check_owner(target,private=True))
     if os.path.lexists(target/"chrome_launch.py"):
         previous = manifest(target)
-        check(previous["files"]==verified)
-        return "current", previous
-    previous = _read_manifest(target, LEGACY_FILES)
-    revision = PREVIOUS.get(hashlib.sha256(json.dumps(previous["files"],sort_keys=True).encode()).hexdigest())
+        if previous["files"] == verified:
+            return "current", previous
+    else:
+        previous = _read_manifest(target, LEGACY_FILES)
+    revision = PREVIOUS.get(map_digest(previous["files"]))
     if not revision:
         raise setup.SetupError("Unrecognized installation. Keep the current files and review this conflict.")
     return revision, previous
@@ -93,6 +183,15 @@ def inspect_install(source, python):
     app=launcher_path(platform)
     check(app.parent.resolve()==app.parent)
     if os.path.lexists(app):
+        if receipt is None and platform == "mac":
+            verify_direct_launcher()
+            import github_sender as sender
+            try:
+                with sender.registry() as registry, direct_idle(registry):
+                    pass
+            except sqlite3.Error as error:
+                raise setup.SetupError("The original folder index or sender registry is busy or unreadable.") from error
+            return DIRECT_STATUS, None, verified
         if receipt is None:
             raise setup.SetupError("A shortcut exists without a verified runtime. Check for a legacy installation before continuing.")
         verify_launcher(target,receipt)
@@ -105,8 +204,37 @@ def inspect_install(source, python):
     return status,receipt,verified
 
 
-def _promote(stage,target,previous,backup):
-    if previous is None:
+def _promote_direct(stage, target, python):
+    pending = stage.parent
+    backup = pending / "previous.app"
+    app = verify_direct_launcher()
+    replacement = setup.mac_launcher(target, python, pending)
+    rollback = target.parent / ("rollback-" + secrets.token_hex(12))
+    saved = installed = replaced = False
+    try:
+        check(not any(os.path.lexists(p) for p in (backup, target, rollback)))
+        app.rename(backup)
+        saved = True
+        stage.rename(target)
+        installed = True
+        check(not os.path.lexists(app))
+        replacement.rename(app)
+        replaced = True
+        check(verify(target) == app)
+        pending.rename(rollback)
+    except BaseException:
+        if replaced:
+            app.rename(replacement)
+        if installed:
+            target.rename(stage)
+        if saved:
+            check(not os.path.lexists(app))
+            backup.rename(app)
+        raise
+
+
+def _promote(stage,target,previous,backup, *, direct=False, python=None):
+    if previous is None and not direct:
         check(not os.path.lexists(target))
         stage.rename(target)
         return
@@ -118,7 +246,11 @@ def _promote(stage,target,previous,backup):
         with sender.registry() as db:
             if gui_actions.exclusive_registry(db):
                 raise setup.SetupError("An exclusive trial sender needs separate review. No upgrade was applied.")
-            check(_read_manifest(target,LEGACY_FILES)==previous)
+            if direct:
+                with direct_idle(db):
+                    _promote_direct(stage, target, python)
+                return
+            check(_read_manifest(target,tuple(previous["files"]))==previous)
             verify_launcher(target,previous)
             check(not os.path.lexists(backup))
             target.rename(backup)
@@ -145,7 +277,7 @@ def _promote(stage,target,previous,backup):
 def install(source, python):
     target=location()
     parent=target.parent
-    _,previous,verified=inspect_install(source,python)
+    status,previous,verified=inspect_install(source,python)
     if previous and previous["files"]==verified:
         return target
     parent.mkdir(mode=0o700, exist_ok=True)
@@ -162,13 +294,23 @@ def install(source, python):
         receipt=dict(files=verified,python=str(python),instance=secrets.token_hex(16))
         setup.write_exclusive(stage/RECEIPT,json.dumps(receipt,sort_keys=True).encode())
         manifest(stage)
-        _promote(stage,target,previous,backup)
-        if previous is None:
+        direct = status == DIRECT_STATUS
+        _promote(stage,target,previous,backup,direct=direct,python=python)
+        if previous is None and not direct:
             pending.rmdir()
     except BaseException:
         # Clean up only the files we just staged. Preserve a recovery copy
         # and stop if rollback was interrupted or unexpected data appeared.
-        if not os.path.lexists(backup) and pending.is_dir() and not pending.is_symlink():
+        if (not os.path.lexists(backup) and not os.path.lexists(pending/"previous.app")
+                and pending.is_dir() and not pending.is_symlink()):
+            replacement = pending / "Project Monitor.app"
+            if os.path.lexists(replacement):
+                setup.mac_launcher(target, python, pending, verify_only=True)
+                (replacement / "Contents/MacOS/launcher").unlink()
+                (replacement / "Contents/Info.plist").unlink()
+                (replacement / "Contents/MacOS").rmdir()
+                (replacement / "Contents").rmdir()
+                replacement.rmdir()
             if stage.is_dir() and not stage.is_symlink():
                 if (stage/"labpilot").is_dir() and not (stage/"labpilot").is_symlink():
                     for p in (*FILES,RECEIPT):
