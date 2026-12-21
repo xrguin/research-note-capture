@@ -85,7 +85,7 @@ jobs:
           export HOME="$(mktemp -d)"
           unset XDG_CONFIG_HOME XDG_DATA_HOME
           python -VV
-          python -I -B test_windows_setup.py -v ProjectSetup
+          python -I -B test_windows_setup.py -v ProjectSetup WindowsPermissions.test_offline_audit_requires_explicit_absolute_git
           python -I -B test_setup_desktop.py -v
           python -I -B test_dual_capture.py -v
           python -I -B test_lifecycle_folder.py -v

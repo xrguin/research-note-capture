@@ -12,7 +12,7 @@ If an older dashboard is open, use **Quit dashboard** in its original window bef
 
 If a previous setup reported “Installation changed” after creating a private Python environment, keep that environment and existing files. Use the fresh website prompt and the new checkout path. An earlier local clone can point to an older commit. Verify the new checkout with `git rev-parse HEAD`. Use the existing approved `~/.project-monitor-env/Scripts/python.exe` if available. Retry the check and normal setup from the new checkout under the original login. No permission changes or administrator elevation are needed. If a check still fails, report the PM error code and whether it happened during the check or installation. Do not reset, delete or change permissions to make a check pass.
 
-If the previous Windows version showed “Local setup unavailable” after **Connect & Start**, use the verified update in place. Check the dashboard for an existing entry before adding again. A local repair can change files outside the verified release. Keep those edits and stop on an integrity conflict. Never edit the installer receipt. A PM-ADD or PM-HOOK code identifies the failing step without exposing the selected path.
+If a previous Windows or Ubuntu version showed “Local setup unavailable” after **Connect & Start**, use the verified update in place. Check the dashboard for an existing entry before adding again. A local repair can change files outside the verified release. Keep those edits and stop on an integrity conflict. Never edit the installer receipt. A PM-ADD or PM-HOOK code identifies the failing step without exposing the selected path.
 
 ### Install or update
 

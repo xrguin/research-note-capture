@@ -46,6 +46,9 @@ class WindowsPermissions(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 offline_only("subprocess.Popen", (value, "git --version", None, {}))
         offline_only("subprocess.Popen", (git_executable(), "git --version", None, {}))
+        for event in ("os.posix_spawn", "os.exec", "os.system", "socket.connect"):
+            with self.assertRaises(RuntimeError):
+                offline_only(event, (git_executable(), (), {}))
 
     def test_current_login_and_cpython_private_directory(self):
         for version in ((3,13,0),(3,14,10)):

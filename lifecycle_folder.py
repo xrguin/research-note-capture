@@ -1,5 +1,6 @@
 """Local capture removal and explicit restoration, under the sender registry lock."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ from single_user import file_identity, workspace
 
 REMOVED = "desktop/removed-v1"
 PREEXISTING_RULE = "desktop/preexisting-rule"
+PM15_LOCALGIT_BYTES = 7652
+PM15_LOCALGIT_SHA256 = "a4036a430544091e2dff1aabf686057c3557b5c35cbb37c68eadecb31b9468fa"
 
 
 def require(condition):
@@ -170,11 +173,25 @@ def purge_inventory(root, pub, host):
     # SQLite owns this file and must remove it when the lock closes.
     inventory.pop(state / "lock.sqlite-journal", None)
     files = installer.payload()
+    # PM-15 installed the same seven other files but a different local Git
+    # helper. Recognize just those exact previously released bytes, and verify
+    # the original receipt against the entire resulting payload below.
+    name = "labpilot/localgit.py"
+    path = folder / name
+    require(path in inventory and stat.S_ISREG(inventory[path].st_mode))
+    with path.open("rb") as stream:
+        installed = stream.read(max(len(files[name]), PM15_LOCALGIT_BYTES) + 1)
+    if installed != files[name]:
+        require(len(installed) == PM15_LOCALGIT_BYTES and
+                hashlib.sha256(installed).hexdigest() == PM15_LOCALGIT_SHA256)
+        files[name] = installed
     files[installer.MANIFEST] = installer.hashes(files)
     files[".gitignore"] = b"*\n"
     for name, data in files.items():
         path = folder / name
-        require(path in inventory and path.is_file() and path.read_bytes() == data)
+        require(path in inventory and path.is_file())
+        with path.open("rb") as stream:
+            require(stream.read(len(data) + 1) == data)
     expected = {folder / name for name in files} | {folder / "labpilot", state}
     expected.update(state / name for name in ("profile.json", ".gitignore", "lock.sqlite", "publisher.sqlite",
                                                "host.sqlite", ".lab-notes", ".lab-notes/outbox"))

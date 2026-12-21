@@ -428,7 +428,10 @@ def install(root, label, apply, *, claude=False):
     git = git_executable()
     if not git:
         raise ValueError("Git 2.28 or newer is required.")
-    version = subprocess.check_output([git, "--version"], executable=git, timeout=10)
+    # Use the same explicit working directory as the other offline Git
+    # calls. On newer POSIX Python, an implicit cwd can also invoke
+    # os.posix_spawn, which remains forbidden by the offline audit hook.
+    version = subprocess.check_output([git, "--version"], executable=git, cwd=root, timeout=10)
     match = re.search(rb"git version (\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (2, 28):
         raise ValueError("Git 2.28 or newer is required.")
