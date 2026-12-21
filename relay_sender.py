@@ -591,7 +591,15 @@ def source_link(pub, project, slot, rev, automatic, origin, token, version):
 
 
 class AgentNotice(DeliveryError):
-    """A previously sealed exchange contains a machine-generated task notice."""
+    """A previously sealed exchange contains a filtered machine-generated notice."""
+
+
+class CrossSessionNotice(AgentNotice):
+    """A machine-only prompt whose previous manual grant can be verified."""
+
+    def __init__(self, grant):
+        super().__init__("Automated notification")
+        self.grant = grant
 
 
 class ChatBlocked(DeliveryError):
@@ -626,7 +634,9 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
                 raise ChatBlocked("seal_changed")
         require(client in hooks.CONFIG and hooks.configured(db, client) and
                 hooks.configured(db, "registration/" + str(seq)) == hooks.enrollment(pub))
-        if any(isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
+        cross_session = hooks.cross_session_prompt(client, question)
+        if (automatic and cross_session) or any(
+                isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
             raise AgentNotice("Automated notification")
         if not (hooks.allowed(question) and hooks.allowed(answer)):
             raise ChatBlocked("content_filter")
@@ -642,6 +652,8 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
     item = _sha(encode(["exchange-v1", workspace, thread, seq, asked]))
     payload, checksum = chat_payload(workspace, alias, thread, item, client, asked, answered, question, answer)
     approval = _sha(encode([account, origin, payload, hooks.enrollment(pub), pub.control("pause-epoch")]))
+    if cross_session:
+        raise CrossSessionNotice([seq, approval])
     return [seq, approval], payload, checksum
 
 
@@ -717,7 +729,13 @@ def deliver_exchange(project, account, origin, token, version):
             current, payload, expected = exchange(pub, host, account, project, origin, grant[0])
             require(current == grant)
             return payload, expected
-        data, expected = checked()
+        try:
+            data, expected = checked()
+        except CrossSessionNotice as notice:
+            # Retire only a matching historical grant, before any request.
+            require(notice.grant == grant and pub.control(sender.CHAT_GRANT) == pending)
+            pub.set_control(sender.CHAT_GRANT, "")
+            return None
         scope = dict(project=project[0], workspace=project[3], version=version)
         state = request(origin, "chat-check", token, scope)
         require(type(state.get("archive")) is int and type(state.get("version")) is int)

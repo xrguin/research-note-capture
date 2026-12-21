@@ -24,6 +24,10 @@ import lifecycle
 import relay_sender as relay
 
 
+CROSS_SESSION = ('<cross-session-message from="local_11111111-2222-4333-8444-555555555555" '
+                 'from-name="Fictional session">\nA research note.\n</cross-session-message>')
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Mac installed-command fixture")
 class DualCapture(unittest.TestCase):
     def setUp(self):
@@ -160,6 +164,47 @@ class DualCapture(unittest.TestCase):
                              [(None, None), (None, None), ("Normal question", None), (None, None),
                               ("Fictional public question", "Fictional public answer")])
 
+    def test_cross_session_filter_only_excludes_whole_claude_machine_prompts(self):
+        second = CROSS_SESSION.replace("555555555555", "666666666666").replace(
+            "Fictional session", "Another fictional session")
+        skipped = [CROSS_SESSION, " \n" + CROSS_SESSION + "\t\n" + second + "\n", CROSS_SESSION + second]
+        kept = [
+            "Explain this example:\n" + CROSS_SESSION,
+            CROSS_SESSION + "\nWhat does this mean?",
+            CROSS_SESSION + "\nA human request between notices.\n" + second,
+            "```xml\n" + CROSS_SESSION + "\n```",
+            "'" + CROSS_SESSION + "'",
+            CROSS_SESSION.replace("local_", "remote_"),
+            CROSS_SESSION.replace("11111111", "not_uuid"),
+            CROSS_SESSION.replace(' from-name="Fictional session"', ""),
+            CROSS_SESSION.replace("Fictional session", ""),
+            CROSS_SESSION.replace(' from-name=', ' extra="value" from-name='),
+            CROSS_SESSION.replace('"', "'"),
+            CROSS_SESSION.replace("cross-session-message", "Cross-session-message"),
+            CROSS_SESSION.replace("\nA research note.\n", second),
+            CROSS_SESSION.replace("</cross-session-message>", "</cross-session-message >"),
+            CROSS_SESSION.replace("</cross-session-message>", ""),
+            CROSS_SESSION.replace("<", "&lt;").replace(">", "&gt;"),
+        ]
+        for body in skipped:
+            with self.subTest(body=body):
+                self.assertTrue(hooks.cross_session_prompt("claude", body))
+                self.assertFalse(hooks.cross_session_prompt("codex", body))
+        self.emit("claude", hooks.PROMPT, 1, "An earlier human question")
+        for number, body in enumerate(skipped, 2):
+            self.turn("claude", number, body, "Machine response")
+        expected = [("claude", "An earlier human question", None)] + [("claude", None, None)] * len(skipped)
+        for number, body in enumerate(kept, 10):
+            with self.subTest(body=body):
+                self.assertFalse(hooks.cross_session_prompt("claude", body))
+                self.turn("claude", number, body, "An ordinary answer")
+            expected.append(("claude", body, "An ordinary answer"))
+        self.turn("claude", 30, "Show the envelope format", CROSS_SESSION)
+        self.turn("codex", 1, CROSS_SESSION, "Response to a quoted format")
+        expected.extend([("claude", "Show the envelope format", CROSS_SESSION),
+                         ("codex", CROSS_SESSION, "Response to a quoted format")])
+        self.assertEqual(self.rows(), expected)
+
     def connect_mock(self, setup=False, share=True):
         """Use the GUI's actual local pairing and consent logic with an in-memory relay."""
         versions = {}
@@ -258,6 +303,117 @@ class DualCapture(unittest.TestCase):
                         relay.exchange(pub, host, account, project, gui.ORIGIN, seq, automatic=stamp)
             self.assertCountEqual(payloads, [(c, "Future " + c + " question", "Future " + c + " answer")
                                             for c in ("codex", "claude")])
+
+    def test_sealed_legacy_cross_session_prompt_retires_after_integrity_check(self):
+        self.connect_mock()
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
+        since = int(datetime.now(timezone.utc).timestamp() * 1000)
+        with patch.object(relay, "auto_policy", return_value=since):
+            self.assertTrue(relay.sync_automatic(project, account, gui.ORIGIN, "fictional", 1, True))
+
+        with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db, db:
+            stamp = hooks.automatic_stamp(pub)
+            chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
+            # Simulate the previous hook release creating two sealed items before
+            # it knew about this machine notice format; use fictional content only.
+            with patch.object(hooks, "cross_session_prompt", return_value=False):
+                for reply in ("Legacy auto response", "Second legacy auto response"):
+                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.PROMPT, "prompt": CROSS_SESSION},
+                                 pub.control("pause-epoch"), hooks.enrollment(pub), stamp)
+                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.STOP, "last_assistant_message": reply},
+                                 pub.control("pause-epoch"), hooks.enrollment(pub), stamp)
+            first, second = [seq for seq, in db.execute("SELECT seq FROM turns ORDER BY seq")]
+            db.execute("UPDATE turns SET reply=? WHERE seq=?", ("Changed fictional answer", second))
+        self.turn("claude", 1, CROSS_SESSION, "A new machine response")
+        mixed_question = CROSS_SESSION + "\nFictional human question"
+        self.turn("claude", 2, mixed_question, CROSS_SESSION)
+        prefix = "auto-pending/" + stamp + "/"
+        with hooks.store(self.root) as db:
+            third, = db.execute("SELECT max(seq) FROM turns").fetchone()
+            pending = db.execute("SELECT key FROM controls WHERE key GLOB ?", (prefix + "*",)).fetchall()
+            self.assertCountEqual(pending, [(prefix + str(seq),) for seq in (first, second, third)])
+        info = {"version": 1, "auto_verified": 0}
+        drain = relay.ChatDrain(project, account, gui.ORIGIN, "fictional", info, None)
+        with drain.local():
+            self.assertEqual(drain.prefix, prefix)
+        with patch.object(relay, "request") as request:
+            drain.send_item(prefix + str(first))
+            request.assert_not_called()
+            with self.assertRaisesRegex(relay.ChatBlocked, "seal_changed"):
+                drain.send_item(prefix + str(second))
+            request.assert_not_called()
+        with hooks.store(self.root) as db:
+            self.assertIsNone(hooks.configured(db, prefix + str(first)))
+            self.assertIsNotNone(hooks.configured(db, prefix + str(second)))
+            self.assertEqual(db.execute("SELECT question FROM turns WHERE seq=?", (first,)).fetchone(),
+                             (CROSS_SESSION,))
+        with drain.local() as (pub, host):
+            _, payload, digest = relay.exchange(pub, host, account, project, gui.ORIGIN, third, automatic=stamp)
+        def request(origin, action, token, data, before):
+            self.assertEqual(action, "auto-chat")
+            self.assertEqual(data, dict(payload, version=1))
+            before()
+            return {"item": payload["item"], "digest": digest}
+        with patch.object(relay, "request", side_effect=request) as transport, \
+                patch.object(relay, "auto_policy", return_value=since):
+            drain.send_item(prefix + str(third))
+            transport.assert_called_once()
+        self.assertEqual(info["auto_verified"], 1)
+        self.assertEqual(payload["question"], mixed_question)
+        self.assertEqual(payload["answer"], CROSS_SESSION)
+        with hooks.store(self.root) as db:
+            self.assertIsNone(hooks.configured(db, prefix + str(third)))
+            self.assertIsNotNone(hooks.configured(db, prefix + str(second)))
+
+    def test_legacy_manual_cross_session_grant_retires_only_if_exact_and_registered(self):
+        self.connect_mock()
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
+        with sender.workspace(self.root / sender.STATE) as (pub, host):
+            registration = hooks.enrollment(pub)
+            chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
+            with patch.object(hooks, "cross_session_prompt", return_value=False):
+                with hooks.store(self.root) as db, db:
+                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.PROMPT, "prompt": CROSS_SESSION},
+                                 pub.control("pause-epoch"), registration)
+                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.STOP,
+                                                     "last_assistant_message": "Legacy response"},
+                                 pub.control("pause-epoch"), registration)
+                grant, _, _ = relay.exchange(pub, host, account, project, gui.ORIGIN, "latest")
+            pending = relay.encode(grant)
+            pub.set_control(sender.CHAT_GRANT, pending)
+            controls_before = dict(pub.db.execute("SELECT key,value FROM controls"))
+        seq = grant[0]
+        with patch.object(relay, "request") as transport:
+            # A changed answer must leave the immutable manual grant pending.
+            with hooks.store(self.root) as db, db:
+                db.execute("UPDATE turns SET reply=? WHERE seq=?", ("Changed fictional response", seq))
+            with self.assertRaises(relay.DeliveryError):
+                relay.deliver_exchange(project, account, gui.ORIGIN, "fictional", 1)
+            with sender.workspace(self.root / sender.STATE) as (pub, host):
+                self.assertEqual(dict(pub.db.execute("SELECT key,value FROM controls")), controls_before)
+
+            # A stale registration must also leave the grant pending, even when
+            # the saved question and answer match the original approval.
+            with hooks.store(self.root) as db, db:
+                db.execute("UPDATE turns SET reply=? WHERE seq=?", ("Legacy response", seq))
+                db.execute("UPDATE controls SET value=? WHERE key=?", ("fictional-stale", "registration/" + str(seq)))
+            with self.assertRaises(relay.DeliveryError):
+                relay.deliver_exchange(project, account, gui.ORIGIN, "fictional", 1)
+            with sender.workspace(self.root / sender.STATE) as (pub, host):
+                self.assertEqual(dict(pub.db.execute("SELECT key,value FROM controls")), controls_before)
+
+            with hooks.store(self.root) as db, db:
+                db.execute("UPDATE controls SET value=? WHERE key=?", (registration, "registration/" + str(seq)))
+            self.assertIsNone(relay.deliver_exchange(project, account, gui.ORIGIN, "fictional", 1))
+            transport.assert_not_called()
+        with sender.workspace(self.root / sender.STATE) as (pub, host):
+            controls_before[sender.CHAT_GRANT] = ""
+            self.assertEqual(dict(pub.db.execute("SELECT key,value FROM controls")), controls_before)
+        self.assertEqual(self.rows(), [("claude", CROSS_SESSION, "Legacy response")])
 
     def test_remove_retires_both_hooks_preserves_project_and_stops_stale_commands(self):
         for client in ("codex", "claude"):

@@ -23,6 +23,10 @@ MAX_INPUT = 1024 * 1024
 # Match only a machine envelope at the beginning. Keep ordinary questions
 # that quote a tag or discuss tasks. Keep this pattern in sync with the archive viewer.
 NOTICE = re.compile(r"^[\s\ufeff]*(?:<|&lt;)[ \t]*(?:task[-_ ](?:notification|update|board|list|result|status|id)|(?:sub[-_ ]?agent|agent)[-_ ](?:notification|message|update)|teammate[-_ ]message|system[-_ ]reminder|tool[-_ ]result|local-command-(?:stdout|stderr)|command-(?:name|message))(?=[\s/>]|&gt;)", re.I)
+CLAUDE_CROSS_SESSION_OPEN = re.compile(
+    r'\s*<cross-session-message from="local_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
+    r'[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" from-name="[^"<>\x00-\x1f\x7f]+">')
+CLAUDE_CROSS_SESSION_BOUNDARY = re.compile(r"(?P<close></cross-session-message>\s*)|</?cross-session-message")
 PRIVATE = re.compile(
     r"(?i)\[private\]|\boff the record\b|\b(?:do not|don['’]t|never) "
     r"(?:save|record|capture|log|archive|upload|share|send)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
@@ -274,6 +278,23 @@ def manage(root, mode, selected, replace):
               "Local hooks disabled. Saved turns retained.")
 
 
+def cross_session_prompt(client, body):
+    """Recognize a Claude prompt consisting entirely of machine session envelopes."""
+    if client != "claude" or not isinstance(body, str):
+        return False
+    offset = 0
+    while opening := CLAUDE_CROSS_SESSION_OPEN.match(body, offset):
+        # The next session tag must close this exact envelope. A nested or
+        # malformed tag, or any text between envelopes, is treated as human input.
+        boundary = CLAUDE_CROSS_SESSION_BOUNDARY.search(body, opening.end())
+        if not boundary or boundary.group("close") is None:
+            return False
+        offset = boundary.end()
+        if offset == len(body):
+            return True
+    return False
+
+
 def allowed(body):
     return (isinstance(body, str) and bool(body.strip()) and len(body.encode()) <= 128 * 1024
             and "\x00" not in body and not CREDENTIAL.search(body) and not PRIVATE.search(body)
@@ -311,7 +332,7 @@ def record(db, client, chat, event, epoch, registration, stamp=None):
                       "(? IS NULL OR turn=?) ORDER BY seq DESC LIMIT 1", (chat, turn, turn)).fetchone()
     if event["hook_event_name"] == PROMPT:
         body = event.get("prompt")
-        question = body if allowed(body) else None
+        question = body if allowed(body) and not cross_session_prompt(client, body) else None
         if last and (turn or (last[2] is None and last[1] == question and last[3] == epoch)):
             return
         row = db.execute("INSERT INTO turns(client,chat,turn,asked,question,epoch) VALUES (?,?,?,?,?,?)",
