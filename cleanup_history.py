@@ -167,7 +167,7 @@ def retained():
     rows=load(path)
     roots = [Path(name) for name in sorted(rows)]
     for root in roots:
-        require(root_id(root)==rows[str(root)])
+        require(os.path.lexists(root) and root_id(root)==rows[str(root)])
     require(not os.path.lexists(lock))
     return roots
 
