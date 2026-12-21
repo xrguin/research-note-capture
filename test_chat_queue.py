@@ -1,0 +1,236 @@
+"""One chat that cannot be sent never holds back the next. Real queue, fictional chats, fake website."""
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import conversation_hooks as hooks
+import github_sender as sender
+import gui_actions as gui
+import relay_sender as relay
+import test_dual_capture as base
+
+
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX installed-command fixture")
+class Queue(base.DualCapture):
+    """Shares the fixture of the capture tests, not their cases."""
+
+    def setUp(self):
+        super().setUp()
+        self.connect_mock()
+        with sender.registry() as db:
+            self.account = sender.sender_id(db)
+            self.project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
+        self.since = int(datetime.now(timezone.utc).timestamp() * 1000)
+        with patch.object(relay, "auto_policy", return_value=self.since):
+            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
+        self.passes = 0
+        self.site = {}      # question → reason of a refusal, or an exception to raise
+        self.received = []  # what the fake website stored
+
+    def chats(self, *numbers):
+        for n in numbers:
+            self.turn("claude", n, f"Question {n}", f"Answer {n}")
+
+    def seal_as_before(self, question, answer="Old reply"):
+        """A chat that an earlier client sealed, with text the present hooks would clean or refuse."""
+        with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db, db:
+            stamp, now = hooks.automatic_stamp(pub), datetime.now(timezone.utc).isoformat()
+            chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
+            seq = db.execute("INSERT INTO turns(client,chat,asked,question,answered,reply,epoch) VALUES ('claude',?,?,?,?,?,?)",
+                             (chat, now, question, now, answer, pub.control("pause-epoch"))).lastrowid
+            db.executemany("INSERT INTO controls VALUES (?,?)", [
+                (f"registration/{seq}", hooks.enrollment(pub)),
+                (f"auto-pending/{stamp}/{seq}", hooks.fingerprint(stamp, seq, "claude", chat, now, question, now, answer))])
+            return seq
+
+    def send(self, new_pass=True):
+        """One check of the timer: the real plan and the real queue. Only HTTPS is replaced."""
+        self.states = []
+        self.passes += new_pass
+
+        def request(origin, action, token, data, before=None):
+            if action == "auto-check":
+                return {"version": 1, "since": self.since}
+            if action == "chat-status":
+                self.states.append((data["state"], data.get("reason"), data["pending"]))
+                return {"version": 1}
+            self.assertEqual(action, "auto-chat")
+            before()
+            refusal = next((r for text, r in self.site.items() if text in data["question"]), None)
+            if isinstance(refusal, Exception):
+                raise refusal
+            if refusal:
+                raise relay.ChatRejected(refusal)
+            self.received.append((data["item"], data["question"], data["answer"]))
+            keys = ("workspace", "project", "thread", "item", "client", "asked", "answered", "question", "answer")
+            return {"item": data["item"], "digest": relay.chat_payload(*(data[k] for k in keys))[1]}
+
+        info = {"version": 1, "minutes": 60, "auto_verified": 0}
+        drains = []
+        with patch.object(relay, "request", side_effect=request), patch.object(relay.ChatDrain, "pinned"):
+            with sender.registry() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, version INTEGER, last_pass INTEGER)")
+                db.execute("INSERT OR IGNORE INTO relay_schedule VALUES (?,1,0)", (self.project[3],))
+                if new_pass:
+                    db.execute("DROP TABLE IF EXISTS relay_chat_schedule")
+                relay.plan_chats(db, drains, self.project, self.account, gui.ORIGIN, "fictional", info)
+            relay.drain_chats(drains, None, time.monotonic() + 60)
+        self.info = info
+        return [question for _, question, _ in self.received]
+
+    def aside(self):
+        with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db:
+            return [(row["seq"], row["reason"]) for row in relay.chats_set_aside(db, hooks.automatic_stamp(pub))]
+
+    def test_ordinary_chats_arrive_in_order(self):
+        self.chats(1, 2, 3)
+        self.assertEqual(self.send(), ["Question 1", "Question 2", "Question 3"])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+        self.assertEqual(self.aside(), [])
+
+    def test_a_chat_the_website_refuses_is_set_aside_and_the_others_arrive(self):
+        for number, reason in enumerate(("invalid_upload", "relay_limit")):
+            with self.subTest(reason=reason):
+                self.received.clear()
+                self.site = {"Question 2": reason}
+                self.chats(1, 2, 3)
+                self.assertEqual(self.send(), ["Question 1", "Question 3"])
+                self.assertEqual(self.states[-1][0], "blocked")
+                self.assertEqual(self.states[-1][2], 0)
+                self.assertEqual(len(self.aside()), number + 1)
+                self.assertEqual(self.aside()[-1][1], reason)
+        # The first reason stays on the website until someone decides. The chats are not sent again by themselves.
+        for new_pass in (False, True):
+            self.assertEqual(self.send(new_pass), ["Question 1", "Question 3"])
+            self.assertEqual(self.states[-1], ("blocked", "invalid_upload", 0))
+
+    def test_more_than_one_page_of_refused_chats_holds_nothing_back(self):
+        self.site = {"Refused": "invalid_upload"}
+        for n in range(1, 8):
+            self.turn("claude", n, f"Refused {n}", "Answer")
+        self.chats(8, 9)
+        self.assertEqual(self.send(), ["Question 8", "Question 9"])
+        self.assertEqual(len(self.aside()), 7)
+
+    def test_a_conflict_is_tried_on_three_passes(self):
+        self.site = {"Question 1": "upload_conflict"}
+        self.chats(1, 2)
+        self.assertEqual(self.send(), ["Question 2"])
+        self.assertEqual(self.states[-1], ("delayed", "upload_conflict", 1))
+        self.assertEqual(self.aside(), [])
+        self.send(new_pass=False)   # a check between two passes does not count
+        self.chats(3)
+        self.assertEqual(self.send(), ["Question 2", "Question 3"])
+        self.assertEqual(self.aside(), [])
+        self.send()
+        self.assertEqual([reason for _, reason in self.aside()], ["upload_conflict"])
+        self.assertEqual(self.states[-1], ("blocked", "upload_conflict", 0))
+
+    def test_a_conflict_that_goes_away_is_delivered(self):
+        self.site = {"Question 1": "upload_conflict"}
+        self.chats(1)
+        self.send()
+        self.site = {}
+        self.assertEqual(self.send(), ["Question 1"])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+
+    def test_network_and_permission_problems_still_stop_the_pass(self):
+        for refusal, reason in ((relay.DeliveryError("offline"), "upload_unconfirmed"),
+                                (relay.ChatRejected("access_denied"), "access_denied"),
+                                (relay.ChatRejected("relay_error"), "relay_error")):
+            with self.subTest(reason=reason):
+                self.received.clear()
+                self.site = {"Question 2": refusal}
+                self.chats(1, 2, 3)
+                self.assertEqual(self.send(), ["Question 1"])
+                self.assertEqual(self.states[-1], ("delayed", reason, 2))
+                self.assertEqual(self.aside(), [])
+                self.site = {}
+                self.assertEqual(self.send(), ["Question 1", "Question 2", "Question 3"])
+
+    def test_chats_stuck_in_the_earlier_client_arrive_after_the_update(self):
+        self.seal_as_before("Pasted with\r\na Windows line end")
+        self.chats(1)
+        self.assertEqual(self.send(), ["Pasted with\na Windows line end", "Question 1"])
+
+    def test_text_the_new_rule_keeps_local_is_set_aside_without_an_upload(self):
+        secret = self.seal_as_before("DB_PASSWORD=fictional1")
+        self.chats(1)
+        self.assertEqual(self.send(), ["Question 1"])
+        self.assertEqual(self.aside(), [(secret, "content_filter")])
+
+    def test_changed_and_oversized_chats_are_set_aside(self):
+        changed = self.seal_as_before("Sealed text")
+        with hooks.store(self.root) as db, db:
+            db.execute("UPDATE turns SET reply='Edited later' WHERE seq=?", (changed,))
+        large = self.seal_as_before("Long log\n" + "line of a fictional log\n" * 3500)
+        self.chats(1)
+        self.assertEqual(self.send(), ["Question 1"])
+        self.assertEqual(self.aside(), [(changed, "seal_changed"), (large, "markdown_limit")])
+        self.assertEqual(self.states[-1], ("blocked", "seal_changed", 0))
+
+    def test_a_clock_that_ran_backwards_does_not_block(self):
+        seq = self.seal_as_before("Asked before a clock change")
+        with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db, db:
+            stamp = hooks.automatic_stamp(pub)
+            db.execute("UPDATE turns SET answered='2026-01-01T00:00:00+00:00' WHERE seq=?", (seq,))
+            row = db.execute("SELECT seq,client,chat,asked,question,answered,reply FROM turns WHERE seq=?", (seq,)).fetchone()
+            db.execute("UPDATE controls SET value=? WHERE key=?", (hooks.fingerprint(stamp, *row), f"auto-pending/{stamp}/{seq}"))
+        self.assertEqual(self.send(), ["Asked before a clock change"])
+
+    def test_retry_sends_a_chat_once_and_keep_local_never(self):
+        self.site = {"Question 1": "invalid_upload", "Question 2": "invalid_upload"}
+        self.chats(1, 2, 3)
+        self.send()
+        (first, _), (second, _) = self.aside()
+        self.assertIn("next", gui.perform("retry_chat", self.root, chat=first))
+        self.assertIn("this computer", gui.perform("keep_chat", self.root, chat=second))
+        self.assertEqual(self.aside(), [])
+        self.site = {}
+        self.assertEqual(self.send(), ["Question 3", "Question 1"])
+        self.send()
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(len({item for item, _, _ in self.received}), 2)
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+        # Keeping a chat local leaves it in the local history.
+        self.assertIn(("claude", "Question 2", "Answer 2"), self.rows())
+        for action, chat in (("retry_chat", second), ("keep_chat", 999), ("retry_chat", "1"), ("keep_chat", True)):
+            with self.assertRaises(gui.GuiError):
+                gui.perform(action, self.root, chat=chat)
+
+    def test_the_local_dashboard_lists_chats_set_aside(self):
+        self.site = {"Question 2": "invalid_upload"}
+        self.turn("claude", 1, "Question 1", "Answer 1")
+        self.turn("codex", 1, "Question 2 " + "with many more words " * 20, "Answer 2")
+        self.send()
+        folder, = gui.list_folders()
+        chat, = folder["aside"]
+        self.assertEqual((chat["client"], chat["reason"]), ("codex", "invalid_upload"))
+        self.assertTrue(chat["text"].startswith("Question 2 with many") and len(chat["text"]) <= 90)
+        self.assertRegex(chat["asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertEqual(set(chat), {"chat", "client", "asked", "reason", "text"})
+
+    def test_ending_consent_drops_the_list_and_sends_nothing(self):
+        self.site = {"Question 1": "invalid_upload"}
+        self.chats(1)
+        self.send()
+        chat, = self.aside()
+        gui.perform("unshare", self.root)
+        folder, = gui.list_folders()
+        self.assertEqual(folder.get("aside", []), [])
+        with self.assertRaises(gui.GuiError):
+            gui.perform("retry_chat", self.root, chat=chat[0])
+        self.assertEqual(self.received, [])
+
+
+# The fixture class brings its own tests along. They already run in their own file.
+for name in [n for n in dir(base.DualCapture) if n.startswith("test_")]:
+    if name not in vars(Queue):
+        setattr(Queue, name, None)
+
+if __name__ == "__main__":
+    unittest.main()

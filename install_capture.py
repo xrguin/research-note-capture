@@ -327,7 +327,9 @@ def run(args):
     relay = is_relay_command(args)
     global_action = args.sender_status or args.send or relay
     if SOURCE is not None:
-        if not global_action and (SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
+        # A hook finds its project from its own pin. The working directory can be anywhere.
+        if not global_action and not args.receive_hook and (
+                SOURCE == root or SOURCE in root.parents or root in SOURCE.parents):
             raise ValueError("Keep the helper checkout and research project separate.")
         for name in (*FILES, *SHARED):
             path = SOURCE / name
@@ -349,7 +351,7 @@ def run(args):
     if args.hooks or args.receive_hook:
         import conversation_hooks
         if args.receive_hook:
-            return conversation_hooks.receive(root, *args.receive_hook)
+            return conversation_hooks.receive(*args.receive_hook)
         if args.hooks in ("preview", "enable"):
             name = "labpilot/engine.py"
             if conversation_hooks.regular(root / FOLDER / name).read_bytes() != payload()[name]:

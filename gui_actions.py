@@ -354,6 +354,7 @@ def list_folders():
                                         item["chats"] = (pub.control(sender.AUTO_GRANT) or "").startswith(ident+"/")
                                         if item["chats"]:
                                             item["synced"] = bool(pub.control(sender.AUTO_WINDOW))
+                                            item["aside"] = set_aside(root, pub)
                                             if not item["synced"] and re.fullmatch("[a-f0-9]{24}", row[3]):
                                                 item["reviewFolder"] = row[3]
                                     except sender.ERRORS:
@@ -368,6 +369,32 @@ def list_folders():
             if isinstance(exc, GuiError):
                 raise
             raise GuiError("Folder list unavailable. Retry when the sender is idle.") from None
+
+
+def set_aside(root, pub):
+    """Chats that could not be sent, with enough of the question to recognize each one."""
+    with hooks.store(root) as db:
+        found = []
+        for row in relay.chats_set_aside(db, hooks.automatic_stamp(pub)):
+            turn = db.execute("SELECT client,asked,question FROM turns WHERE seq=?", (row["seq"],)).fetchone()
+            if turn:
+                text = " ".join((turn[2] or "").split())
+                found.append(dict(chat=row["seq"], client=turn[0], asked=hooks.instant(turn[1]), reason=row["reason"],
+                                  text=text if len(text) <= 90 else text[:89] + "…"))
+        return found
+
+
+def decide(root, chat, retry):
+    """Only a person decides about a chat that was set aside."""
+    require(type(chat) is int and chat > 0, "Choose a chat from the list.")
+    with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
+        with hooks.store(root) as db, db:
+            stamp = hooks.automatic_stamp(pub)
+            require(any(row["seq"] == chat for row in relay.chats_set_aside(db, stamp)),
+                    "This chat is no longer in the list. Refresh to see the current state.")
+            relay.decide_set_aside(db, stamp, chat, retry=retry)
+    return ("The chat is sent again with the next check." if retry else
+            "The chat stays on this computer. It is never sent.")
 
 
 def same_directory(a, b):
@@ -556,6 +583,8 @@ def perform(action, root, **opts):
                 return connect(root, row, previous, **opts)
             if action in ("share", "unshare"):
                 return chats(root, action == "share", opts.get("clients"))
+            if action in ("retry_chat", "keep_chat"):
+                return decide(root, opts.get("chat"), action == "retry_chat")
             if action in ("stop_sharing", "resume_sharing"):
                 result = sender.sharing(root, "stop" if action == "stop_sharing" else "resume",
                                         registry_check=require_origin if action == "resume_sharing" else None)

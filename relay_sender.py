@@ -608,7 +608,7 @@ class ChatBlocked(DeliveryError):
 
 
 class ChatTooLarge(ChatBlocked):
-    """Keep a sealed oversized item locally without starving later turns."""
+    """A sealed chat above a size limit. It stays on the desktop."""
 
 
 def exchange(pub, host, account, project, origin, selection, *, automatic=None):
@@ -627,6 +627,8 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
                          "WHERE reply IS NOT NULL AND (? IS NULL OR seq=?) AND (? IS NULL OR client=?) "
                          "ORDER BY answered DESC, seq DESC LIMIT 1",
                          (number, number, source, source)).fetchone()
+        if automatic and row is None:
+            raise ChatBlocked("seal_changed")
         require(row is not None)
         seq, client, chat, asked, question, answered, answer = row
         if automatic:
@@ -639,16 +641,12 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
         if (automatic and cross_session) or any(
                 isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
             raise AgentNotice("Automated notification")
+        # An earlier client sealed text as it came. The website refuses some of its characters.
+        question, answer = hooks.clean(question), hooks.clean(answer)
         if not (hooks.allowed(question) and hooks.allowed(answer)):
             raise ChatBlocked("content_filter")
-    def instant(raw):
-        value = datetime.fromisoformat(raw)
-        require(value.tzinfo is not None)
-        return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    asked, answered = instant(asked), instant(answered)
-    require(asked <= answered)
-    for body in (question, answer):
-        require(not re.search(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", body))
+    asked, answered = hooks.instant(asked), hooks.instant(answered)
+    answered = max(asked, answered)  # the clock of the computer can be set back during a turn
     thread = thread_id(workspace, chat)
     item = _sha(encode(["exchange-v1", workspace, thread, seq, asked]))
     payload, checksum = chat_payload(workspace, alias, thread, item, client, asked, answered, question, answer)
@@ -867,6 +865,29 @@ def sync_automatic(project, account, origin, token, version, enabled):
 CHAT_PAGE = 5
 BOUNDARY = "auto-delivery-boundary"
 LAST_REQUEST = "auto-last-send-request"
+ASIDE, CONFLICT = "auto-aside/", "auto-conflict/"
+CONFLICT_PASSES = 3
+
+
+def chats_set_aside(db, stamp):
+    """Chats of the current consent that could not be sent. They wait for a decision on this computer."""
+    prefix = ASIDE + (stamp or "") + "/"
+    rows = db.execute("SELECT key,value FROM controls WHERE key GLOB ? ORDER BY CAST(substr(key,?) AS INTEGER)",
+                      (prefix + "*", len(prefix) + 1)).fetchall() if stamp else []
+    found = []
+    for key, value in rows:
+        reason, seal = json.loads(value)
+        found.append(dict(seq=int(key[len(prefix):]), reason=reason, seal=seal))
+    return found
+
+
+def decide_set_aside(db, stamp, seq, *, retry):
+    """Put one chat back into the queue with its original seal, or keep it on this computer for good."""
+    row = next((r for r in chats_set_aside(db, stamp) if r["seq"] == seq), None)
+    require(row is not None)
+    db.execute("DELETE FROM controls WHERE key IN (?,?)", (f"{ASIDE}{stamp}/{seq}", f"{CONFLICT}{stamp}/{seq}"))
+    if retry:
+        db.execute("INSERT INTO controls VALUES (?,?)", (f"auto-pending/{stamp}/{seq}", row["seal"]))
 
 
 class ChatDrain:
@@ -877,7 +898,7 @@ class ChatDrain:
         self.root = Path(project[1])
         self.info, self.last, self.version = info, last, info["version"]
         self.cursor = 0
-        self.oversized = None
+        self.conflicts = False
         self.stage = "local_check"
         self.stamp = None
         self.request_id = None
@@ -918,7 +939,7 @@ class ChatDrain:
             if boundary:
                 page = db.execute("SELECT rowid,key FROM controls WHERE key GLOB ? AND rowid>? AND rowid<? "
                                   "ORDER BY rowid LIMIT ?", (pattern,self.cursor,boundary[0],CHAT_PAGE)).fetchall()
-                if not page and not self.oversized:
+                if not page:
                     db.execute("DELETE FROM controls WHERE key=? AND value=?", (BOUNDARY, self.cycle))
             count, oldest, newest = db.execute(
                 "SELECT count(*),min(t.answered),max(t.answered) FROM controls c LEFT JOIN turns t "
@@ -936,7 +957,41 @@ class ChatDrain:
             self.status = dict(project=self.project[0], workspace=self.project[3], version=self.version,
                                since=self.since, pending=count, oldest=millis(oldest), captured=millis(captured))
             self.info["chat_pending"] = count
+            waiting = chats_set_aside(db, self.stamp)
+            self.info["chat_set_aside"] = len(waiting)
+            self.first_aside = waiting[0]["reason"] if waiting else None
             return page
+
+    def settle(self, more, *, poll=False):
+        """The state after a check. A chat set aside is reported until someone decides about it."""
+        if more:
+            return self.report("sending", poll=poll)
+        if self.conflicts:
+            return self.report("delayed", poll=poll, reason="upload_conflict")
+        return self.report("blocked" if self.first_aside else "waiting", poll=poll, reason=self.first_aside)
+
+    def set_aside(self, key, reason):
+        """One chat leaves the queue with its seal and the reason. The next one goes on."""
+        import conversation_hooks as hooks
+        with self.local(), hooks.store(self.root) as db, db:
+            seal = hooks.configured(db, key)
+            require(seal is not None and db.execute("DELETE FROM controls WHERE key=?", (key,)).rowcount == 1)
+            db.execute("INSERT INTO controls VALUES (?,?)",
+                       (ASIDE + self.stamp + "/" + key[len(self.prefix):], json.dumps([reason, seal])))
+
+    def refused(self, key, reason):
+        """The website answered, and the answer concerns this chat only."""
+        import conversation_hooks as hooks
+        if reason in ("invalid_upload", "relay_limit"):
+            return self.set_aside(key, reason)
+        require(reason == "upload_conflict")
+        tries = CONFLICT + self.stamp + "/" + key[len(self.prefix):]
+        with self.local(), hooks.store(self.root) as db, db:
+            count = int(hooks.configured(db, tries) or 0) + 1
+            db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (tries, str(count)))
+        if count >= CONFLICT_PASSES:
+            return self.set_aside(key, reason)
+        self.conflicts = True
 
     def report(self, state, *, poll=False, reason=None):
         # Only a regular, scoped sender pass may pick up the one supported
@@ -1035,23 +1090,26 @@ class ChatDrain:
                     break
                 try:
                     self.send_item(key)
-                except ChatTooLarge as exc:
-                    self.oversized = self.oversized or exc.args[0]
-                    self.info["unconfirmed"] = True
+                except ChatBlocked as exc:
+                    self.set_aside(key, exc.args[0])
+                except ChatRejected as exc:
+                    # Pairing, permission and trouble on the website concern every chat. Stop and try later.
+                    if exc.args[0] not in ("invalid_upload", "relay_limit", "upload_conflict"):
+                        raise
+                    self.refused(key, exc.args[0])
                 self.cursor = rowid
             self.stage = "local_check"
             more = bool(self.snapshot())
-            self.report("sending" if more else "blocked" if self.oversized else "waiting",
-                        reason=None if more else self.oversized)
+            self.settle(more)
             return more
 
-    def delay(self, scope, reason, *, blocked=False):
+    def delay(self, scope, reason):
         self.info["unconfirmed"] = True
         with suppress(*sender.ERRORS):
             with sender.registry() as db:
                 self.pinned(db, scope)
                 self.snapshot()
-                self.report("blocked" if blocked else "delayed", reason=reason)
+                self.report("delayed", reason=reason)
 
 
 def plan_chats(db, drains, project, account, origin, token, info):
@@ -1070,10 +1128,10 @@ def plan_chats(db, drains, project, account, origin, token, info):
         more = bool(task.snapshot(start))
         if start:
             db.execute("UPDATE relay_chat_schedule SET last_pass=? WHERE workspace=?", (now, workspace))
-        task.request_id = task.report("sending" if more else "waiting", poll=True)
+        task.request_id = task.settle(more, poll=True)
         if task.request_id:
             more = bool(task.snapshot(requested=True))
-            task.report("sending" if more else "waiting")
+            task.settle(more)
             info["chat_request"] = "received"
         if start or more or task.request_id:
             info["auto_verified"] = 0
@@ -1114,8 +1172,6 @@ def drain_chats(drains, scope, deadline):
                 retries += 1
                 time.sleep(wait)
                 break
-            except ChatBlocked as exc:
-                task.delay(scope, exc.args[0], blocked=True)
             except ChatRejected as exc:
                 task.delay(scope, exc.args[0])
             except sender.ERRORS:

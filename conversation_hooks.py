@@ -14,7 +14,6 @@ import sys
 from codex_note import ENROLLMENT, _ready, _unique, session_label
 from labpilot.localgit import no_console
 from labpilot.engine import _open_state, encode
-from labpilot.notes import CREDENTIAL
 from single_user import check_folder, file_identity, FOLDER_BINDING, workspace
 
 CONFIG = {"codex": ".codex/hooks.json", "claude": ".claude/settings.local.json"}
@@ -28,11 +27,36 @@ CLAUDE_CROSS_SESSION_OPEN = re.compile(
     r'\s*<cross-session-message from="local_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
     r'[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" from-name="[^"<>\x00-\x1f\x7f]+">')
 CLAUDE_CROSS_SESSION_BOUNDARY = re.compile(r"(?P<close></cross-session-message>\s*)|</?cross-session-message")
-PRIVATE = re.compile(
-    r"(?i)\[private\]|\boff the record\b|\b(?:do not|don['’]t|never) "
-    r"(?:save|record|capture|log|archive|upload|share|send)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
-    r"|\b(?:access[_ -]?token|api[_ -]?key|authorization)\s*[:=]|bearer\s+\S+|-----BEGIN|\bgh[pousr]_|\bsk-[a-z0-9_-]{8,}"
-    r"|\bxox[baprs]-|\bgithub_pat_|\bFAKE[_-]SECRET\b")
+# Blocks that an app puts in front of a person's words. Complete blocks are removed
+# from the start of a prompt. Session envelopes are not in this list, because a
+# person can add text to one.
+MACHINE = ("system-reminder", "task-notification", "local-command-caveat", "local-command-stdout",
+           "local-command-stderr", "command-name", "command-message", "command-args")
+LEAD = re.compile(r"\s*<(" + "|".join(MACHINE) + r")(?:\s[^<>]*)?>(?:(?!</?\1[\s>]).)*</\1>", re.S)
+CODEX_SUGGESTION = "This is an app-generated request for a suggested next user message."
+# The privacy rule for chats. The website applies the same text, so keep both alike.
+# (?<![A-Za-z0-9]) stands in for a word boundary, because Python and JavaScript treat
+# a Chinese character next to a key differently. Searches for a digit are bounded.
+_START, _NEAR = r"(?<![A-Za-z0-9])", "{0,200}?"
+CHAT_RULES = (
+    # Marks that a person sets
+    r"\[private\]|\[私密\]|" + _START + r"off the record(?![A-Za-z])",
+    # Key formats
+    "|".join([
+        r"-----BEGIN", r"FAKE[_-]SECRET",
+        _START + r"gh[pousr]_[A-Za-z0-9]{12,}", _START + r"github_pat_[A-Za-z0-9_]{12,}",
+        _START + r"sk-(?=[A-Za-z0-9_-]" + _NEAR + r"[0-9])[A-Za-z0-9_-]{12,}", _START + r"xox[abeoprs]-[A-Za-z0-9-]{8,}",
+        _START + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", _START + r"AIza[A-Za-z0-9_-]{35}",
+        _START + r"eyJ[A-Za-z0-9_-]{10,500}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}",
+        _START + r"authorization\s*[:=：]\s*(?:basic|bearer)\s+[A-Za-z0-9._~+/=-]{12,}",
+        _START + r"bearer\s+(?=[A-Za-z0-9._~+/-]" + _NEAR + r"[0-9])[A-Za-z0-9._~+/-]{12,}"]),
+    # Passwords
+    _START + r"(?:password|passphrase|passwd)\s*[:=：]|(?:密码|口令)\s*(?:[:=：]|是|为)\s*[\"'“`]?[!-~]{4,}",
+    # A label with a value that holds a digit
+    "(?:" + _START + r"(?:secret|token|cookie|api[_ -]?key|access[_ -]?token|authorization)|密钥|令牌)"
+    r"\s*(?:[:=：]|是|为)\s*[\"'“`]?(?:(?:basic|bearer|token)\s+)?(?=[!-~]" + _NEAR + r"[0-9])[A-Za-z0-9._~+/=:%-]{10,}",
+)
+CHAT_RULE = re.compile("|".join(f"(?:{rule})" for rule in CHAT_RULES), re.I)
 SCHEMA = {"turns": """seq INTEGER PRIMARY KEY, client TEXT NOT NULL, chat TEXT NOT NULL, epoch TEXT,
           turn TEXT, asked TEXT NOT NULL, question TEXT, answered TEXT, reply TEXT,
           UNIQUE(chat, turn)"""}
@@ -298,8 +322,40 @@ def cross_session_prompt(client, body):
 
 def allowed(body):
     return (isinstance(body, str) and bool(body.strip()) and len(body.encode()) <= 128 * 1024
-            and "\x00" not in body and not CREDENTIAL.search(body) and not PRIVATE.search(body)
-            and not NOTICE.match(body))
+            and "\x00" not in body and not CHAT_RULE.search(body) and not NOTICE.match(body))
+
+
+def clean(body):
+    """Line ends and control characters that the website refuses, fixed before sealing."""
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", body)
+
+
+def human_text(client, prompt):
+    """Remove complete machine blocks in front. None means that no person wrote this prompt."""
+    if not isinstance(prompt, str) or (client == "codex" and prompt.lstrip().startswith(CODEX_SUGGESTION)):
+        return None
+    start = 0
+    while block := LEAD.match(prompt, start):
+        start = block.end()
+    if start:
+        prompt = prompt[start:].lstrip()
+    # A block that never ends cannot be told from a person's text. It stays unrecorded.
+    return None if not prompt.strip() or cross_session_prompt(client, prompt) or NOTICE.match(prompt) else prompt
+
+
+def instant(raw):
+    """The stored time as the website shows it, in UTC with milliseconds."""
+    value = datetime.fromisoformat(raw)
+    require(value.tzinfo is not None)
+    return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def merged(questions):
+    """Several messages that one reply answers. Each later message carries its own time."""
+    first, *later = questions
+    return first[1] + "".join(f"\n\n[Message {n} · {instant(asked)}]\n{text}"
+                              for n, (asked, text) in enumerate(later, 2))
 
 
 def enrollment(pub):
@@ -323,47 +379,92 @@ def automatic_stamp(pub):
 
 
 def record(db, client, chat, event, epoch, registration, stamp=None):
-    """Codex has turn IDs. Claude pairing uses only the last open prompt within its session."""
+    """A reply answers every open question of its chat since the last reply.
+
+    An open question has no answer time. An empty answer time closes a row that no
+    reply may join: machine text, and messages that became part of an earlier row.
+    A question without text is private, and keeps its whole exchange on this computer.
+    """
     native = event.get("turn_id")
     if client == "codex":
         require(isinstance(native, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", native))
-    turn = hashlib.sha256(native.encode()).hexdigest() if client == "codex" else None
     now = datetime.now(timezone.utc).isoformat()
-    last = db.execute("SELECT seq,question,answered,epoch FROM turns WHERE chat=? AND "
-                      "(? IS NULL OR turn=?) ORDER BY seq DESC LIMIT 1", (chat, turn, turn)).fetchone()
     if event["hook_event_name"] == PROMPT:
-        body = event.get("prompt")
-        question = body if allowed(body) and not cross_session_prompt(client, body) else None
-        if last and (turn or (last[2] is None and last[1] == question and last[3] == epoch)):
+        body = human_text(client, event.get("prompt"))
+        question = clean(body) if body is not None else None
+        question = question if allowed(question) else None
+        turn = hashlib.sha256(native.encode()).hexdigest() if client == "codex" else None
+        last = db.execute("SELECT question,answered,epoch,turn FROM turns WHERE chat=? ORDER BY seq DESC LIMIT 1",
+                          (chat,)).fetchone()
+        # The same event can arrive twice. An open row with the same text already holds it.
+        if last and body is not None and last[1] is None and last[0] == question and last[2] == epoch and question:
             return
-        row = db.execute("INSERT INTO turns(client,chat,turn,asked,question,epoch) VALUES (?,?,?,?,?,?)",
-                         (client, chat, turn, now, question, epoch))
+        while turn and db.execute("SELECT 1 FROM turns WHERE chat=? AND turn=?", (chat, turn)).fetchone():
+            turn = hashlib.sha256(turn.encode()).hexdigest()  # another message in the same turn
+        row = db.execute("INSERT INTO turns(client,chat,turn,asked,question,epoch,answered) VALUES (?,?,?,?,?,?,?)",
+                         (client, chat, turn, now, question, epoch, "" if body is None else None))
         if question:
             db.execute("INSERT INTO controls VALUES (?,?)", ("registration/" + str(row.lastrowid), registration))
             if stamp:
                 db.execute("INSERT INTO controls VALUES (?,?)", ("auto-start/"+str(row.lastrowid),
                            fingerprint(stamp, client, chat, now, question)))
-    elif last and last[2] is None and last[3] == epoch:
-        answer = event.get("last_assistant_message")
-        reply = answer if last[1] and allowed(answer) else None
-        db.execute("UPDATE turns SET answered=?,reply=? WHERE seq=?", (now, reply, last[0]))
-        if stamp and reply:
-            seq = last[0]
-            asked, = db.execute("SELECT asked FROM turns WHERE seq=?", (seq,)).fetchone()
-            if configured(db, "auto-start/"+str(seq)) == fingerprint(stamp, client, chat, asked, last[1]):
-                seal = fingerprint(stamp, seq, client, chat, asked, last[1], now, reply)
-                db.execute("INSERT INTO controls VALUES (?,?)", ("auto-pending/"+stamp+"/"+str(seq), seal))
+        return
+    # Rows that an earlier client left open lie before the last reply and stay out.
+    waiting = db.execute("SELECT seq,asked,question,epoch FROM turns WHERE chat=? AND answered IS NULL AND seq>"
+                         "coalesce((SELECT max(seq) FROM turns WHERE chat=? AND answered>''),0) ORDER BY seq",
+                         (chat, chat)).fetchall()
+    db.executemany("UPDATE turns SET answered='' WHERE seq=?", [(seq,) for seq, *_ in waiting])
+    waiting = [row for row in waiting if row[3] == epoch]
+    if not waiting:
+        return
+    private = any(question is None for _, _, question, _ in waiting)
+    covered = [] if private or not stamp else [
+        row for row in waiting if configured(db, "auto-start/"+str(row[0])) == fingerprint(stamp, client, chat, *row[1:3])]
+    # Only questions under the current consent join an exchange that can be sent.
+    joined = covered or waiting
+    seq, asked = joined[0][:2]
+    answer = event.get("last_assistant_message")
+    reply = clean(answer) if isinstance(answer, str) else None
+    question = None if private else merged([row[1:3] for row in joined])
+    # Check the text as it would be sent, not only its parts.
+    if question is None or not (allowed(question) and allowed(reply)):
+        db.execute("UPDATE turns SET answered=? WHERE seq=?", (now, seq))
+        return
+    db.execute("UPDATE turns SET question=?,answered=?,reply=? WHERE seq=?", (question, now, reply, seq))
+    if covered:
+        seal = fingerprint(stamp, seq, client, chat, asked, question, now, reply)
+        db.execute("INSERT INTO controls VALUES (?,?)", ("auto-pending/"+stamp+"/"+str(seq), seal))
 
 
-def receive(root, client, expected):
+def project_root(client, expected, cwd):
+    """The pin inside the hook command names the project. Walk up from where the session began.
+
+    Claude Code reports that folder in CLAUDE_PROJECT_DIR, and its working directory moves.
+    Codex reports the session folder as the working directory. It ignores the variable, which
+    a run started by a Claude session can inherit.
+    """
+    folder = Path(client == "claude" and os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
+    require(folder.is_absolute())
+    folder = folder.resolve()
+    for root in (folder, *folder.parents):
+        if pin(root) == expected:
+            return root
+        # Another checkout, such as a worktree inside the project folder.
+        require(not (root / ".git").exists() and not (root / ".git").is_symlink())
+    raise ValueError("Invalid local capture configuration")
+
+
+def receive(client, expected):
     """Called only by a project hook. No transcript reads, model calls, stdout context or uploads."""
     os.umask(0o077)
-    require(client in CONFIG and expected == pin(root))
+    require(client in CONFIG and re.fullmatch("[0-9a-f]{64}", expected))
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT)
     event = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    require(isinstance(event, dict) and isinstance(event.get("cwd"), str)
-            and os.path.normcase(event["cwd"]) == os.path.normcase(str(root)))
+    require(isinstance(event, dict) and isinstance(event.get("cwd"), str))
+    root = project_root(client, expected, event["cwd"])
+    here = Path(__file__).resolve().parent
+    require(not (here == root or here in root.parents or root in here.parents))
     kind = event.get("hook_event_name")
     require(kind in (PROMPT, STOP))
     if not event.get("agent_id") and not event.get("agent_type") and not event.get("stop_hook_active"):

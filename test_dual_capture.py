@@ -139,11 +139,12 @@ class DualCapture(unittest.TestCase):
         self.assertFalse((self.other / ".project-monitor").exists())
 
     def test_wrong_root_and_subagent_payloads_never_capture(self):
+        # Subfolders of the project are recorded since version 23. See test_chat_rules.
         for client in ("codex", "claude"):
-            for wrong in (self.other, self.nested):
-                with self.subTest(client=client, wrong=wrong.name):
-                    self.emit(client, hooks.PROMPT, 1, "Wrong reported folder", cwd=str(wrong), ok=False)
-                    self.emit(client, hooks.PROMPT, 1, "Wrong execution folder", execute_in=wrong, ok=False)
+            for execute_in in (self.root, self.other):
+                with self.subTest(client=client, execute_in=execute_in.name):
+                    self.emit(client, hooks.PROMPT, 1, "Wrong reported folder", cwd=str(self.other),
+                              execute_in=execute_in, ok=False)
             self.turn(client, 2, "Delegated prompt", "Delegated answer", agent_id="fictional-agent")
             self.turn(client, 3, "Agent prompt", "Agent answer", agent_type="worker")
             self.turn(client, 4, "Recursive prompt", "Recursive answer", stop_hook_active=True)
@@ -193,7 +194,8 @@ class DualCapture(unittest.TestCase):
         self.emit("claude", hooks.PROMPT, 1, "An earlier human question")
         for number, body in enumerate(skipped, 2):
             self.turn("claude", number, body, "Machine response")
-        expected = [("claude", "An earlier human question", None)] + [("claude", None, None)] * len(skipped)
+        # The reply that follows belongs to the question a person left open, never to the envelope.
+        expected = [("claude", "An earlier human question", "Machine response")] + [("claude", None, None)] * len(skipped)
         for number, body in enumerate(kept, 10):
             with self.subTest(body=body):
                 self.assertFalse(hooks.cross_session_prompt("claude", body))
