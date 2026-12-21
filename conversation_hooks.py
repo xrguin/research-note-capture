@@ -415,12 +415,13 @@ def separate_worktree(root, cwd):
 def leave_out(db, chat, away, prompt):
     """A chat that began in a separate worktree stays out, wherever its working directory moves.
 
-    Only a message marks a chat. A reply can come after Claude moved there with cd.
+    Only the first message marks a chat. A chat of the selected folder is recorded also while
+    the app works in a worktree, for example after a cd. The owner decided so on 21 December.
     """
     key = "worktree-chat/" + chat
     if away and prompt and not db.execute("SELECT 1 FROM turns WHERE chat=?", (chat,)).fetchone():
         db.execute("INSERT OR IGNORE INTO controls VALUES (?,'')", (key,))
-    if not away and configured(db, key) is None:
+    if configured(db, key) is None:
         return False
     # A question whose reply is given in the worktree stays without it.
     db.execute("UPDATE turns SET answered='' WHERE chat=? AND answered IS NULL", (chat,))

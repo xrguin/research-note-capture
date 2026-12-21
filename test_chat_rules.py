@@ -276,7 +276,7 @@ class Recording(base.DualCapture):
                 self.emit("codex", PROMPT, 1, "Elsewhere", cwd=str(place), execute_in=place, ok=False)
         self.assertEqual(self.rows(), [])
 
-    def test_a_worktree_of_the_project_is_left_out_also_when_the_app_names_the_main_folder(self):
+    def test_a_chat_that_starts_in_a_worktree_is_left_out_also_when_the_app_names_the_main_folder(self):
         self.git(self.root, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Fictional")
         inside, outside = self.root / ".claude" / "worktrees" / "one", self.home / "worktree two"
         for number, tree in enumerate((inside, outside), 1):
@@ -294,13 +294,13 @@ class Recording(base.DualCapture):
                 turn(started, "Asked in the worktree", "Answered there", tree, tree)
                 turn(started, "Asked after Claude moved to the main folder", "Answered there", self.root, self.nested)
         self.assertEqual(self.rows(), [])
-        # A chat of the project that visits a worktree. Nothing typed or answered there is recorded.
+        # A chat of the project that visits a worktree stays a chat of the project.
         turn("fictional-project-chat", "Question 1", "Reply 1")
         turn("fictional-project-chat", "Work in a worktree, please", "Reply from the worktree", last=inside)
         turn("fictional-project-chat", "Asked in the worktree", "Answered there", inside, inside)
         turn("fictional-project-chat", "Question 2", "Reply 2")
-        self.assertEqual(self.answered(), [("Question 1", "Reply 1"), ("Question 2", "Reply 2")])
-        self.assertNotIn("worktree", " ".join(str(reply) for _, _, reply in self.rows()))
+        self.assertEqual(self.answered(), [("Question 1", "Reply 1"), ("Work in a worktree, please", "Reply from the worktree"),
+                                           ("Asked in the worktree", "Answered there"), ("Question 2", "Reply 2")])
         # Another repository is not a worktree of this one. The chat still belongs to the project.
         turn("fictional-project-chat", "Question 3", "Reply 3", self.other, self.other)
         self.assertEqual(self.answered()[-1], ("Question 3", "Reply 3"))
