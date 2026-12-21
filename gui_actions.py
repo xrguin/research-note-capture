@@ -501,6 +501,8 @@ def perform(action, root, **opts):
             if action == "forget":
                 require(row is None and previous is not None and not client_flags(root),
                         "Stop local hooks first. Registered folders must remain visible.")
+                import cleanup_history
+                cleanup_history.remember(root)
                 with index() as db:
                     db.execute("DELETE FROM selected WHERE root=?", (str(root),))
                 return "Folder removed from the dashboard list. Local files remain."

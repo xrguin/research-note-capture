@@ -356,6 +356,7 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--check", action="store_true", help="Read-only prerequisite report; do not create a launcher.")
     group.add_argument("--open-dashboard", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--new-private-env", action="store_true", help="Register a newly created dedicated Mac environment for cleanup.")
     args = parser.parse_args(argv)
     try:
         if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
@@ -389,8 +390,13 @@ def main(argv=None):
         if delivery and ((lifecycle_install.location()/"installed.json").is_file()
                          or existing_path(lifecycle_install.launcher_path(system))):
             raise SetupError("Resolve the reported prerequisites before updating an installed client.")
+        import cleanup_assets
+        source = root
         root = lifecycle_install.install(root, python)
         launcher = install_launcher(root, python, system, Path.home())
+        cleanup_assets.record(source, python)
+        if args.new_private_env:
+            cleanup_assets.record_env()
         print(f"Launcher ready: {launcher}")
         if delivery:
             print("Opening the local dashboard. Resolve delivery prerequisites in this same Python before connecting.")

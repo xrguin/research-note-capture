@@ -15,9 +15,10 @@ import desktop_support as desktop
 import install_capture as capture
 import setup_desktop as setup
 
-FILES = tuple(dict.fromkeys((*capture.FILES, *capture.SHARED, *setup.REQUIRED_FILES,
+PRE_CLEAN_FILES = tuple(dict.fromkeys((*capture.FILES, *capture.SHARED, *setup.REQUIRED_FILES,
     "project_timer.py", "desktop_jobs.py", "setup_desktop.py", "lifecycle.py",
     "lifecycle_folder.py", "lifecycle_jobs.py", "lifecycle_install.py")))
+FILES = PRE_CLEAN_FILES + ("cleanup_assets.py", "cleanup_history.py", "cleanup_local.py")
 RECEIPT = "installed.json"
 
 
@@ -58,12 +59,13 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "abdbee5f0dce5a48038752ced90c3cbef811f44482a6622ba8cc5ee0f5c95969": "8d7221c",
     "ff176d47f50b081f7df5efb550bcf7096d6c12354486fadbd87df8893fcfcf97": "9f3963f",
     "08fcd35dca16ed7b8da7536dd6a784a0b3e78c7dcb0fc41f8ab5b1db3e988f7d": "0ea8a0a",
     "37c21788fdbfabce122a43736dfde63c3aa5e4d2691eb6228a8d4902b3ee7701": "52f297c",
     "d616fd2d8d5f9b92915a9480029cc7d415d6a65f7ab776a8ba056c7cd76ee704": "32bad93",
 }
-LEGACY_FILES = tuple(p for p in FILES if p!="chrome_launch.py")
+LEGACY_FILES = tuple(p for p in PRE_CLEAN_FILES if p!="chrome_launch.py")
 
 
 DIRECT_COMMIT = "349c4c5527f357abbc675031e0549eb9a36ec249"
@@ -157,10 +159,12 @@ def identify(target, verified):
     if not os.path.lexists(target):
         return "fresh", None
     check(target.resolve()==target and target.is_dir() and desktop.check_owner(target,private=True))
-    if os.path.lexists(target/"chrome_launch.py"):
+    if os.path.lexists(target/"cleanup_history.py"):
         previous = manifest(target)
         if previous["files"] == verified:
             return "current", previous
+    elif os.path.lexists(target/"chrome_launch.py"):
+        previous = _read_manifest(target, PRE_CLEAN_FILES)
     else:
         previous = _read_manifest(target, LEGACY_FILES)
     revision = PREVIOUS.get(map_digest(previous["files"]))

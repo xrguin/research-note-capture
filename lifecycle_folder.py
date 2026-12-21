@@ -178,7 +178,7 @@ def purge_inventory(root, pub, host):
     expected = {folder / name for name in files} | {folder / "labpilot", state}
     expected.update(state / name for name in ("profile.json", ".gitignore", "lock.sqlite", "publisher.sqlite",
                                                "host.sqlite", ".lab-notes", ".lab-notes/outbox"))
-    require(expected <= set(inventory) and (state / ".gitignore").read_bytes() == b"*\n")
+    require(expected <= set(inventory) and (state / ".gitignore").read_bytes() in (b"*\n", b"*\r\n"))
     if present(root / hooks.DB):
         expected.add(root / hooks.DB)
     for repo in (pub.repo, host.digests):
@@ -274,7 +274,7 @@ def delete_inventory(root, inventory):
     folder.rmdir()
 
 
-def cleanup(root: Path, purge=False):
+def cleanup(root: Path, purge=False, *, recheck=None):
     """Remove verified settings and rules. Caller has already paused and revoked sharing."""
     with local_workspace(root) as (pub, host), local_hooks(root) as db:
         require(pub.control("paused") == "yes")
@@ -287,6 +287,8 @@ def cleanup(root: Path, purge=False):
         if purge:
             # Refresh SQLite file metadata after the local control writes.
             inventory = purge_inventory(root, pub, host)
+            if recheck:
+                recheck(root)
     if purge:
         delete_inventory(root, inventory)
 

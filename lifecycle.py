@@ -1,5 +1,8 @@
 """Local removal. No outbound requests or server-side edits."""
 import os
+import cleanup_history as history
+import cleanup_assets as assets
+import cleanup_local as local
 from pathlib import Path
 import re
 import secrets
@@ -19,16 +22,27 @@ def snapshot(rows):
     return sorted((row["path"],row["alias"],row["registered"],row["protected"]) for row in rows)
 
 
-def clear_pairing(db):
-    """Remove only this exact account's credential and pairing pins."""
-    if db is None or not relay.table_exists(db, "relay") or not db.execute("SELECT 1 FROM relay").fetchone():
-        return
-    pinned = gui.pin_for(db)
-    require(pinned is not None and db.execute("SELECT COUNT(*) FROM relay").fetchone() == (1,),
+def pairing(db):
+    if db is None:
+        return None
+    gui.require_origin(db,connecting=True,during_pairing=True)
+    if not relay.table_exists(db,"relay") or not db.execute("SELECT 1 FROM relay").fetchone():
+        require(not relay.table_exists(db,"destination") or not db.execute("SELECT 1 FROM destination").fetchone(),
+                "An unmatched destination exists. Check this installation before removal.")
+        return None
+    row=db.execute("SELECT origin,fingerprint,confirmed FROM relay WHERE id=1").fetchone()
+    require(row and row[2] in (0,1) and relay.table_exists(db,"destination") and
+            (row[2]==0 or gui.pin_for(db)==row[:2]) and re.fullmatch("[0-9a-f]{64}",row[1]),
             "Unverified pairing. Keep the saved credential and check your account.")
-    origin, fingerprint = pinned
-    account = sender.sender_id(db)
-    require(re.fullmatch("[0-9a-f]{64}", fingerprint), "Unrecognized pairing format.")
+    return row[0],row[1],sender.sender_id(db)
+
+
+def clear_pairing(db):
+    """Include a pending local enrollment even if its response never arrived."""
+    pinned=pairing(db)
+    if not pinned:
+        return
+    origin,fingerprint,account=pinned
     if sys.platform in ("darwin","win32"):
         store = desktop_support.vault()
         name = "Project Monitor " + origin + " " + fingerprint
@@ -54,8 +68,10 @@ def clear_pairing(db):
     db.execute("UPDATE sender SET id=?",(secrets.token_hex(12),))
 
 
-def stop(root, row, db):
+def stop(root, row, db, *, purge=False):
     with sender.workspace(root/sender.STATE,lock_timeout=3) as (pub,host):
+        require(purge or not pub.control(sender.EXTRA_GRANT),
+                "This folder has a queued attachment. Cancel the attachment first or review permanent deletion.")
         if row:
             account = sender.sender_id(db)
             sender.sharing_stopped(pub, account, row)
@@ -64,35 +80,78 @@ def stop(root, row, db):
         pub.pause(True)
 
 
-def remove(root, *, expected, purge=False, clear=False, whole=False):
+def selection(root, expected, whole):
+    require((whole and root is None) or (not whole and isinstance(root,Path)), "Invalid folder scope.")
+    rows = gui.list_folders()
+    require(expected == snapshot(rows), "Folder list changed. Refresh before confirming.")
+    chosen = [r for r in rows if whole or r['path']==str(root)]
+    require(whole or len(chosen)==1, "Select this folder again.")
+    require(not any(r['protected'] for r in chosen), "Retire the exclusive basic trial first.")
+    targets = {r['path'] for r in chosen}
+    for path in targets:
+        gui.selected_root(Path(path), revoking=True)
+    if whole:
+        app.verify(gui.HERE)
+        targets.update(str(p) for p in history.retained())
+    return targets
+
+
+def plan(targets, whole):
+    paths = sorted(targets)
+    review = dict(paths=paths,history=history.preview([Path(p) for p in paths]),assets={})
+    items = None
+    if whole:
+        with sender.registry() as db, gui.index() as idx:
+            require(not gui.exclusive_registry(db), "Retire the exclusive basic trial first.")
+            review["index"] = local.inspect(db,idx)[0]
+            review["pairing"] = pairing(db)
+        review["instance"] = app.manifest(gui.HERE)["instance"]
+        items = assets.inventory()
+        review["assets"] = assets.describe(items)
+    return review,items
+
+
+def preview_removal(root, *, expected, whole):
+    """No delivery, vault access or deletion. Only server-selected identities are eligible."""
+    with gui.LOCK:
+        targets = selection(root,expected,whole)
+        return plan(targets,whole)[0]
+
+
+CHANGED = "Local files or records changed. Review the new counts before deleting anything."
+
+
+def remove(root, *, expected, purge=False, clear=False, whole=False, approval=None):
     import lifecycle_jobs as jobs
     import lifecycle_folder as folder
-    require(all(type(v) is bool for v in (purge, clear, whole)) and not (clear and not whole),
-            "Check the removal options.")
-    require((whole and root is None) or (not whole and isinstance(root,Path)), "Invalid folder scope.")
+    require(all(type(v) is bool for v in (purge,clear,whole)) and clear==whole and (not whole or purge),
+            "Review all local data before uninstalling.")
     with gui.LOCK:
-        rows = gui.list_folders()
-        require(expected == snapshot(rows), "Folder list changed. Refresh before confirming.")
-        if whole:
-            app.verify(gui.HERE)
-        chosen = [r for r in rows if whole or r['path']==str(root)]
-        require(whole or len(chosen)==1, "Select this folder again.")
-        require(not any(r['protected'] for r in chosen), "Retire the exclusive basic trial first.")
-        targets = {r['path'] for r in chosen}
+        targets = selection(root,expected,whole)
+        if purge:
+            require(approval is not None, "Review the deletion counts before confirming.")
+            review,items = plan(targets,whole)
+            require(approval==review,CHANGED)
         for path in targets:
-            gui.selected_root(Path(path), revoking=True)
-            folder.preflight(Path(path), purge=purge)
+            folder.preflight(Path(path),purge=purge)
         with sender.registry() as db, gui.index() as idx:
+            if whole:
+                require(local.inspect(db,idx)[0]==review["index"], CHANGED)
             selected = {} if idx is None else {r:(a,i) for r,a,i in idx.execute("SELECT root,alias,identity FROM selected")}
             registered = {} if db is None else {r[1]:r for r in db.execute("SELECT "+gui.FIELDS+" FROM projects")}
             require(not (whole and gui.exclusive_registry(db)), "Retire the exclusive basic trial first.")
             actual = sorted((p,registered[p][0] if p in registered else selected[p][0],p in registered,
                              bool(p in registered and gui.exclusive_registry(db))) for p in selected.keys()|registered.keys())
             require(actual==expected,"Folder registration changed. Refresh first.")
+            if purge:
+                roots=[Path(p) for p in sorted(targets)]
+                require(history.preview(roots)==review["history"],CHANGED)
+                stamps={p:history.preview([p])["stamp"] for p in roots}
             for path in targets:
                 if path in selected:
                     require(selected[path][1]==encode(file_identity(Path(path))),"Selected folder changed.")
-                stop(Path(path), registered.get(path), db)
+                history.remember(Path(path))
+                stop(Path(path), registered.get(path), db, purge=purge)
             # A failed cleanup leaves the project stopped and the registration available for repair.
             for path in sorted(targets):
                 folder.cleanup(Path(path), purge=False)
@@ -109,18 +168,36 @@ def remove(root, *, expected, purge=False, clear=False, whole=False):
                     db.execute("DELETE FROM projects WHERE root=?", (path,))
                 if path in selected:
                     idx.execute("DELETE FROM selected WHERE root=?", (path,))
-        if purge:
-            # Delay irreversible history removal until the native job and registration are gone.
-            for path in sorted(targets):
-                folder.cleanup(Path(path),purge=True)
         if whole:
-            if clear:
-                try:
-                    with sender.registry() as db:
-                        require(db is None or not db.execute("SELECT 1 FROM projects").fetchone(),"A folder was added.")
-                        clear_pairing(db)
-                except Exception:
-                    raise gui.GuiError("Monitoring stopped. Credential removal is unconfirmed. Check the login keychain and retry uninstall.") from None
-            app.uninstall(gui.HERE)
-            return "Project Monitor was uninstalled for this login. Your research files and website history are unchanged."
+            try:
+                with sender.registry() as db:
+                    require(db is None or not db.execute("SELECT 1 FROM projects").fetchone(),"A folder was added.")
+                    require(pairing(db)==review["pairing"],CHANGED)
+                    clear_pairing(db)
+            except Exception:
+                raise gui.GuiError("Monitoring stopped. Credential removal is unconfirmed. Check the login keychain and retry uninstall.") from None
+        if purge:
+            # Recheck after stopping the jobs and hooks, before the first permanent deletion.
+            def recheck(path):
+                current=history.preview([path])
+                require(current["stamp"]==stamps[path] and not current["pending"],CHANGED)
+            require(history.preview(roots)["stamp"]==review["history"]["stamp"], CHANGED)
+            for path in roots:
+                folder.cleanup(path,purge=True,recheck=recheck)
+                history.forget(path)
+        if whole:
+            require(not history.retained() and not gui.list_folders(), CHANGED)
+            local.remove_indexes()
+            app.verify(gui.HERE)
+            assets.remove(items, before_environment=lambda: app.uninstall(gui.HERE))
+            private = app.location().parent
+            kept = review["assets"]["retained"]
+            if not any(private.iterdir()):
+                private.rmdir()
+            else:
+                require(all(p.name in kept for p in private.iterdir()),CHANGED)
+            message = "Project Monitor was uninstalled for this login. Your research files and website history are unchanged."
+            if kept:
+                message += " Kept for manual review: " + ", ".join(kept)
+            return message
         return "Project removed. Monitoring stopped for this folder. Your research files and website history are unchanged."

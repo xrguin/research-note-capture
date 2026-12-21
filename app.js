@@ -56,7 +56,12 @@ function lock(value) {
   el('folders').inert=value;
 }
 modal.oncancel = ev => { if (busy) ev.preventDefault(); };
-modal.onclose = () => { if (!modal.open) el('inputs').replaceChildren(); };
+modal.onclose = () => {
+  if (!modal.open) {
+    el('inputs').replaceChildren();
+    el('buttons').replaceChildren();
+  }
+};
 function dialog(title,path,body) {
   el('title').textContent=title;
   el('path').textContent=path||'';
@@ -184,40 +189,104 @@ function removal(row=null) {
   const whole=!row;
   const phrase=whole?'UNINSTALL':'REMOVE';
   const action=whole?'uninstall':'remove';
+  const review=reviewToken;
   dialog(actions[action][0],whole?'This computer · Current login':row.path,
-      whole?'Stop recording and sharing for all folders listed below. Remove the background sender, shortcut and installed app. Keep your research files, downloaded Git source folders, Python environment, rollback copies and website history.':
-            'Stop recording and sharing for this project. Remove its hooks, managed instructions and local registration. Keep your research, other projects and website history.');
+    whole?'Uninstall removes the local app, launcher, background sender, pairing and Project Monitor records for this login. Your research, original AI logs and website history are preserved.':
+      'Stop recording and sharing for this folder and remove its hooks and registration. You can keep its local Project Monitor records or permanently delete them.');
   const inputs=el('inputs');
-  if(whole) {
-    const list=node('div','','removalList');
-    if (!currentRows.length) list.append(node('p','No projects are connected to this login.'));
-    for (const r of currentRows) list.append(node('p',r.alias+' · '+r.path));
-    inputs.append(list);
+  function checkbox(parent,text) {
+    const control=node('input');
+    control.type='checkbox';
+    const label=node('label',text);
+    label.prepend(control); parent.append(label);
+    return control;
   }
-  const checkbox=(label)=>{
-    const c=node('input'); c.type='checkbox';
-    const l=node('label',label);
-    l.prepend(c);inputs.append(l);return c;
-  };
-  const purge=checkbox('Permanently delete local monitor history for '+(whole?'the listed folders':'this folder'));
-  const clear=whole && checkbox('Remove this login’s saved pairing credential');
-  inputs.append(node('p','Leave optional boxes unchecked to keep local history and pairing. An upload in progress may finish.','sub'));
+  const purge=!whole && checkbox(inputs,'Permanently delete this folder’s local Project Monitor history');
+  const summary=node('section');
+  inputs.append(summary);
+  const warning=checkbox(inputs,'I understand that these local records will be permanently deleted and may have no other copy.');
   const confirm=field('Type '+phrase+' to confirm',node('input'));
-  confirm.autocomplete='off';confirm.spellcheck=false;
+  confirm.autocomplete='off'; confirm.spellcheck=false;
+  let approval='', generation=0;
+  const destructive=()=>whole || Boolean(purge.checked);
+  function ready() {
+    return review===reviewToken && confirm.value===phrase && (!destructive() || (approval && warning.checked));
+  }
   const submit=button(whole?'Uninstall':'Remove project',()=>{
-    if(confirm.value!==phrase)return;
-    const data={action,confirmed:true,review:reviewToken,purge:purge.checked,phrase:confirm.value};
-    if(whole)data.clear=clear.checked;else data.key=row.key;
+    if (!modal.open || !submit.isConnected || !ready()) return;
+    const data={action,confirmed:true,review,purge:destructive(),phrase};
+    if (destructive()) data.approval=approval;
+    if (whole) data.clear=true;
+    else data.key=row.key;
+    approval='';
     execute(data,row?.path);
   },'destructive');
-  submit.disabled=true;
-  confirm.oninput=()=>{submit.disabled=confirm.value!==phrase;};
-  for(const c of [purge,clear].filter(Boolean))c.onchange=()=>{confirm.value='';submit.disabled=true;};
-  el('buttons').append(button('Cancel',()=>modal.close()),submit);
-  confirm.focus();
+  function update() {
+    submit.disabled=!ready();
+  }
+  async function loadPreview() {
+    const version=++generation;
+    approval=''; warning.checked=false; confirm.value='';
+    const deleting=destructive();
+    warning.parentElement.hidden=!deleting;
+    warning.disabled=true; confirm.disabled=deleting;
+    summary.replaceChildren();
+    update();
+    if (!deleting) return;
+    summary.append(node('p','Checking local records and files…'));
+    const current=()=>version===generation && modal.open && summary.isConnected && review===reviewToken;
+    try {
+      const data=await api({action:'preview_removal',key:row?row.key:'',review,whole});
+      if (!current()) return;
+      const {history:h,assets,paths}=data;
+      const count=v=>Number.isSafeInteger(v) && v>=0;
+      if (typeof data.approval!=='string' || !data.approval ||
+          !['folders','turns','summaries','versions','drafts','pending','unverified'].every(k=>count(h?.[k])) ||
+          !Array.isArray(paths) || !paths.every(p=>typeof p==='string') ||
+          (whole && (!count(assets?.backups) || !count(assets?.checkouts) || typeof assets.environment!=='boolean' ||
+          !Array.isArray(assets.retained) || !assets.retained.every(p=>typeof p==='string')))) {
+        throw Error('The deletion preview is incomplete. Cancel and refresh the dashboard.');
+      }
+      summary.replaceChildren(node('h3','Local records to delete'));
+      const counts=node('ul');
+      for (const [key,label] of [['folders','Project folders'],['turns','Conversation rows, including masked entries'],
+          ['summaries','Distinct summaries'],['versions','Stored summary versions'],['drafts','Draft files'],['pending','Queued attachments to cancel']]) {
+        counts.append(node('li',label+' · '+h[key]));
+      }
+      summary.append(counts,node('p','Records without a verified full backup · '+h.unverified,'info warning'));
+      summary.append(node('p','No automatic upload. Website copies are not checked. Drafts matching stored versions count once toward the unverified total.'));
+      if (paths.length) {
+        const list=node('div','','removalList');
+        for (const path of paths) list.append(node('p',path));
+        summary.append(list);
+      }
+      if (whole) {
+        summary.append(node('h3','Additional app files to delete'),
+          node('p','App-owned source checkouts · '+assets.checkouts+'   |   Rollback copies · '+assets.backups),
+          node('p','Dedicated app environment · '+(assets.environment?'Delete':'None verified for deletion')));
+        if (assets.retained.length) {
+          summary.append(node('h3','Files kept on this computer'));
+          const list=node('ul');
+          for (const name of assets.retained) list.append(node('li',name));
+          summary.append(list);
+        }
+      }
+      approval=data.approval;
+      warning.disabled=false; confirm.disabled=false;
+    } catch (error) {
+      if (current()) summary.replaceChildren(node('p',error.message,'info warning'),
+        button('Retry preview',loadPreview));
+    }
+    update();
+  }
+  confirm.oninput=warning.onchange=update;
+  if (purge) purge.onchange=loadPreview;
+  el('buttons').append(button('Cancel',()=>{++generation; approval=''; modal.close();}),submit);
+  loadPreview();
+  if (!whole) confirm.focus();
 }
 el('settings').onclick=()=>{
-  dialog('Settings','This computer · Current login','Manage one folder from its project card. To stop monitoring all listed folders and remove the app from this login, review the uninstall options.');
+  dialog('Settings','This computer · Current login','Manage one folder from its project card. To stop monitoring all listed folders and remove the app from this login, review which local records and files will be deleted.');
   el('buttons').append(button('Close',()=>modal.close()),button('Uninstall Project Monitor',()=>removal(),'danger'));
 };
 function pairing(code) {

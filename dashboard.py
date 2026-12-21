@@ -77,6 +77,7 @@ class Session:
         self.closing=False
         self.quit=False
         self.review=None
+        self.removal=None
         self.removed=False
         self.instance=None
         if HERE==Path.home()/".project-monitor-gui/runtime":
@@ -93,6 +94,7 @@ class Session:
             fresh[key]=root
             result.append(dict(row,key=key))
         from lifecycle import snapshot
+        self.removal=None
         self.review=(secrets.token_hex(16),snapshot(result))
         self.rows=fresh
         return result
@@ -189,16 +191,43 @@ class Session:
                     raise Problem("The installation changed. Reopen Project Monitor.")
             if op=="list":
                 return {"rows":self.refresh(),"platform":sys.platform,"review":self.review[0]}
-            if op not in ACTIONS|{"pick"}:
+            if op not in ACTIONS|{"pick","preview_removal"}:
                 raise Problem("Unknown operation.")
             key=data.get("key","")
             if not isinstance(key,str):
                 raise Problem("Invalid selection.")
             opts={}
             root=None
+            if op=="preview_removal":
+                self.removal=None
+                if (set(data)!={"action","key","review","whole"} or type(data["whole"]) is not bool
+                        or not self.review or data["review"]!=self.review[0]
+                        or (key!="" if data["whole"] else key not in self.rows)):
+                    raise Problem("Refresh the folder list and review removal again.")
+                from lifecycle import preview_removal
+                try:
+                    if sys.platform=="win32" and data["whole"]:
+                        import pythoncom
+                        pythoncom.CoInitialize()
+                        try:
+                            plan=preview_removal(None,expected=self.review[1],whole=True)
+                        finally:
+                            pythoncom.CoUninitialize()
+                    else:
+                        plan=preview_removal(self.rows.get(key),expected=self.review[1],whole=data["whole"])
+                except self.api.GuiError:
+                    raise
+                except Exception:
+                    raise Problem("Cannot verify local records or app files. Check that all previously selected folders are available and refresh.") from None
+                token=secrets.token_hex(24)
+                self.removal=(token,key,data["whole"],plan)
+                return dict(approval=token,paths=plan["paths"],
+                            **{k:{n:v for n,v in plan[k].items() if not n.endswith("stamp")} for k in ("history","assets")})
             if op in ("remove","uninstall"):
                 whole=op=="uninstall"
                 required={"action","confirmed","review","purge","phrase"} | ({"clear"} if whole else {"key"})
+                if data.get("purge") is True:
+                    required.add("approval")
                 if (set(data)!=required or data.get("confirmed") is not True or not self.review or
                         data["review"]!=self.review[0] or type(data["purge"]) is not bool or
                         type(data.get("clear",False)) is not bool or
@@ -208,6 +237,13 @@ class Session:
                     root=self.rows.get(key)
                     if not root:
                         raise Problem("Select the project again.")
+                if whole and not (data["clear"] and data["purge"]):
+                    raise Problem("Review the uninstall preview first.")
+                if data["purge"]:
+                    if not self.removal or self.removal[:3]!=(data["approval"],key,whole):
+                        raise Problem("Review the current deletion counts before confirming.")
+                    opts["approval"]=self.removal[3]
+                self.removal=None
                 opts.update(expected=self.review[1],purge=data["purge"],clear=data.get("clear",False))
                 self.review=None
                 self.pick=None
