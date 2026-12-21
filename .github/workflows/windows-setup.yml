@@ -39,7 +39,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B test_legacy_clone.py --stage
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123","14255a10511f5de6b90cebb6ce380281acde7b55","1540ac03e73032243b1dede5325ff3196a3c2f7b")) {
+          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123","14255a10511f5de6b90cebb6ce380281acde7b55","1540ac03e73032243b1dede5325ff3196a3c2f7b","108c339c2b636205a6b722bc4369ff45adfef8aa")) {
             $zip = $rev.Substring(0,7) + ".zip"
             git archive --format=zip --output=$zip $rev
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -101,7 +101,7 @@ jobs:
           umask 077
           export HOME="$(mktemp -d)" PM_TEST_ARCHIVES="$RUNNER_TEMP"
           unset XDG_CONFIG_HOME XDG_DATA_HOME
-          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123 14255a10511f5de6b90cebb6ce380281acde7b55 1540ac03e73032243b1dede5325ff3196a3c2f7b; do
+          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123 14255a10511f5de6b90cebb6ce380281acde7b55 1540ac03e73032243b1dede5325ff3196a3c2f7b 108c339c2b636205a6b722bc4369ff45adfef8aa; do
             git archive --format=zip --output="$PM_TEST_ARCHIVES/${rev:0:7}.zip" "$rev"
           done
           python -I -B release_lint.py

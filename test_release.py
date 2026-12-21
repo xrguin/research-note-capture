@@ -194,7 +194,7 @@ def native_upgrade():
     import zipfile
     system = setup.native_platform()
     python = Path(sys.executable)
-    for version in ("51957ad", "2b1ade4", "14255a1", "1540ac0"):
+    for version in ("51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339"):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             home = Path(tmp).resolve()/"Fictional Login"
             home.mkdir(mode=0o700)

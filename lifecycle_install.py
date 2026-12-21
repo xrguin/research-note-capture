@@ -69,6 +69,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "f69a0c8b8fe0908d862c0194b445c161e0bff0fc28cf227d2ef74336737e2fcb": "108c339",
     "d20560adb0061fb54da6b29d1f1c7a8d060d507a58ccafab7cfc04630f324d6e": "1540ac0",
     "1537103cecfb96de24cb96af7450e389da8d2e522bdf5d4f802c5849d8e6af33": "14255a1",
     "62107104b22ee0d7970d8302275e7a02e83d660f1dd2d605684989ca1f546f0a": "2b1ade4",
@@ -334,7 +335,8 @@ def _swap_verified(stage, target, previous, backup):
         target.rename(backup)
     except PermissionError as exc:
         if (setup.native_platform() == "windows" and getattr(exc, "winerror", None) == 32
-                and PREVIOUS.get(map_digest(previous["files"])) in ("51957ad", "2b1ade4", "14255a1", "1540ac0")):
+                and PREVIOUS.get(map_digest(previous["files"])) in (
+                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339")):
             return _replace_in_directory(stage, target, previous, backup)
         raise
     try:
