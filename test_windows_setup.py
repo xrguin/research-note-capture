@@ -1,0 +1,121 @@
+"""Windows private directory compatibility and a disposable native installer test."""
+from pathlib import Path
+import os
+import stat
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+SOURCE=Path(__file__).resolve().parent
+sys.path.insert(0,str(SOURCE))
+import desktop_support as desktop
+import lifecycle_install as installer
+import setup_desktop as setup
+
+# CPython v3.14.10 Modules/posixmodule.c, os.mkdir(mode=0o700) on Windows.
+# D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)
+SYSTEM="S-1-5-18"
+ADMIN="S-1-5-32-544"
+OWNER_RIGHTS="S-1-3-4"
+LOGIN="S-1-5-21-1234-5678-1000"
+OTHER="S-1-5-21-1234-5678-1001"
+
+
+class WindowsPermissions(unittest.TestCase):
+    def check(self, *, owner=LOGIN, more=(), attributes=0, private=True, inherited=False, version=(3,14,10)):
+        entries=[((0,19 if inherited else 3),0x1F01FF,sid) for sid in (SYSTEM,ADMIN,OWNER_RIGHTS)]
+        entries.extend(more)
+        acl=types.SimpleNamespace(GetAceCount=lambda:len(entries),GetAce=entries.__getitem__)
+        sd=types.SimpleNamespace(GetSecurityDescriptorOwner=lambda:owner,GetSecurityDescriptorDacl=lambda:acl)
+        api=types.SimpleNamespace(GetCurrentProcess=lambda:1)
+        w=types.SimpleNamespace(OWNER_SECURITY_INFORMATION=1,DACL_SECURITY_INFORMATION=4,TokenUser=1,
+              GetFileSecurity=lambda *args:sd,OpenProcessToken=lambda *args:1,
+              GetTokenInformation=lambda *args:(LOGIN,),ConvertSidToStringSid=str,
+              ACCESS_DENIED_ACE_TYPE=1,ACCESS_ALLOWED_ACE_TYPE=0)
+        path=types.SimpleNamespace(lstat=lambda:types.SimpleNamespace(st_file_attributes=attributes))
+        with (patch.dict(sys.modules,win32api=api,win32security=w),
+              patch.object(desktop,"os",types.SimpleNamespace(name="nt")),
+              patch.object(desktop,"sys",types.SimpleNamespace(version_info=version))):
+            return desktop.check_owner(path,private=private)
+
+    def test_current_login_and_cpython_private_directory(self):
+        for version in ((3,13,0),(3,14,10)):
+            with self.subTest(version=version):
+                self.assertTrue(self.check(version=version))
+                self.assertTrue(self.check(version=version,inherited=True))
+        self.assertFalse(self.check(version=(3,12,9)))
+
+    def test_owner_rights_never_substitutes_for_ownership(self):
+        for owner in (OTHER,ADMIN,OWNER_RIGHTS):
+            self.assertFalse(self.check(owner=owner))
+        for sid in (OTHER,"S-1-1-0","S-1-5-32-545","S-1-3-5"):
+            self.assertFalse(self.check(more=[((0,0),1,sid)]))
+            self.assertFalse(self.check(more=[((0,0),2,sid)],private=False))
+        self.assertFalse(self.check(more=[((9,0),1,LOGIN)]))
+        self.assertFalse(self.check(attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+    def test_conflict_reports_step_before_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp).resolve()
+            parent=home/".project-monitor-gui"
+            parent.mkdir(mode=0o700)
+            with patch.object(Path,"home",return_value=home),patch.object(desktop,"check_owner",return_value=False):
+                with self.assertRaisesRegex(setup.SetupError,"PM-ACCESS"):
+                    installer.inspect_install(SOURCE,Path(sys.executable))
+            self.assertEqual(list(parent.iterdir()),[])
+
+
+@unittest.skipUnless(sys.platform=="win32","Requires native Windows and pywin32")
+class NativeWindows(unittest.TestCase):
+    def test_clean_and_retry(self):
+        for retry in (False,True):
+            with self.subTest(retry=retry), tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp).resolve()
+                home=base/"Synthetic Login"
+                home.mkdir(mode=0o700)
+                desk=home/"Fictional Desktop"
+                desk.mkdir(mode=0o700)
+                parent=home/".project-monitor-gui"
+                if retry:
+                    parent.mkdir(mode=0o700)
+                    self.assertTrue(desktop.check_owner(parent,private=True))
+                with (patch.object(Path,"home",return_value=home),patch.object(setup,"windows_desktop",return_value=desk),
+                      patch.dict(os.environ,USERPROFILE=str(home),HOME=str(home)),
+                      patch.object(setup,"spawn_dashboard") as spawn):
+                    python=setup.console_python(sys.executable,"windows")
+                    setup.check_windows_launcher(python)
+                    self.assertEqual(installer.inspect_install(SOURCE,python)[0],"New installation")
+                    self.assertEqual(parent.exists(),retry)
+                    # Run the same entry point as a copied setup prompt. Chrome
+                    # is never opened and the shortcut goes to a temporary desktop.
+                    self.assertEqual(setup.main(["--check"]),0)
+                    self.assertEqual(setup.main([]),0)
+                    spawn.assert_called_once_with(parent/"runtime",python,"windows")
+                    runtime=parent/"runtime"
+                    self.assertTrue(runtime.is_dir())
+                    self.assertTrue(desktop.check_owner(runtime,private=True))
+                    self.assertTrue(desktop.check_owner(runtime/installer.RECEIPT,private=True))
+                    launcher=setup.install_launcher(runtime,python,"windows",home)
+                    self.assertEqual(launcher,desk/"Project Monitor.lnk")
+                    self.assertEqual(installer.verify(runtime),launcher)
+                    self.assertEqual(installer.inspect_install(SOURCE,python)[0],"Already current")
+                    self.assertEqual(installer.install(SOURCE,python),runtime)
+                    original=(runtime/"dashboard.py").read_bytes()
+                    (runtime/"dashboard.py").write_bytes(original+b"\n# temporary change\n")
+                    with self.assertRaises(setup.SetupError):
+                        installer.inspect_install(SOURCE,python)
+                    (runtime/"dashboard.py").write_bytes(original)
+                    cwd=Path.cwd()
+                    try:
+                        installer.uninstall(runtime)
+                    finally:
+                        os.chdir(cwd)
+                    self.assertFalse(runtime.exists() or launcher.exists())
+                    self.assertFalse((home/".project-monitor-sender").exists())
+                    self.assertEqual(spawn.call_count,1)
+
+
+if __name__=="__main__":
+    unittest.main()

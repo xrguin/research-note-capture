@@ -27,7 +27,9 @@ def check_owner(path, *, private=False):
         acl = sd.GetSecurityDescriptorDacl()
         if sd.GetSecurityDescriptorOwner() != uid or acl is None:
             return False
-        allowed = {w.ConvertSidToStringSid(uid), "S-1-5-18", "S-1-5-32-544", "S-1-3-0"}
+        # CPython 3.13+ mkdir(0700) grants OWNER RIGHTS (OW), distinct
+        # from CREATOR OWNER (CO). The actual owner must still be this login.
+        allowed = {w.ConvertSidToStringSid(uid), "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"}
         for i in range(acl.GetAceCount()):
             (kind, flags), mask, sid = acl.GetAce(i)
             if kind == w.ACCESS_DENIED_ACE_TYPE:

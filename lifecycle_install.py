@@ -22,9 +22,17 @@ FILES = PRE_CLEAN_FILES + ("cleanup_assets.py", "cleanup_history.py", "cleanup_l
 RECEIPT = "installed.json"
 
 
-def check(ok):
+def check(ok, detail=None):
     if not ok:
-        raise setup.SetupError("Installation changed. Keep the files and check the original installer.")
+        raise setup.SetupError(detail or "Installation changed. Keep the files and check the original installer.")
+
+
+def private_directory(path, label):
+    check(path.resolve()==path and path.is_dir(),
+          f"PM-PATH: The {label} is missing or redirected. Keep the installation and verify its location.")
+    check(desktop.check_owner(path,private=True),
+          f"PM-ACCESS: Could not verify ownership and private permissions for the {label}. "
+          "Use the original login. Keep existing files and security settings.")
 
 
 def location():
@@ -32,21 +40,23 @@ def location():
 
 
 def digest(p):
-    check(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1 and p.resolve() == p)
+    check(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1 and p.resolve() == p,
+          "PM-FILE: A required setup file is missing, linked or redirected. Keep the files and check the checkout.")
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def _read_manifest(root, files):
-    check(root.resolve() == root and root.is_dir() and desktop.check_owner(root, private=True))
+    private_directory(root,"runtime directory")
     check(set(p.name for p in root.iterdir()) == {RECEIPT, *(p.split("/")[0] for p in files)})
     lib = root/"labpilot"
-    check(lib.resolve() == lib and lib.is_dir() and desktop.check_owner(lib, private=True))
+    private_directory(lib,"runtime library directory")
     check(set(p.name for p in lib.iterdir()) == {p.split("/")[1] for p in files if "/" in p})
     digest(root/RECEIPT)
     receipt = json.loads((root/RECEIPT).read_bytes())
     check(type(receipt) is dict and set(receipt)=={"files","python","instance"})
     check(isinstance(receipt["instance"],str) and re.fullmatch("[a-f0-9]{32}",receipt["instance"]))
-    check(receipt["files"] == {p: digest(root/p) for p in files})
+    check(receipt["files"] == {p: digest(root/p) for p in files},
+          "PM-CONTENT: Installed files differ from the installation receipt. Keep the original files for review.")
     if receipt["python"] != str(setup.console_python(sys.executable, setup.native_platform())):
         raise setup.SetupError("Rerun Setup with the original approved Python environment. The existing app has been kept.")
     return receipt
@@ -59,6 +69,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "2ffe400a655e952133ca9956143dddb12f0f548841495660fceb9747068a4758": "e121eae",
     "abdbee5f0dce5a48038752ced90c3cbef811f44482a6622ba8cc5ee0f5c95969": "8d7221c",
     "ff176d47f50b081f7df5efb550bcf7096d6c12354486fadbd87df8893fcfcf97": "9f3963f",
     "08fcd35dca16ed7b8da7536dd6a784a0b3e78c7dcb0fc41f8ab5b1db3e988f7d": "0ea8a0a",
@@ -158,7 +169,7 @@ def direct_idle(registry):
 def identify(target, verified):
     if not os.path.lexists(target):
         return "fresh", None
-    check(target.resolve()==target and target.is_dir() and desktop.check_owner(target,private=True))
+    private_directory(target,"existing runtime directory")
     if os.path.lexists(target/"cleanup_history.py"):
         previous = manifest(target)
         if previous["files"] == verified:
@@ -176,16 +187,16 @@ def identify(target, verified):
 def inspect_install(source, python):
     target = location()
     parent = target.parent
-    check(parent.resolve()==parent)
-    if parent.exists():
-        check(desktop.check_owner(parent,private=True))
+    check(parent.resolve()==parent,"PM-PATH: The local app folder is redirected. Check its location before retrying.")
+    if os.path.lexists(parent):
+        private_directory(parent,"local app folder")
     if os.path.lexists(parent/".installing"):
         raise setup.SetupError("Another setup is running or was interrupted. Keep the recovery folder and check it first.")
     verified={p:digest(source/p) for p in FILES}
     version, receipt=identify(target,verified)
     platform=setup.native_platform()
     app=launcher_path(platform)
-    check(app.parent.resolve()==app.parent)
+    check(app.parent.resolve()==app.parent,"PM-DESKTOP: The shortcut folder is redirected. Keep the original shortcut.")
     if os.path.lexists(app):
         if receipt is None and platform == "mac":
             verify_direct_launcher()
@@ -285,7 +296,7 @@ def install(source, python):
     if previous and previous["files"]==verified:
         return target
     parent.mkdir(mode=0o700, exist_ok=True)
-    check(parent.resolve()==parent and desktop.check_owner(parent,private=True))
+    private_directory(parent,"local app folder")
     pending=parent/".installing"
     pending.mkdir(mode=0o700)
     stage=pending/"new"

@@ -18,6 +18,7 @@ import setup_desktop as setup
 REMOTE = "https://github.com/xrguin/research-note-capture.git"
 BRANCH = "test/local-dashboard"
 KNOWN = {
+    "e121eaec1c549a58ac18c833211055ae407e85d7",
     install.DIRECT_COMMIT, "0ea8a0a4e43ba7f5e61e62e9cd8d63011729ce7e",
     "52f297cfb57d0f68b873a909b45effe38861ccf4", "32bad93bd40074bfd487b4da67cde2898e932d8a",
     "9f3963f4adbe9fabb5d2ae4d00cfe66bbd4e6c5c", "8d7221cc8bbd2350d3ee2cc6341642a75bfbfa09",
