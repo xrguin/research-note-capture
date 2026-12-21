@@ -638,7 +638,8 @@ def exchange(pub, host, account, project, origin, selection, *, automatic=None):
         require(client in hooks.CONFIG and hooks.configured(db, client) and
                 hooks.configured(db, "registration/" + str(seq)) == hooks.enrollment(pub))
         cross_session = hooks.cross_session_prompt(client, question)
-        if (automatic and cross_session) or any(
+        # An earlier client also sealed prompts that no person wrote.
+        if (automatic and hooks.human_text(client, question) is None) or any(
                 isinstance(v, str) and hooks.NOTICE.match(v) for v in (question, answer)):
             raise AgentNotice("Automated notification")
         # An earlier client sealed text as it came. The website refuses some of its characters.
@@ -867,6 +868,9 @@ BOUNDARY = "auto-delivery-boundary"
 LAST_REQUEST = "auto-last-send-request"
 ASIDE, CONFLICT = "auto-aside/", "auto-conflict/"
 CONFLICT_PASSES = 3
+# On the website the desktop's own reasons stand for a client that stops at such a chat.
+ASIDE_REPORT = {"markdown_limit": "size_aside", "payload_limit": "size_aside", "content_filter": "content_aside",
+                "seal_changed": "seal_aside", "receipt_conflict": "receipt_aside"}
 
 
 def chats_set_aside(db, stamp):
@@ -959,7 +963,8 @@ class ChatDrain:
             self.info["chat_pending"] = count
             waiting = chats_set_aside(db, self.stamp)
             self.info["chat_set_aside"] = len(waiting)
-            self.first_aside = waiting[0]["reason"] if waiting else None
+            reason = waiting[0]["reason"] if waiting else None
+            self.first_aside = ASIDE_REPORT.get(reason, reason)
             return page
 
     def settle(self, more, *, poll=False):

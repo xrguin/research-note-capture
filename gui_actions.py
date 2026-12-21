@@ -393,7 +393,7 @@ def decide(root, chat, retry):
             require(any(row["seq"] == chat for row in relay.chats_set_aside(db, stamp)),
                     "This chat is no longer in the list. Refresh to see the current state.")
             relay.decide_set_aside(db, stamp, chat, retry=retry)
-    return ("The chat is sent again with the next check." if retry else
+    return ("The chat is sent again with the next regular send." if retry else
             "The chat stays on this computer. It is never sent.")
 
 

@@ -47,8 +47,46 @@ class HumanText(unittest.TestCase):
         self.assertIsNone(hooks.human_text("claude", "<system-reminder>" + "x <" * 40000))
         self.assertLess(time.monotonic() - started, 2)
 
+    def test_the_session_folder_of_each_app(self):
+        from unittest.mock import patch
+        for client, given, windows, expected in [
+                ("claude", "/work/study", False, "/work/study"), ("claude", None, False, "/moved"),
+                ("claude", "", False, "/moved"), ("codex", "/work/study", False, "/moved"),
+                ("claude", "/c/Users/Fictional/study", True, "c:/Users/Fictional/study"),
+                ("claude", "C:\\Users\\Fictional\\study", True, "C:\\Users\\Fictional\\study"),
+                ("claude", "/c/study", False, "/c/study"), ("claude", "/d", True, "d:/")]:
+            with self.subTest(client=client, given=given, windows=windows), patch.dict(os.environ):
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+                if given is not None:
+                    os.environ["CLAUDE_PROJECT_DIR"] = given
+                self.assertEqual(hooks.session_folder(client, "/moved", windows=windows), expected)
+
+    def test_what_stays_on_the_computer_and_what_may_be_shared(self):
+        value, key = "9f8e7d6c5b4a3f2e", "Fictional" + "0" * 12
+        for text in ["[private] a question", "A question [PRIVATE]", "[私密] 问题", "【私密】问题", "off the record, no",
+                     "password: hunter2", "**Password**: hunter2", '"password": "hunter2"', "DB_PASSWORD=x", "password：x", "密码是 abcd1234",
+                     f"token: {value}", f"**Token:** `{value}`", f"The token:\n\n```\n{value}\n```", f'{{"token": "{value}"}}',
+                     f"令牌：{value}", f"我的secret: {value}", "secret: P@ssw0rd!2024", f"MY_API_KEY={value}", f"Bearer {value}",
+                     "sk" + "-" + key, "我的密钥是sk" + "-" + key, "gh" + "p_" + key, "AK" + "IA" + "0" * 16, "-----BEGIN" + " KEY"]:
+            with self.subTest(local=text):
+                self.assertFalse(hooks.allowed(text))
+        for text in ["Do not save the figure yet.", "Never share the run folder.", "Set the token: budget to 8k tokens.", "The token: 8000 limit",
+                     "token = tokenizer.decode(ids[0])", "api_key = os.environ['KEY1']", '{"token":"the","id":278,"position":3}',
+                     "**Token:** 128,000 per run", "The cookie = none option", "A load bearer beam", "sk-learn-style PCA",
+                     "密码是什么格式？", "令牌数大约是 8000", "请不要保存这张图。", "Authorization: ask the owner."]:
+            with self.subTest(shared=text):
+                self.assertTrue(hooks.allowed(text))
+
+    def test_the_privacy_rule_is_quick_on_odd_text(self):
+        import time
+        for text in ("token=" * 16000, "-sk-" * 24000, "-eyJ" * 24000, "token:" + "*" * 98000, "密码是" + " " * 98000):
+            started = time.monotonic()
+            hooks.allowed(text)
+            self.assertLess(time.monotonic() - started, 2, text[:12])
+
     def test_line_ends_and_control_characters_are_fixed_before_sealing(self):
         self.assertEqual(hooks.clean("a\r\nb\rc\td\x1b[0m\x00e\u202ef"), "a\nb\nc\td[0mef")
+        self.assertEqual(hooks.clean("cut \ud83d here \U0001f600"), "cut  here \U0001f600")  # half of an emoji
         self.assertEqual(hooks.clean("Ordinary Text · 中文 — ok\n"), "Ordinary Text · 中文 — ok\n")
 
 
@@ -162,6 +200,35 @@ class Recording(base.DualCapture):
                 self.emit("claude", PROMPT, 1, "Elsewhere", cwd=str(self.root), ok=False)
                 self.emit("codex", PROMPT, 1, "Elsewhere", cwd=str(place), execute_in=place, ok=False)
         self.assertEqual(self.rows(), [])
+
+    def test_a_worktree_of_the_project_is_left_out_also_when_the_app_names_the_main_folder(self):
+        self.git(self.root, "-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-q", "--allow-empty", "-m", "Fictional")
+        inside, outside = self.root / ".claude" / "worktrees" / "one", self.home / "worktree two"
+        for number, tree in enumerate((inside, outside), 1):
+            self.git(self.root, "worktree", "add", "-q", "--detach", str(tree))
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
+        self.addCleanup(os.environ.pop, "CLAUDE_PROJECT_DIR", None)
+
+        def turn(session, question, reply, first=self.root, last=self.root):
+            chat = dict(session_id=session)
+            self.emit("claude", PROMPT, 1, question, cwd=str(first), **chat)
+            self.emit("claude", STOP, 1, reply, cwd=str(last), **chat)
+        for tree in (inside, outside):
+            with self.subTest(tree=tree.name):
+                started = "fictional-" + tree.name.replace(" ", "-")
+                turn(started, "Asked in the worktree", "Answered there", tree, tree)
+                turn(started, "Asked after Claude moved to the main folder", "Answered there", self.root, self.nested)
+        self.assertEqual(self.rows(), [])
+        # A chat of the project that visits a worktree. Nothing typed or answered there is recorded.
+        turn("fictional-project-chat", "Question 1", "Reply 1")
+        turn("fictional-project-chat", "Work in a worktree, please", "Reply from the worktree", last=inside)
+        turn("fictional-project-chat", "Asked in the worktree", "Answered there", inside, inside)
+        turn("fictional-project-chat", "Question 2", "Reply 2")
+        self.assertEqual(self.answered(), [("Question 1", "Reply 1"), ("Question 2", "Reply 2")])
+        self.assertNotIn("worktree", " ".join(str(reply) for _, _, reply in self.rows()))
+        # Another repository is not a worktree of this one. The chat still belongs to the project.
+        turn("fictional-project-chat", "Question 3", "Reply 3", self.other, self.other)
+        self.assertEqual(self.answered()[-1], ("Question 3", "Reply 3"))
 
     def test_questions_left_open_by_the_earlier_client_do_not_join_much_later(self):
         # The earlier client left a first message open and answered only the second.

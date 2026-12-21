@@ -17,7 +17,7 @@ The dashboard serves local assets only. Folder operations require the per-launch
 
 **What becomes one chat.** A reply is recorded with every question it answers: the first message, messages you add while the app is working, and a question whose answer you interrupted. Each later message carries its own time. Text that an app puts in front of your words, such as reminders and background notices, is removed. A turn that only such a notice started is not recorded, and neither are the prompts that the Codex app writes to suggest a next message.
 
-**What stays on this computer.** Put **[private]** or **[私密]** anywhere in a message to keep that exchange on this computer. The same happens to an exchange that holds a password or a key in a common format. No filter finds every secret, so keep them out of chats. If one message of an exchange is private, the whole exchange stays. Chats in a separate git worktree are not recorded, because your consent covers the selected folder.
+**What stays on this computer.** Put **[private]** or **[私密]** anywhere in a message to keep that exchange on this computer. The same happens to an exchange that holds a password or a key in a common format. No filter finds every secret, so keep them out of chats. If one message of an exchange is private, the whole exchange stays. Chats in a separate git worktree are not recorded, because your consent covers the selected folder. A chat that starts there stays out, also when its app moves to the selected folder later.
 
 **A chat that was not sent.** If the website refuses one chat, Local controls lists it with the reason, and the other chats go on. Choose **Retry** to send it again, or **Keep local** to leave it on this computer for good.
 

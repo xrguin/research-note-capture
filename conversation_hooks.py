@@ -35,28 +35,33 @@ MACHINE = ("system-reminder", "task-notification", "local-command-caveat", "loca
 LEAD = re.compile(r"\s*<(" + "|".join(MACHINE) + r")(?:\s[^<>]*)?>(?:(?!</?\1[\s>]).)*</\1>", re.S)
 CODEX_SUGGESTION = "This is an app-generated request for a suggested next user message."
 # The privacy rule for chats. The website applies the same text, so keep both alike.
-# (?<![A-Za-z0-9]) stands in for a word boundary, because Python and JavaScript treat
-# a Chinese character next to a key differently. Searches for a digit are bounded.
-_START, _NEAR = r"(?<![A-Za-z0-9])", "{0,200}?"
+# _SPACES lists every space that JavaScript knows, _START stands in for a word boundary
+# and re.A keeps letters to ASCII, so both languages give the same answer. Every search
+# is linear or bounded: (?!_MARK) ends a run of marks once, and a digit has to be near.
+_START = r"(?<![A-Za-z0-9])"
+_SPACES = r"\s\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_SPACE, _CLOSE, _MARK = f"[{_SPACES}]", rf"[{_SPACES}\"'`*_]", rf"[{_SPACES}\"'“`*_]"
+_IS = f"{_CLOSE}*(?:[:=：]|是|为){_MARK}*(?!{_MARK})"
+_VALUE, _DIGIT = "[A-Za-z0-9._~+/=:%@!#$^&*?-]", "{0,200}?[0-9]"
 CHAT_RULES = (
     # Marks that a person sets
-    r"\[private\]|\[私密\]|" + _START + r"off the record(?![A-Za-z])",
+    r"[\[［【](?:private|私密)[\]］】]|" + _START + r"off the record(?![A-Za-z])",
     # Key formats
     "|".join([
         r"-----BEGIN", r"FAKE[_-]SECRET",
         _START + r"gh[pousr]_[A-Za-z0-9]{12,}", _START + r"github_pat_[A-Za-z0-9_]{12,}",
-        _START + r"sk-(?=[A-Za-z0-9_-]" + _NEAR + r"[0-9])[A-Za-z0-9_-]{12,}", _START + r"xox[abeoprs]-[A-Za-z0-9-]{8,}",
+        _START + r"sk-(?=[A-Za-z0-9_-]" + _DIGIT + r")[A-Za-z0-9_-]{12,}", _START + r"xox[abeoprs]-[A-Za-z0-9-]{8,}",
         _START + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", _START + r"AIza[A-Za-z0-9_-]{35}",
-        _START + r"eyJ[A-Za-z0-9_-]{10,500}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}",
-        _START + r"authorization\s*[:=：]\s*(?:basic|bearer)\s+[A-Za-z0-9._~+/=-]{12,}",
-        _START + r"bearer\s+(?=[A-Za-z0-9._~+/-]" + _NEAR + r"[0-9])[A-Za-z0-9._~+/-]{12,}"]),
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}",
+        _START + f"authorization{_IS}(?:basic|bearer){_SPACE}+[A-Za-z0-9._~+/=-]{{12,}}",
+        _START + f"bearer{_SPACE}+(?=[A-Za-z0-9._~+/-]{_DIGIT})[A-Za-z0-9._~+/-]{{12,}}"]),
     # Passwords
-    _START + r"(?:password|passphrase|passwd)\s*[:=：]|(?:密码|口令)\s*(?:[:=：]|是|为)\s*[\"'“`]?[!-~]{4,}",
+    _START + f"(?:password|passphrase|passwd){_CLOSE}*[:=：]|(?:密码|口令){_IS}[!-~]{{4,}}",
     # A label with a value that holds a digit
-    "(?:" + _START + r"(?:secret|token|cookie|api[_ -]?key|access[_ -]?token|authorization)|密钥|令牌)"
-    r"\s*(?:[:=：]|是|为)\s*[\"'“`]?(?:(?:basic|bearer|token)\s+)?(?=[!-~]" + _NEAR + r"[0-9])[A-Za-z0-9._~+/=:%-]{10,}",
+    f"(?:{_START}(?:secret(?:[_ -]?access)?(?:[_ -]?key)?|token|cookie|api[_ -]?key|access[_ -]?token|authorization)|密钥|令牌)"
+    f"{_IS}(?:(?:basic|bearer|token){_SPACE}+)?(?={_VALUE}{_DIGIT}){_VALUE}{{10,}}",
 )
-CHAT_RULE = re.compile("|".join(f"(?:{rule})" for rule in CHAT_RULES), re.I)
+CHAT_RULE = re.compile("|".join(f"(?:{rule})" for rule in CHAT_RULES), re.I | re.A)
 SCHEMA = {"turns": """seq INTEGER PRIMARY KEY, client TEXT NOT NULL, chat TEXT NOT NULL, epoch TEXT,
           turn TEXT, asked TEXT NOT NULL, question TEXT, answered TEXT, reply TEXT,
           UNIQUE(chat, turn)"""}
@@ -326,9 +331,9 @@ def allowed(body):
 
 
 def clean(body):
-    """Line ends and control characters that the website refuses, fixed before sealing."""
+    """Line ends and characters that the website refuses, and broken halves of a character, fixed before sealing."""
     body = body.replace("\r\n", "\n").replace("\r", "\n")
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", body)
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", "", body)
 
 
 def human_text(client, prompt):
@@ -376,6 +381,41 @@ def automatic_stamp(pub):
     if grant and window:
         return fingerprint(grant, window, enrollment(pub), pub.control("pause-epoch"))
     return None
+
+
+def checkout(folder):
+    """The nearest folder with its own .git, and the repository that holds its history."""
+    for top in (folder, *folder.parents):
+        link = top / ".git"
+        if link.is_file():  # a linked worktree or a submodule
+            data = top / link.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+            common = data / "commondir"  # only a linked worktree has it
+            return top, data / common.read_text(encoding="utf-8").strip() if common.is_file() else data
+        if link.is_dir():
+            return top, link
+    return None, None
+
+
+def separate_worktree(root, cwd):
+    """Is the app working in another worktree of the project's repository?
+
+    The Claude app starts such a chat with CLAUDE_PROJECT_DIR and the hooks of the main
+    folder. Only the working directory names the worktree. Consent covers the selected folder.
+    """
+    (home, own), (here, shared) = checkout(root), checkout(cwd.resolve())
+    return bool(home and here) and not here.samefile(home) and shared.samefile(own)
+
+
+def leave_out(db, chat, away):
+    """A chat that began in a separate worktree stays out, wherever its working directory moves."""
+    key = "worktree-chat/" + chat
+    if away and not db.execute("SELECT 1 FROM turns WHERE chat=?", (chat,)).fetchone():
+        db.execute("INSERT OR IGNORE INTO controls VALUES (?,'')", (key,))
+    if not away and configured(db, key) is None:
+        return False
+    # A question whose reply is given in the worktree stays without it.
+    db.execute("UPDATE turns SET answered='' WHERE chat=? AND answered IS NULL", (chat,))
+    return True
 
 
 def record(db, client, chat, event, epoch, registration, stamp=None):
@@ -436,14 +476,22 @@ def record(db, client, chat, event, epoch, registration, stamp=None):
         db.execute("INSERT INTO controls VALUES (?,?)", ("auto-pending/"+stamp+"/"+str(seq), seal))
 
 
-def project_root(client, expected, cwd):
-    """The pin inside the hook command names the project. Walk up from where the session began.
+def session_folder(client, cwd, *, windows=os.name == "nt"):
+    """Where the session began.
 
     Claude Code reports that folder in CLAUDE_PROJECT_DIR, and its working directory moves.
     Codex reports the session folder as the working directory. It ignores the variable, which
     a run started by a Claude session can inherit.
     """
-    folder = Path(client == "claude" and os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
+    given = os.environ.get("CLAUDE_PROJECT_DIR", "") if client == "claude" else ""
+    if windows and re.match(r"/[A-Za-z](?:/|$)", given):
+        given = given[1] + ":" + (given[2:] or "/")  # the same folder as Git Bash writes it
+    return given or cwd
+
+
+def project_root(client, expected, cwd):
+    """The pin inside the hook command names the project. Walk up from where the session began."""
+    folder = Path(session_folder(client, cwd))
     require(folder.is_absolute())
     folder = folder.resolve()
     for root in (folder, *folder.parents):
@@ -476,7 +524,8 @@ def receive(client, expected):
                     if installed(root, client, configured(db, client)):
                         check_folder(pub)
                         require(configured(db, FOLDER_BINDING) == fingerprint(file_identity(root / DB)))
-                        record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub),
-                               automatic_stamp(pub))
+                        if not leave_out(db, chat, separate_worktree(root, Path(event["cwd"]))):
+                            record(db, client, chat, event, pub.control("pause-epoch"), enrollment(pub),
+                                   automatic_stamp(pub))
     if kind == STOP:
         print("{}")

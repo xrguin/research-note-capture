@@ -35,16 +35,16 @@ class Queue(base.DualCapture):
         for n in numbers:
             self.turn("claude", n, f"Question {n}", f"Answer {n}")
 
-    def seal_as_before(self, question, answer="Old reply"):
+    def seal_as_before(self, question, answer="Old reply", client="claude"):
         """A chat that an earlier client sealed, with text the present hooks would clean or refuse."""
         with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db, db:
             stamp, now = hooks.automatic_stamp(pub), datetime.now(timezone.utc).isoformat()
-            chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
-            seq = db.execute("INSERT INTO turns(client,chat,asked,question,answered,reply,epoch) VALUES ('claude',?,?,?,?,?,?)",
-                             (chat, now, question, now, answer, pub.control("pause-epoch"))).lastrowid
+            chat = hooks.session_label(hooks.project(self.root), client, "fictional-session-" + client)
+            seq = db.execute("INSERT INTO turns(client,chat,asked,question,answered,reply,epoch) VALUES (?,?,?,?,?,?,?)",
+                             (client, chat, now, question, now, answer, pub.control("pause-epoch"))).lastrowid
             db.executemany("INSERT INTO controls VALUES (?,?)", [
                 (f"registration/{seq}", hooks.enrollment(pub)),
-                (f"auto-pending/{stamp}/{seq}", hooks.fingerprint(stamp, seq, "claude", chat, now, question, now, answer))])
+                (f"auto-pending/{stamp}/{seq}", hooks.fingerprint(stamp, seq, client, chat, now, question, now, answer))])
             return seq
 
     def send(self, new_pass=True):
@@ -157,11 +157,20 @@ class Queue(base.DualCapture):
         self.chats(1)
         self.assertEqual(self.send(), ["Pasted with\na Windows line end", "Question 1"])
 
+    def test_prompts_no_person_wrote_leave_the_queue_without_an_upload(self):
+        self.seal_as_before(hooks.CODEX_SUGGESTION + " Return only JSON.", '{"suggestion": "Next"}', client="codex")
+        self.seal_as_before(base.CROSS_SESSION)
+        self.chats(1)
+        self.assertEqual(self.send(), ["Question 1"])
+        self.assertEqual(self.aside(), [])
+        self.assertEqual(self.states[-1], ("waiting", None, 0))
+
     def test_text_the_new_rule_keeps_local_is_set_aside_without_an_upload(self):
         secret = self.seal_as_before("DB_PASSWORD=fictional1")
         self.chats(1)
         self.assertEqual(self.send(), ["Question 1"])
         self.assertEqual(self.aside(), [(secret, "content_filter")])
+        self.assertEqual(self.states[-1], ("blocked", "content_aside", 0))
 
     def test_changed_and_oversized_chats_are_set_aside(self):
         changed = self.seal_as_before("Sealed text")
@@ -171,7 +180,7 @@ class Queue(base.DualCapture):
         self.chats(1)
         self.assertEqual(self.send(), ["Question 1"])
         self.assertEqual(self.aside(), [(changed, "seal_changed"), (large, "markdown_limit")])
-        self.assertEqual(self.states[-1], ("blocked", "seal_changed", 0))
+        self.assertEqual(self.states[-1], ("blocked", "seal_aside", 0))
 
     def test_a_clock_that_ran_backwards_does_not_block(self):
         seq = self.seal_as_before("Asked before a clock change")
@@ -237,7 +246,7 @@ class Queue(base.DualCapture):
                     return state
                 time.sleep(.02)
             self.fail("The action did not finish")
-        self.assertIn("next check", finish(good)["message"])
+        self.assertIn("next regular send", finish(good)["message"])
         self.assertEqual(self.aside(), [])
         self.assertIn("no longer in the list", finish(dict(good, action="keep_chat"))["error"])
 
