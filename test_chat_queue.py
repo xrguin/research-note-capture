@@ -24,12 +24,16 @@ class Queue(base.DualCapture):
         with sender.registry() as db:
             self.account = sender.sender_id(db)
             self.project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
-        self.since = int(datetime.now(timezone.utc).timestamp() * 1000)
-        with patch.object(relay, "auto_policy", return_value=self.since):
-            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
+        self.consent()
         self.passes = 0
         self.site = {}      # question → reason of a refusal, or an exception to raise
         self.received = []  # what the fake website stored
+
+    def consent(self):
+        """The website confirms automatic sharing from this moment on."""
+        self.since = int(datetime.now(timezone.utc).timestamp() * 1000)
+        with patch.object(relay, "auto_policy", return_value=self.since):
+            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
 
     def chats(self, *numbers):
         for n in numbers:
@@ -249,6 +253,19 @@ class Queue(base.DualCapture):
         self.assertIn("next regular send", finish(good)["message"])
         self.assertEqual(self.aside(), [])
         self.assertIn("no longer in the list", finish(dict(good, action="keep_chat"))["error"])
+
+    def test_a_question_from_before_the_consent_never_joins_a_sent_chat(self):
+        self.emit("claude", base.hooks.PROMPT, 1, "Asked under an earlier consent")
+        time.sleep(.01)
+        self.consent()
+        self.emit("claude", base.hooks.PROMPT, 1, "Asked under the present consent")
+        self.emit("claude", base.hooks.STOP, 1, "Reply to both")
+        self.assertEqual(self.send(), ["Asked under the present consent"])
+        self.emit("claude", base.hooks.PROMPT, 2, "Only under the earlier consent")
+        time.sleep(.01)
+        self.consent()
+        self.emit("claude", base.hooks.STOP, 2, "Reply under the present consent")
+        self.assertEqual(self.send(), ["Asked under the present consent"])
 
     def test_ending_consent_drops_the_list_and_sends_nothing(self):
         self.site = {"Question 1": "invalid_upload"}
