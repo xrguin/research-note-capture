@@ -56,6 +56,14 @@ class WindowsPermissions(unittest.TestCase):
         self.assertFalse(self.check(more=[((9,0),1,LOGIN)]))
         self.assertFalse(self.check(attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
+    def test_missing_dependency_does_not_imply_wrong_owner(self):
+        with (patch.object(setup,"import_modules",side_effect=ImportError),
+              patch.object(setup,"check_windows_owner") as owner):
+            problems,_=setup.prerequisites(SOURCE,Path(sys.executable),"windows")
+        self.assertTrue(any("pywin32 unavailable" in p for p in problems))
+        self.assertFalse(any("PM-OWNER" in p for p in problems))
+        owner.assert_not_called()
+
     def test_conflict_reports_step_before_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             home=Path(tmp).resolve()

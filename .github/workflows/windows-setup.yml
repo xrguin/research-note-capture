@@ -4,6 +4,12 @@ on:
     branches:
       - test/local-dashboard
       - test/windows-setup-pm15
+    paths:
+      - '*.py'
+      - 'labpilot/*.py'
+      - 'requirements-desktop.txt'
+      - '.gitattributes'
+      - '.github/workflows/windows-setup.yml'
 permissions:
   contents: read
 jobs:
