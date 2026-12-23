@@ -11,6 +11,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_capture_install as fixtures
+import conversation_hooks as hooks
 
 ASK, STOP = "UserPromptSubmit", "Stop"
 CONFIG = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
@@ -121,7 +122,11 @@ class Hooks(unittest.TestCase):
         self.helper("enable", "claude")
         self.assertEqual(json.loads(self.helper("latest", "claude"))["reply"], "Saved")
 
-    def test_task_envelopes_do_not_capture_agent_chatter_or_pair_with_a_previous_question(self):
+    def rows(self, client="claude"):
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute("SELECT question,reply FROM turns WHERE client=? ORDER BY seq", (client,)).fetchall()
+
+    def test_task_envelopes_are_never_stored_and_the_reply_after_one_is_kept(self):
         self.prepare()
         self.emit("claude",ASK,"Open question")
         for i,text in enumerate(("<task-notification>noise", "  <task notification>noise",
@@ -129,12 +134,82 @@ class Hooks(unittest.TestCase):
                                  "<subagent_notification>noise","&lt;agent-update&gt;noise")):
             client="claude" if i%2==0 else "codex"
             self.emit(client,ASK,text,turn=str(i))
-            self.emit(client,STOP,"Automated response",turn=str(i))
+            self.emit(client,STOP,f"After notice {i}",turn=str(i))
+        self.emit("claude",STOP,"Replayed stop")
         self.emit("claude",ASK,"Can we discuss <task-notification> in a report?")
         self.emit("claude",STOP,"Human-facing explanation")
         self.assertNotIn(b"noise",self.db.read_bytes())
-        self.assertNotIn(b"Automated response",self.db.read_bytes())
-        self.assertIn(b"Human-facing explanation",self.db.read_bytes())
+        # The open question takes the first reply. Later ones stand alone. A stop with no
+        # prompt or notice before it is a replay. Codex has no recorded exchange to continue.
+        self.assertEqual(self.rows(), [("Open question","After notice 0"), (hooks.NO_QUESTION,"After notice 2"),
+                                       (hooks.NO_QUESTION,"After notice 4"),
+                                       ("Can we discuss <task-notification> in a report?","Human-facing explanation")])
+        self.assertEqual(self.rows("codex"), [])
+        self.assertEqual(json.loads(self.helper("status"))["claude"]["prompts"], 2)
+
+    def test_nothing_waits_for_its_other_half(self):
+        self.prepare()
+        self.emit("claude", ASK, "First")
+        self.emit("claude", ASK, "Second, sent before any reply")
+        self.emit("claude", STOP, "Answer to both")
+        self.emit("claude", ASK, "Third")
+        self.emit("claude", STOP, "")
+        self.emit("claude", STOP, "   ")
+        self.emit("claude", ASK, "<task-notification>noise")
+        self.emit("claude", STOP, "Late answer to the third")
+        self.emit("claude", ASK, "Fourth")
+        self.emit("claude", STOP, "password=fake-pass")
+        self.emit("claude", ASK, "<task-notification>noise")
+        self.emit("claude", STOP, "After the filtered reply")
+        self.emit("codex", ASK, "Codex first")
+        self.emit("codex", ASK, "Codex second", turn="turn-2")
+        self.emit("codex", STOP, "Codex second answer", turn="turn-2")
+        self.emit("codex", STOP, "Codex first answer")
+        self.assertEqual(self.rows(), [("First", hooks.NO_REPLY), ("Second, sent before any reply", "Answer to both"),
+                                       ("Third", "Late answer to the third"), ("Fourth", hooks.NO_REPLY),
+                                       (hooks.NO_QUESTION, "After the filtered reply")])
+        # A turn ID pairs each Codex reply with its own prompt, in any order.
+        self.assertEqual(self.rows("codex"), [("Codex first", "Codex first answer"),
+                                              ("Codex second", "Codex second answer")])
+        for value in (b"noise", b"fake-pass"):
+            self.assertNotIn(value, self.db.read_bytes())
+        status = json.loads(self.helper("status"))
+        self.assertEqual((status["claude"]["prompts"], status["claude"]["answers"]), (4, 3))
+        for line in (hooks.NO_REPLY, hooks.NO_QUESTION):
+            self.assertTrue(hooks.allowed(line))
+
+    def test_private_prompt_withholds_every_reply_until_the_next_prompt(self):
+        self.prepare()
+        self.emit("claude", ASK, "Public start")
+        self.emit("claude", STOP, "Public answer")
+        self.emit("claude", ASK, "[private] excluded")
+        self.emit("claude", STOP, "protected answer")
+        for _ in range(2):
+            self.emit("claude", ASK, "<task-notification>noise")
+            self.emit("claude", STOP, "protected follow-up")
+        self.emit("claude", ASK, "Public again")
+        self.emit("claude", ASK, "Do not record this one")
+        self.emit("claude", STOP, "protected by the later prompt")
+        self.assertEqual(self.rows(), [("Public start", "Public answer"), (None, None),
+                                       ("Public again", hooks.NO_REPLY), (None, None)])
+        self.assertNotIn(b"protected", self.db.read_bytes())
+
+    def test_reply_after_a_notice_is_dropped_across_a_pause_or_disable(self):
+        self.prepare()
+        self.emit("claude", ASK, "Before pause")
+        self.emit("claude", STOP, "Answered")
+        self.emit("claude", ASK, "<task-notification>noise")
+        self.python(*fixtures.MANAGE, "pause")
+        self.python(*fixtures.MANAGE, "resume")
+        self.emit("claude", STOP, "Late after pause")
+        self.emit("claude", ASK, "Before disable")
+        self.emit("claude", STOP, "Answered again")
+        self.emit("claude", ASK, "<task-notification>noise")
+        self.helper("disable", "claude")
+        self.helper("enable", "claude")
+        self.emit("claude", STOP, "Late after disable")
+        self.assertNotIn(b"Late after", self.db.read_bytes())
+        self.assertEqual(len(self.rows()), 2)
 
     def test_private_secrets_pauses_and_subagents(self):
         self.prepare()
@@ -154,7 +229,8 @@ class Hooks(unittest.TestCase):
         for value in ("paused input", "paused output", "child prompt", "orphan output",
                       "protected answer", "fake-pass"):
             self.assertNotIn(value.encode(), self.db.read_bytes())
-        self.assertIsNone(json.loads(self.helper("latest")))
+        latest = json.loads(self.helper("latest"))
+        self.assertEqual((latest["question"], latest["reply"]), ("Try a cylinder", hooks.NO_REPLY))
 
     def test_late_answers_after_pause_disable_or_config_removal(self):
         self.prepare()

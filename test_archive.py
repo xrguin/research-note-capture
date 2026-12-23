@@ -299,6 +299,45 @@ class Archive(unittest.TestCase):
         self.assertEqual(len(self.items),2)
         self.assertEqual(json.loads(self.python(fixtures.SOURCE,"--auto-archive","status"))["verified_count"],2)
 
+    def test_auto_sends_one_sided_rows_without_waiting_for_a_pair(self):
+        import conversation_hooks as hooks
+        sent = []
+        def collect(url, action, token, data, before=None):
+            if action != "auto-chat":
+                return self.endpoint(url, action, token, data, before)
+            before()
+            def indent(value):
+                return "    " + value.replace("\n", "\n    ")
+            text = (f"# {data['client']} · {data['thread']}\n\n## Question · {data['asked']}\n\n"
+                    + indent(data["question"]) + f"\n\n## Answer · {data['answered']}\n\n"
+                    + indent(data["answer"]) + "\n")
+            sent.append((data["question"], data["answer"]))
+            return dict(item=data["item"], digest=hashlib.sha256(text.encode()).hexdigest())
+        self.auto("enable")
+        self.tick(1000)
+        with patch.object(relay, "request", side_effect=collect):
+            self.emit("claude", fixtures.ASK, "First question")
+            self.emit("claude", fixtures.ASK, "Second question, sent before any reply")
+            self.emit("claude", fixtures.STOP, "Answer to both")
+            self.emit("claude", fixtures.ASK, "<task-notification>machine")
+            self.emit("claude", fixtures.STOP, "Result after the background task")
+            self.emit("claude", fixtures.STOP, "Replayed stop")
+            self.emit("claude", fixtures.ASK, "[private] hidden")
+            self.emit("claude", fixtures.STOP, "protected answer")
+            self.emit("claude", fixtures.ASK, "<task-notification>machine")
+            self.emit("claude", fixtures.STOP, "protected follow-up")
+            self.assertEqual(self.auto()["pending"], 3)
+            self.assertEqual(self.tick(1300)["auto_verified"], 3)
+            self.assertEqual(self.tick(1600)["auto_verified"], 0)
+        self.assertEqual(sorted(sent), sorted([
+            ("First question", hooks.NO_REPLY),
+            ("Second question, sent before any reply", "Answer to both"),
+            (hooks.NO_QUESTION, "Result after the background task")]))
+        self.assertEqual(self.auto()["pending"], 0)
+        stored = (self.root / hooks.DB).read_bytes()
+        for value in (b"machine", b"Replayed stop", b"protected"):
+            self.assertNotIn(value, stored)
+
     def queue_pairs(self, count, *, question="Why repeat?"):
         import conversation_hooks as hooks
         with sender.workspace(self.root/sender.STATE) as (pub,_), hooks.store(self.root) as db, db:

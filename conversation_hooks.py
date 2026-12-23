@@ -28,6 +28,10 @@ PRIVATE = re.compile(
     r"(?:save|record|capture|log|archive|upload|share|send)\b|\b(?:secret|token|passphrase|cookie|password)\s*[:=]"
     r"|\b(?:access[_ -]?token|api[_ -]?key|authorization)\s*[:=]|bearer\s+\S+|-----BEGIN|\bgh[pousr]_|\bsk-[a-z0-9_-]{8,}"
     r"|\bxox[baprs]-|\bgithub_pat_|\bFAKE[_-]SECRET\b")
+# Nothing waits for its other half. A fixed line stands in for the missing side, so a
+# one-sided row keeps the shape of an exchange for every reader and for the upload.
+NO_REPLY = "(No reply was recorded for this question.)"
+NO_QUESTION = "(No new question. This reply followed a background task or an agent message.)"
 SCHEMA = {"turns": """seq INTEGER PRIMARY KEY, client TEXT NOT NULL, chat TEXT NOT NULL, epoch TEXT,
           turn TEXT, asked TEXT NOT NULL, question TEXT, answered TEXT, reply TEXT,
           UNIQUE(chat, turn)"""}
@@ -204,8 +208,8 @@ def manage(root, mode, selected, replace):
                 if mode == "status":
                     status = {}
                     for c in clients:
-                        prompts, answers = db.execute("SELECT count(question),count(reply) FROM turns "
-                                                     "WHERE client=?", (c,)).fetchone()
+                        prompts, answers = db.execute("SELECT count(nullif(question,?)),count(nullif(reply,?)) "
+                                                     "FROM turns WHERE client=?", (NO_QUESTION, NO_REPLY, c)).fetchone()
                         status[c] = dict(configured=installed(root, c, previous[c]), prompts=prompts,
                                          answers=answers, blocked=bool(host.publication_blocker()))
                     print(json.dumps(status, sort_keys=True))
@@ -227,6 +231,7 @@ def manage(root, mode, selected, replace):
                         pub.set_control(CHAT_GRANT, "")
                     with db:
                         db.executemany("DELETE FROM controls WHERE key=?", [(c,) for c in clients])
+                        db.executemany("DELETE FROM controls WHERE key GLOB ?", [("notice/"+c+"-*",) for c in clients])
                         db.executemany("UPDATE turns SET answered='' WHERE client=? AND answered IS NULL",
                                        [(c,) for c in clients])
         elif mode == "latest":
@@ -289,36 +294,77 @@ def automatic_stamp(pub):
 
 
 def record(db, client, chat, event, epoch, registration, stamp=None):
-    """Codex has turn IDs. Claude pairing uses only the last open prompt within its session."""
+    """Codex has turn IDs. Claude pairing uses only the last open prompt within its session.
+
+    Nothing waits for its other half. A question that a later prompt overtakes, or whose
+    reply is filtered, is finished with NO_REPLY. A reply that follows a machine notice
+    while no question is open becomes its own row under NO_QUESTION. A private prompt
+    still withholds its reply and every later reply until the next prompt."""
     native = event.get("turn_id")
     if client == "codex":
         require(isinstance(native, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", native))
     turn = hashlib.sha256(native.encode()).hexdigest() if client == "codex" else None
     now = datetime.now(timezone.utc).isoformat()
-    last = db.execute("SELECT seq,question,answered,epoch FROM turns WHERE chat=? AND "
-                      "(? IS NULL OR turn=?) ORDER BY seq DESC LIMIT 1", (chat, turn, turn)).fetchone()
+    newest = db.execute("SELECT seq,question,answered,epoch FROM turns WHERE chat=? "
+                        "ORDER BY seq DESC LIMIT 1", (chat,)).fetchone()
+    last = db.execute("SELECT seq,question,answered,epoch FROM turns WHERE chat=? AND turn=? "
+                      "ORDER BY seq DESC LIMIT 1", (chat, turn)).fetchone() if turn else newest
+    notice = "notice/" + chat
+
+    def finish(seq, reply):
+        """Complete one row. Queue it only if its question was armed in this consent window."""
+        db.execute("UPDATE turns SET answered=?,reply=? WHERE seq=?", (now, reply, seq))
+        if stamp:
+            row = db.execute("SELECT seq,client,chat,asked,question,answered,reply FROM turns WHERE seq=?",
+                             (seq,)).fetchone()
+            if configured(db, "auto-start/"+str(seq)) == fingerprint(stamp, *row[1:5]):
+                db.execute("INSERT INTO controls VALUES (?,?)",
+                           ("auto-pending/"+stamp+"/"+str(seq), fingerprint(stamp, *row)))
+
+    def arm(seq, question):
+        db.execute("INSERT INTO controls VALUES (?,?)", ("registration/" + str(seq), registration))
+        if stamp:
+            db.execute("INSERT INTO controls VALUES (?,?)", ("auto-start/"+str(seq),
+                       fingerprint(stamp, client, chat, now, question)))
+
     if event["hook_event_name"] == PROMPT:
         body = event.get("prompt")
+        if isinstance(body, str) and NOTICE.match(body):
+            # A machine envelope is no prompt. An open question stays open for the reply
+            # that follows. Remember only that the assistant was woken.
+            if not (turn and last):
+                db.execute("INSERT OR REPLACE INTO controls VALUES (?,?)", (notice, epoch or ""))
+            return
         question = body if allowed(body) else None
         if last and (turn or (last[2] is None and last[1] == question and last[3] == epoch)):
             return
+        if not turn and newest and newest[1] is not None and newest[2] is None and newest[3] == epoch:
+            # Overtaken before any reply. Without a turn ID the reply goes to the later prompt.
+            finish(newest[0], NO_REPLY)
+        db.execute("DELETE FROM controls WHERE key=?", (notice,))
         row = db.execute("INSERT INTO turns(client,chat,turn,asked,question,epoch) VALUES (?,?,?,?,?,?)",
                          (client, chat, turn, now, question, epoch))
         if question:
-            db.execute("INSERT INTO controls VALUES (?,?)", ("registration/" + str(row.lastrowid), registration))
-            if stamp:
-                db.execute("INSERT INTO controls VALUES (?,?)", ("auto-start/"+str(row.lastrowid),
-                           fingerprint(stamp, client, chat, now, question)))
-    elif last and last[2] is None and last[3] == epoch:
-        answer = event.get("last_assistant_message")
-        reply = answer if last[1] and allowed(answer) else None
-        db.execute("UPDATE turns SET answered=?,reply=? WHERE seq=?", (now, reply, last[0]))
-        if stamp and reply:
-            seq = last[0]
-            asked, = db.execute("SELECT asked FROM turns WHERE seq=?", (seq,)).fetchone()
-            if configured(db, "auto-start/"+str(seq)) == fingerprint(stamp, client, chat, asked, last[1]):
-                seal = fingerprint(stamp, seq, client, chat, asked, last[1], now, reply)
-                db.execute("INSERT INTO controls VALUES (?,?)", ("auto-pending/"+stamp+"/"+str(seq), seal))
+            arm(row.lastrowid, question)
+        return
+    answer = event.get("last_assistant_message")
+    woken = configured(db, notice) == (epoch or "")
+    db.execute("DELETE FROM controls WHERE key=?", (notice,))
+    if last and last[2] is None and last[3] == epoch:
+        if not last[1]:
+            db.execute("UPDATE turns SET answered=? WHERE seq=?", (now, last[0]))  # Private prompt.
+        elif allowed(answer):
+            finish(last[0], answer)
+        elif isinstance(answer, str) and answer.strip():
+            finish(last[0], NO_REPLY)  # Filtered reply. The question goes alone.
+        # An empty final message leaves the question open for a later reply.
+    elif (woken and allowed(answer) and newest and newest[1] is not None and newest[2]
+          and newest[3] == epoch):
+        # The assistant went on after a machine notice and the last exchange was recorded.
+        row = db.execute("INSERT INTO turns(client,chat,asked,question,answered,epoch) VALUES (?,?,?,?,?,?)",
+                         (client, chat, now, NO_QUESTION, now, epoch))
+        arm(row.lastrowid, NO_QUESTION)
+        finish(row.lastrowid, answer)
 
 
 def receive(root, client, expected):
