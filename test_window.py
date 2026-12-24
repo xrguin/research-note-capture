@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -102,11 +103,22 @@ def tearDownModule():
 
 @NEEDS_WINDOW
 class Case(unittest.TestCase):
+    faulty = False      # True where a test makes faults on purpose and looks at them itself
+
     def setUp(self):
         self.folder = tempfile.mkdtemp(prefix='pm-window-test-')
         self.addCleanup(shutil.rmtree, self.folder, True)
-        self.app = None
+        self.app, self.errors = None, []
+        ROOT.report_callback_exception = self.report
+        self.addCleanup(delattr, ROOT, 'report_callback_exception')
+        self.addCleanup(lambda: self.faulty or self.assertEqual(self.errors, []))
         self.addCleanup(self.stop)
+
+    def report(self, kind, value, trace):
+        """Tk only prints an error of a button or a timer and goes on. Here it fails the test."""
+        self.errors.append(kind)
+        if not self.faulty:
+            traceback.print_exception(kind, value, trace)
 
     def stop(self):
         if self.app:
@@ -119,6 +131,7 @@ class Case(unittest.TestCase):
             self.app = None
 
     def start(self, size='1040x760', chosen='/Users/demo/Research/new-study', **options):
+        self.stop()     # the timers of an app from before would go on without its widgets
         self.demo = window_demo.Demo(folder=self.folder, **{'delay': .05, 'pair_seconds': 30, **options})
         self.link = Link(self.demo)
         ROOT.withdraw()
@@ -421,6 +434,22 @@ class Menus(Case):
         self.assertEqual(self.sent('clear_text')[-1]['count'], 12)
         self.assertNotIn(self.card('k2').clear, self.card('k2').placed)
         self.check_contract()
+
+    def test_a_dialog_opens_with_the_keyboard_where_it_belongs(self):
+        """macOS shows a dialog while it is made, Windows and Linux afterwards. There Return did nothing and a name could
+        not be typed without a click. Both orders are tried on every system."""
+        app = self.folders()
+        show = tk.Toplevel.deiconify
+        for order in (show, lambda top: top.after(1, show, top)):
+            with patch.object(tk.Toplevel, 'deiconify', order):
+                for opened, control in ((self.card('k2').clear.invoke, lambda dialog: dialog.buttons['Cancel']),
+                                        (lambda: self.pick('k1', 'Recording apps…'), lambda dialog: dialog.buttons['Save']),
+                                        (app.add.invoke, lambda dialog: dialog.alias.entry)):
+                    opened()
+                    self.wait(lambda: app.dialog)
+                    settle(ROOT, .3)
+                    self.assertEqual(app.dialog.top.focus_lastfor(), control(app.dialog))
+                    app.dialog.close()
 
     def test_chats_set_aside(self):
         app = self.folders()
@@ -922,12 +951,7 @@ class Fault(BaseException):
 
 class Faults(Case):
     """An error while one answer is drawn must not stop the window."""
-
-    def setUp(self):
-        super().setUp()
-        self.errors = []
-        ROOT.report_callback_exception = lambda kind, value, trace: self.errors.append(kind)
-        self.addCleanup(delattr, ROOT, 'report_callback_exception')
+    faulty = True
 
     def once(self, owner, name, error=RuntimeError):
         real = getattr(owner, name)

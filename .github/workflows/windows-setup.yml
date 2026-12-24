@@ -56,15 +56,19 @@ jobs:
           $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
           & $python -VV
           & $python -I -B test_windows_setup.py -v NativeWindows.test_private_directory_descriptor
+      # Every file runs, also after a failure, so that one run names all of them.
       - name: Open the window and use it with fictional data
         shell: pwsh
         run: |
           $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
+          $failed = @()
           foreach ($test in @('test_window.py', 'test_window_research.py', 'test_service.py', 'test_figures.py', 'test_figure_days.py')) {
             & $python -I -B $test -v
-            if ($LASTEXITCODE) { throw "$test failed on Windows." }
+            if ($LASTEXITCODE) { $failed += $test }
           }
+          if ($failed) { throw "Failed on Windows: $failed" }
       - name: Verify installation, recording and delivery under a temporary standard login
+        if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,6 +78,7 @@ jobs:
           $password = ConvertTo-SecureString ('Aa9!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
           $account = New-LocalUser -Name $name -Password $password -Description 'Disposable installer test'
           try {
+            $failed = @()
             Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
             $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
             $out = Join-Path $env:RUNNER_TEMP 'pm-test-output.txt'
@@ -90,8 +95,9 @@ jobs:
             foreach ($test in @('test_windows_setup.py', 'test_chat_rules.py', 'test_chat_queue.py', 'test_folder_mode.py', 'test_daily_line.py', 'test_agy_hooks.py', 'test_live_feed.py', 'test_research_day.py', 'test_exchange.py', 'test_cleanup_assets.py', 'test_setup_end.py')) {
               $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList "-I -B `"$login`" $test -v" -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
               Get-Content -LiteralPath $out,$err
-              if ($proc.ExitCode -ne 0) { throw "$test failed on Windows." }
+              if ($proc.ExitCode -ne 0) { $failed += $test }
             }
+            if ($failed) { throw "Failed on Windows: $failed" }
           } finally {
             Remove-LocalUser -SID $account.SID
             $password.Dispose()
@@ -131,6 +137,7 @@ jobs:
           python -I -B test_legacy_clone.py --stage
           python -I -B test_legacy_clone.py --verify
       - name: Verify Ubuntu project setup, local control, consent, capture and removal
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -eu
@@ -138,23 +145,13 @@ jobs:
           export HOME="$(mktemp -d)"
           unset XDG_CONFIG_HOME XDG_DATA_HOME
           python -VV
-          python -I -B test_windows_setup.py -v ProjectSetup WindowsPermissions.test_offline_audit_requires_explicit_absolute_git
-          python -I -B test_setup_desktop.py -v
-          python -I -B test_dual_capture.py -v
-          python -I -B test_chat_rules.py -v
-          python -I -B test_chat_queue.py -v
-          python -I -B test_folder_mode.py -v
-          python -I -B test_daily_line.py -v
-          python -I -B test_agy_hooks.py -v
-          python -I -B test_lifecycle_folder.py -v
-          python -I -B test_cli_diagnostics.py -v
-          python -I -B test_service.py -v
-          python -I -B test_live_feed.py -v
-          python -I -B test_figures.py -v
-          python -I -B test_figure_days.py -v
-          python -I -B test_research_day.py -v
-          python -I -B test_exchange.py -v
-          python -I -B test_cleanup_assets.py -v
-          python -I -B test_setup_end.py -v
-          xvfb-run -a python -I -B test_window.py -v
-          xvfb-run -a python -I -B test_window_research.py -v
+          failed=
+          python -I -B test_windows_setup.py -v ProjectSetup WindowsPermissions.test_offline_audit_requires_explicit_absolute_git || failed=" test_windows_setup"
+          for test in setup_desktop dual_capture chat_rules chat_queue folder_mode daily_line agy_hooks lifecycle_folder \
+              cli_diagnostics service live_feed figures figure_days research_day exchange cleanup_assets setup_end; do
+            python -I -B test_$test.py -v || failed="$failed test_$test"
+          done
+          for test in window window_research; do
+            xvfb-run -a python -I -B test_$test.py -v || failed="$failed test_$test"
+          done
+          if [ -n "$failed" ]; then echo "Failed on Ubuntu:$failed"; exit 1; fi

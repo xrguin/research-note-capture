@@ -503,9 +503,7 @@ class Fixes(Research):
 
     def test_a_fault_in_one_card_leaves_the_others(self):
         app = self.start()
-        errors = []
-        base.ROOT.report_callback_exception = lambda kind, value, trace: errors.append(kind)
-        self.addCleanup(delattr, base.ROOT, 'report_callback_exception')
+        self.faulty = True
         draw = self.page.draw_card
 
         def broken(card, key):
@@ -516,7 +514,7 @@ class Fixes(Research):
         self.page.draw_card = broken
         app.tab_buttons['research'].invoke()
         self.wait(lambda: 'k2' in self.page.cards and self.page.cards['k2'].data)
-        self.assertEqual(errors, [RuntimeError])
+        self.assertEqual(self.errors, [RuntimeError])
 
 
 class Figures(Research):

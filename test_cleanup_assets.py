@@ -78,6 +78,8 @@ class CleanupTests(unittest.TestCase):
         extra.write_text("user note")
         self.assertIn(repo.name,assets.describe(assets.inventory())["retained"])
         extra.unlink()
+        if os.name=="nt":       # a link needs a right of its own there
+            return
         file=repo/"client.py"
         file.unlink()
         file.symlink_to(self.source/"client.py")
@@ -133,6 +135,7 @@ class CleanupTests(unittest.TestCase):
                 assets.remove(plan)
             self.assertEqual((previous/"dashboard.py").read_text(),"local edit")
 
+    @unittest.skipIf(os.name=="nt","Links need a right of their own on Windows")
     def test_bad_receipt_and_redirected_ancestor(self):
         bad=assets.gui()/"sources.json"
         bad.write_text('{"../private":"abc"}')
@@ -146,6 +149,7 @@ class CleanupTests(unittest.TestCase):
         assets.remove(plan)
         self.assertTrue(bad.exists())
 
+    @unittest.skipIf(os.name=="nt","The environment of macOS and Ubuntu")
     def test_env_receipt_and_extra(self):
         root=self.home/".project-monitor-env"
         root.mkdir(mode=0o700)

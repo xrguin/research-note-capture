@@ -32,7 +32,7 @@ class Dialog:
         app.dialog = self
         self.app, self.ui, self.kind, self.on_close = app, app.ui, kind, on_close or self.close
         s = self.ui.px
-        self.before = app.root.focus_get()
+        self.before, self.first = app.root.focus_get(), None
         self.top = top = tk.Toplevel(app.root)
         top.withdraw()
         top.title(heading)
@@ -72,7 +72,14 @@ class Dialog:
             except tk.TclError:
                 pass
             # The control that was given the focus keeps it, and the dialog gets the keyboard.
-            self.top.focus_lastfor().focus_set()
+            first, self.first = self.first, None
+            (first or self.top.focus_lastfor()).focus_set()
+
+    def focus(self, control):
+        """Give a control the keyboard. macOS shows the dialog before this, Windows and Linux only after it."""
+        if not self.top.winfo_ismapped():
+            self.first = control
+        control.focus_set()
 
     def text(self, value, color=INK, size=13, bold=False, pady=(4, 6)):
         label = self.ui.label(self.body, value, size, bold, color, wrap=WIDTH - 50)
@@ -131,7 +138,7 @@ def ask(app, heading, path, text, label, action, kind='primary', focus=True):
     go = dialog.button(label, done, kind)
     cancel = dialog.button('Cancel', dialog.close)
     # What cannot be undone must not happen with a single press of Return.
-    (go if focus else cancel).focus_set()
+    dialog.focus(go if focus else cancel)
     return dialog
 
 
@@ -150,7 +157,7 @@ def waiting(app, row, mode, number):
     def choose(value):
         dialog.close()
         app.set_mode(row, mode, waiting=value)
-    dialog.button('Send first', lambda: choose('send'), 'primary').focus_set()
+    dialog.focus(dialog.button('Send first', lambda: choose('send'), 'primary'))
     dialog.button('Delete', lambda: choose('delete'), 'danger')
     dialog.button('Cancel', dialog.close)
 
@@ -163,7 +170,7 @@ def connect(app, row):
         dialog.close()
         app.run(f'Connecting {row["alias"]}', 'connect', key=row['key'], confirmed=True, match=match.checked)
     dialog.match = match
-    dialog.button('Connect', done, 'primary').focus_set()
+    dialog.focus(dialog.button('Connect', done, 'primary'))
     dialog.button('Cancel', dialog.close)
 
 
@@ -179,7 +186,7 @@ def apps(app, row):
         dialog.close()
         app.run(f'Changing the apps of {row["alias"]}', 'apps', key=row['key'], clients=clients, confirmed=True)
     dialog.apps = boxes
-    dialog.button('Save', done, 'primary').focus_set()
+    dialog.focus(dialog.button('Save', done, 'primary'))
     dialog.button('Cancel', dialog.close)
 
 
@@ -221,7 +228,7 @@ def aside(app, row):
         dialog.chats[chat_row['chat']] = (retry, kept)
     if number > 20:
         dialog.text(f'{number - 20} more…', GRAY)
-    dialog.button('Close', dialog.close).focus_set()
+    dialog.focus(dialog.button('Close', dialog.close))
 
 
 def clear_text(app, row):
@@ -254,7 +261,7 @@ def computer_name(app, name):
     dialog.name = field
     dialog.button('Save', done, 'primary')
     dialog.button('Cancel', dialog.close)
-    field.entry.focus_set()
+    dialog.focus(field.entry)
 
 
 def add_folder(app, picked):
@@ -272,7 +279,7 @@ def add_folder(app, picked):
     def done(connecting):
         clients = ','.join(name for name, box in boxes.items() if box.checked)
         if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,39}', alias.get()):
-            alias.entry.focus_set()
+            dialog.focus(alias.entry)
             return dialog.say('Use letters, numbers, - or _.')
         if not clients:
             return dialog.say('Choose at least one app.')
@@ -292,7 +299,7 @@ def add_folder(app, picked):
     dialog.button('Add', lambda: done(False), 'secondary' if connectable else 'primary')
     dialog.button('Cancel', dialog.close)
     dialog.button('Change folder', change, 'link', 'left')
-    alias.entry.focus_set()
+    dialog.focus(alias.entry)
 
 
 def pairing(app, code):
@@ -319,7 +326,7 @@ def pairing(app, code):
             app.root.clipboard_append(dialog.code.get())
             dialog.say('Copied', style.ACCENT)
         dialog.button('Open website ↗', lambda: app.open('setup'), 'primary')
-        dialog.button('Copy code', copy).focus_set()
+        dialog.focus(dialog.button('Copy code', copy))
         dialog.button('Cancel', cancel, side='left')
     if code:
         dialog.code.value.set(code)
@@ -466,14 +473,14 @@ def removal(app, row=None):
                 return app.call('preview_removal', previewed, key=key, review=app.review, whole=whole)
             clear_summary()
             dialog.confirm.entry.configure(state='normal')
-            dialog.confirm.entry.focus_set()
+            dialog.focus(dialog.confirm.entry)
             update()
         app.refresh(listed)
 
     if dialog.purge:
         dialog.purge.command = load
     dialog.submit = dialog.button('Uninstall' if whole else 'Remove project', submit, 'danger')
-    dialog.button('Cancel', dialog.close).focus_set()
+    dialog.focus(dialog.button('Cancel', dialog.close))
     dialog.load = load
     load()
     return dialog
@@ -488,4 +495,4 @@ def help(app):
             ('[private]', 'Keeps that message here'), ('Window closed', 'Sending goes on'))):
         app.ui.label(grid, name, 13, True).grid(row=number, column=0, sticky='w', pady=app.ui.px(4))
         app.ui.label(grid, text, 13, fg=GRAY).grid(row=number, column=1, sticky='w', padx=app.ui.px(18))
-    dialog.button('Close', dialog.close, 'primary').focus_set()
+    dialog.focus(dialog.button('Close', dialog.close, 'primary'))

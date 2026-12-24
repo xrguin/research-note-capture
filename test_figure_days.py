@@ -1328,7 +1328,8 @@ class Repair(Base):
             if source == self.root / "a.png":
                 self.draw("a.png", 2)
             shutil.copyfile(source, target)
-        with patch.object(figure_days.sys, "platform", "darwin"), patch.object(figure_days, "shrink", shrink):
+        with patch.object(figure_days.sys, "platform", "darwin"), patch.object(figure_days, "shrink", shrink), \
+                patch.object(figure_days, "clone", lambda *_: False):       # only macOS itself has this call
             for expected in ({}, {1: 1, 2: 2}):
                 self.page()
                 figure_days.wait_pictures()
