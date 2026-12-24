@@ -144,6 +144,18 @@ class Page(Research):
                          ['1 chat', '21 chats', '21+ chats'])
         self.assertIn('Nothing on this day', self.shown(self.card()))
 
+    def test_only_a_day_known_to_have_no_chats_is_called_empty(self):
+        self.research()
+        card = self.card('k3')
+        for number, more, words in ((8, False, 'No notes or figures'), (20, True, 'No notes or figures'),
+                                    (None, False, 'No notes or figures'), (0, False, 'Nothing on this day')):
+            card.data = dict(card.data, chats=number, more=more, entries=[], figures=[])
+            card.delete('draw')
+            card.paint(card.winfo_width())
+            text = self.shown(card)
+            self.assertIn(words, text)
+            self.assertEqual('Nothing on this day' in text, number == 0, text)
+
     def test_an_error_is_shown_and_can_be_tried_again(self):
         self.research()
         self.demo.fail['research'] = 'This day could not be read.'

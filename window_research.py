@@ -300,7 +300,9 @@ class ProjectCard(style.Card):
         figures = data.get('figures') or []
         self.slots = {}
         if not entries:
-            y = self.block(y, left, right - left, 'No notes' if figures else 'Nothing on this day', fill=GRAY) + s(2)
+            # Only a day that is known to have had no chats is empty. Before the recording nobody knows.
+            lacks = 'No notes' if figures else 'Nothing on this day' if data.get('chats', 0) == 0 else 'No notes or figures'
+            y = self.block(y, left, right - left, lacks, fill=GRAY) + s(2)
         narrow = width < s(640)
         column = s(48) + s(88 if narrow else 112)
         for entry in entries:
