@@ -144,7 +144,7 @@ def chat(app, row):
 
 
 def waiting(app, row, mode, number):
-    dialog = Dialog(app, f'{number} chat{"" if number == 1 else "s"} not sent yet', row['path'],
+    dialog = Dialog(app, f'{number} message{"" if number == 1 else "s"} not sent yet', row['path'],
                     'Send first, or delete for good?')
 
     def choose(value):
@@ -186,16 +186,16 @@ def apps(app, row):
 def aside(app, row):
     chats = row.get('aside') or []
     number = len(chats)
-    dialog = Dialog(app, f'{number} chat{"" if number == 1 else "s"} set aside', row['path'])
+    dialog = Dialog(app, f'{number} message{"" if number == 1 else "s"} set aside', row['path'])
     ui, s = app.ui, app.ui.px
 
     def decide(action, chat):
         dialog.close()
-        app.run('Retrying the chat' if action == 'retry_chat' else 'Keeping the chat here', action,
+        app.run('Retrying the message' if action == 'retry_chat' else 'Keeping the message here', action,
                 key=row['key'], chat=chat, confirmed=True)
 
     def keep(chat):
-        ask(app, 'Keep this chat here?', row['path'], 'It will never be sent.', 'Keep here',
+        ask(app, 'Keep this message here?', row['path'], 'It will never be sent.', 'Keep here',
             lambda: decide('keep_chat', chat), focus=False)
     dialog.chats = {}
     for chat_row in chats[:20]:

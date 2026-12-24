@@ -210,6 +210,62 @@ class LiveData(Base):
         self.assertEqual((chat["busy"], chat["doing"]), (False, "finished its turn"))
         self.assertAlmostEqual(span[1], time.time(), delta=10)
 
+    def test_a_request_of_codex_itself_is_no_chat(self):
+        root = self.project()
+        ask = hooks.CODEX_SUGGESTION + " Suggest one."
+        self.record_codex(root, "fictional-session-0002", (900, ask))
+        self.record_codex(root, "fictional-session-0003", (600, "Run the sweep"), (400, ask), (300, None))
+        chat, = self.live()["folders"][0]["chats"]
+        self.assertEqual((chat["app"], len(chat["spans"])), ("codex", 1))
+        self.assertAlmostEqual(chat["spans"][0][0], time.time() - 600, delta=10)
+        self.record_codex(root, "fictional-session-0004", (200, ask))
+        self.assertEqual(len(self.live()["folders"][0]["chats"]), 1)
+
+    def test_a_chat_that_a_program_wakes_is_at_work_again(self):
+        # Claude Code reports a finished background task to the chat. That is no message, and still work of the chat.
+        root = self.project()
+        notice = "<task-notification>done</task-notification>"
+        self.record(root, (7200, "Run the sweep"), (0, None), (1200, notice))
+        with hooks.store(root) as db, db:
+            db.execute("UPDATE turns SET answered=? WHERE answered>''",
+                       ((datetime.now(timezone.utc) - timedelta(seconds=7000)).isoformat(),))
+        chat, = self.live()["folders"][0]["chats"]
+        self.assertAlmostEqual(chat["at"], time.time() - 1200, delta=10)
+        self.assertEqual([round((time.time() - end) / 100) for _, end in chat["spans"]], [70, 12])
+        self.assertEqual((chat["busy"], chat["doing"]), (False, "finished its turn"))
+
+    def test_a_private_message_from_before_a_pause_still_counts(self):
+        root = self.project()
+        label = codex_note.session_label(root / sender.STATE, "claude", SESSION)
+        with hooks.store(root) as db, db:
+            hooks.record(db, "claude", label, {"hook_event_name": hooks.PROMPT, "prompt": "[private] Run the sweep"},
+                         "no", "registration")
+            db.execute("UPDATE turns SET epoch='before the pause'")
+            hooks.record(db, "claude", label, {"hook_event_name": hooks.STOP, "last_assistant_message": "Done."},
+                         "no", "registration")
+            question, asked, answered, reply = db.execute("SELECT question,asked,answered,reply FROM turns").fetchone()
+        self.assertEqual((question, answered, reply), (None, asked, None))
+        self.assertEqual(len(self.live()["folders"][0]["chats"]), 1)
+
+    def test_a_private_message_of_a_person_still_counts(self):
+        root = self.project()
+        self.record(root, (600, "[private] Run the sweep"))
+        self.assertEqual(len(self.live()["folders"][0]["chats"]), 1)
+        self.record(root, (0, None))
+        chat, = self.live()["folders"][0]["chats"]
+        self.assertFalse(chat["busy"])
+
+    def record_codex(self, root, session, *events):
+        label = codex_note.session_label(root / sender.STATE, "codex", session)
+        with hooks.store(root) as db, db:
+            for number, (ago, prompt) in enumerate(events):
+                event = ({"hook_event_name": hooks.STOP, "last_assistant_message": "Done."} if prompt is None
+                         else {"hook_event_name": hooks.PROMPT, "prompt": prompt})
+                hooks.record(db, "codex", label, dict(event, turn_id=f"turn-{number}"), "no", "registration")
+                if prompt is not None:
+                    db.execute("UPDATE turns SET asked=? WHERE seq=(SELECT max(seq) FROM turns)",
+                               ((datetime.now(timezone.utc) - timedelta(seconds=ago)).isoformat(),))
+
     def test_a_clock_that_was_set_back_does_not_stop_the_slow_sources(self):
         root = self.project()
         (root / "research").mkdir()
@@ -306,7 +362,7 @@ class Problems(Base):
         self.choice[root.name] = {"mode": "chat", "pending": "", "minutes": 60, "site": "lowered"}
         self.assertEqual(self.issues(), [("Chats stopped on the website", None),
                                          ("Not connected yet", "connect"),
-                                         ("2 chats set aside", "aside")])
+                                         ("2 messages set aside", "aside")])
         data = self.feed.live(lambda p: "k", {str(root): "Folder unavailable."})
         self.feed.collector.join()
         data = self.feed.live(lambda p: "k", {str(root): "Folder unavailable."})
@@ -340,7 +396,7 @@ class Problems(Base):
                 db.execute("INSERT INTO controls VALUES (?,?)",
                            (f"auto-aside/{stamp}/{seq}", json.dumps(["relay_limit", "s"])))
         self.choice[root.name] = {"mode": "chat", "pending": "", "minutes": 60, "site": ""}
-        self.assertIn(("2 chats set aside", "aside"), self.issues())
+        self.assertIn(("2 messages set aside", "aside"), self.issues())
 
     def test_a_damaged_store_keeps_what_the_folder_showed_last(self):
         root = self.project()

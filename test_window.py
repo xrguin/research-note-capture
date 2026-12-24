@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -219,13 +220,13 @@ class Bar(Case):
             app = self.folders(rows=json.loads(json.dumps(rows)))
             self.card('k1').segments['off'].invoke()
             self.wait(lambda: app.dialog)
-            self.assertIn('3 chats not sent yet', self.shown())
+            self.assertIn('3 messages not sent yet', self.shown())
             self.press(label)
             self.idle()
             self.assertEqual(self.sent('mode')[-1].get('waiting'), value)
             self.assertEqual(app.row('k1')['mode'], 'off')
             self.assertTrue(self.card('k1').segments['off'].selected)
-            self.assertEqual(self.card('k1').status()[0], '' if value else '3 chats waiting')
+            self.assertEqual(self.card('k1').status()[0], '' if value else '3 messages waiting')
             self.check_contract()
             self.stop()
 
@@ -323,9 +324,9 @@ class Bar(Case):
                 row('k', 'k', 'chat', waiting=2)]
         self.folders(rows=rows)
         expected = ['Broken.', 'Paused on the website', 'Chats stopped on the website', 'Waiting for the website',
-                    'Still recording. Choose Off.', '2 chats set aside', 'Not connected',
+                    'Still recording. Choose Off.', '2 messages set aside', 'Not connected',
                     'Approve the hooks in Codex: /hooks', 'Approve the hooks in Claude Code and Codex: /hooks',
-                    'Open and trust the folder in Antigravity', '', 'Not known to the website yet', '2 chats waiting']
+                    'Open and trust the folder in Antigravity', '', 'Not known to the website yet', '2 messages waiting']
         self.assertEqual([self.card(r['key']).status()[0] for r in rows], expected)
         self.assertTrue(self.card('c').segments['chat'].selected)
 
@@ -359,7 +360,7 @@ class Menus(Case):
             names[key] = [label for label, _ in self.menu]
         self.assertEqual(names['k1'], ['Show folder', 'Open on the website', 'Send now', 'Recording apps…',
                                        'Update helper…', 'Remove project…'])
-        self.assertIn('Review chats…', names['k3'])
+        self.assertIn('Review messages…', names['k3'])
         self.assertEqual(names['k4'], ['Show folder', 'Connect…', 'Recording apps…', 'Update helper…',
                                        'Remove project…'])
 
@@ -660,12 +661,6 @@ class Exchange(Case):
         self.idle()
         self.assertFalse(self.app.name_line.winfo_manager())
 
-    def test_a_chat_of_another_computer_looks_different(self):
-        self.start()
-        self.wait(lambda: self.app.live_cards)
-        card = self.app.live_cards['k1']
-        self.assertEqual({card.itemcget(piece, 'outline') != '' for piece, _ in card.lanes}, {True, False})
-
     def test_each_app_has_its_own_name_and_colour(self):
         self.start()
         self.wait(lambda: self.app.live_cards)
@@ -673,14 +668,155 @@ class Exchange(Case):
         now = time.time()
         card.delete('draw')
         card.lanes = []
-        card.timeline(0, 20, 900, [dict(app=app, computer='Desk Mac', busy=False, at=now, other=other,
+        card.timeline(0, 20, 900, [dict(app=app, computer=computer, busy=False, at=now, other=other,
                                         spans=[[now - 60, now]])
-                                   for app in ('claude', 'codex', 'antigravity') for other in (False, True)])
-        self.assertEqual([card.itemcget(piece, 'outline' if number % 2 else 'fill')
-                          for number, (piece, _) in enumerate(card.lanes)],
-                         [style.CLAUDE] * 2 + [style.CODEX] * 2 + ['#4a3aa7'] * 2)
-        self.assertIn('Antigravity', [card.itemcget(item, 'text') for item in card.find_all()
-                                      if card.type(item) == 'text'])
+                                   for app in ('claude', 'codex', 'antigravity')
+                                   for computer, other in (('Desk Mac', False), ('Lab PC', True))])
+        # Filled for every computer, in the colour of the app.
+        self.assertEqual([(card.itemcget(piece, 'fill'), card.itemcget(piece, 'outline')) for piece, _ in card.lanes],
+                         [(colour, '') for colour in (style.CLAUDE, style.CODEX, '#4a3aa7')] * 2)
+        said = [card.itemcget(item, 'text') for item in card.find_all() if card.type(item) == 'text']
+        for name in ('Claude Code', 'Codex', 'Antigravity'):
+            self.assertEqual(said.count(name), 1)
+
+
+class Monitor(Case):
+    """One row for each computer, a track in it for each app, whatever the number of chats."""
+
+    def chat(self, app, *hours, computer='This Mac', last=60, busy=False, doing='', other=False):
+        return dict(app=app, computer=computer, busy=busy, doing=doing, at=self.now - last, other=other,
+                    spans=[[self.now + a*3600, self.now + b*3600] for a, b in hours])
+
+    def drawn(self, chats, size='1040x760'):
+        app = self.start(size=size)
+        self.wait(lambda: app.live_cards)
+        app.schedule('live', 60000, app.again_live)
+        card = app.live_cards['k1']
+        self.now = time.time()
+        card.show(dict(card.data, chats=chats(), goal=None, figure=None, latest=None), card.day_end)
+        settle(ROOT, .1)
+        return card
+
+    def said(self, card):
+        """The texts of the timeline from top to bottom, without the header and the hours."""
+        items = [i for i in card.find_withtag('draw') if card.type(i) == 'text' and card.coords(i)[1] > card.ui.px(58)]
+        items.sort(key=lambda i: (card.coords(i)[1], card.coords(i)[0]))
+        return [t for t in (card.itemcget(i, 'text') for i in items) if not re.fullmatch(r'\d\d:\d\d', t)]
+
+    def dots(self, card):
+        return [card.itemcget(i, 'fill') == style.WORKING for i in card.find_withtag('draw') if card.type(i) == 'oval']
+
+    def tracks(self, card):
+        """The height of every track, from top to bottom, and the pieces on each."""
+        lines = sorted(card.coords(i)[1] for i in card.find_withtag('lane'))
+        on = [[] for _ in lines]
+        for piece, text in card.lanes:
+            _, y1, _, y2 = card.coords(piece)
+            on[min(range(len(lines)), key=lambda n: abs(lines[n] - (y1 + y2) / 2))].append(
+                (card.itemcget(piece, 'fill'), text))
+        return lines, on
+
+    def test_the_chats_of_one_computer_are_one_row_with_a_track_for_each_app(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [
+            self.chat('codex', (-3, -2.8), last=1500), self.chat('codex', (-2, -1.8), last=8000),
+            self.chat('codex', (-1.5, -1.0), last=9000),
+            # Overlaps the third one, and one that follows it after a minute.
+            self.chat('codex', (-1.2, -.8), (-.8 + 1/60, -.6), last=9500),
+            self.chat('claude', (-3.5, -3.2), last=9000), self.chat('claude', (-.5, -.4), last=9000)])
+        said = self.said(card)
+        self.assertEqual(said, ['Claude Code', 'Codex', '6 chats', 'This Mac', '25 min ago'])
+        lines, on = self.tracks(card)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1] - lines[0], card.ui.px(10))
+        self.assertEqual([[colour for colour, _ in track] for track in on], [[style.CLAUDE] * 2, [style.CODEX] * 3])
+        # The box at a piece counts the chats of this piece, not those of the day.
+        self.assertEqual(on[1][2][1], f'Codex · 2 chats · {window.clock(self.now - 5400)} – '
+                                      f'{window.clock(self.now - 2160)}')
+        self.assertTrue(on[1][0][1].startswith('Codex · 1 chat · '))
+        self.assertTrue(on[0][0][1].startswith('Claude Code · 1 chat · '))
+        self.assertEqual(self.dots(card), [False])
+
+    def test_two_minutes_between_two_pieces_keep_them_apart(self):
+        self.assertEqual(window.pieces([dict(spans=[[1000, 1100]]), dict(spans=[[1219, 1300]])]), [(1000, 1300, 2)])
+        self.assertEqual(window.pieces([dict(spans=[[1220, 1300]]), dict(spans=[[1000, 1100]])]),
+                         [(1000, 1100, 1), (1220, 1300, 1)])
+        # A chat with two spans in one piece is one chat.
+        self.assertEqual(window.pieces([dict(spans=[[1000, 1100], [1150, 1200]])]), [(1000, 1200, 1)])
+
+    def test_three_computers_are_three_rows_whose_tracks_line_up(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [
+            self.chat('codex', (-1, -.9), computer='Linux lab', last=3000, other=True),
+            self.chat('codex', (-2, -1.9), computer='This Mac', last=10, other=True),
+            self.chat('antigravity', (-3, -2.9), last=7000),
+            self.chat('claude', (-1, -.9), computer='Linux lab', last=9000, other=True)])
+        # This computer first, though it is the oldest. Another one with its name is its own row, the latest.
+        self.assertEqual([t for t in self.said(card) if t in ('This Mac', 'Linux lab')],
+                         ['This Mac', 'This Mac', 'Linux lab'])
+        lines, on = self.tracks(card)
+        self.assertEqual(len(lines), 9)
+        rows = [on[0:3], on[3:6], on[6:9]]
+        self.assertEqual([[[colour for colour, _ in track] for track in row] for row in rows],
+                         [[[], [], ['#4a3aa7']], [[], [style.CODEX], []], [[style.CLAUDE], [style.CODEX], []]])
+        for number in (1, 2):
+            self.assertEqual(lines[number * 3 + 1] - lines[number * 3], lines[1] - lines[0])
+        self.assertEqual(len({(card.coords(i)[0], card.coords(i)[2]) for i in card.find_withtag('lane')}), 1)
+        self.assertEqual(len(self.dots(card)), 3)
+        self.assertNotIn('computer', self.shown(card))
+
+    def test_the_numbers_the_working_dot_and_what_is_being_done(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [
+            self.chat('claude', (-3, -2.9), last=7200, doing='finished its turn'),
+            self.chat('claude', (-1, 0), last=90, busy=True, doing='read notes'),
+            self.chat('codex', (-1, 0), last=20, busy=True, doing='ran tests'),
+            self.chat('codex', (-1, 0), computer='Linux lab', last=20, busy=True, doing='working', other=True),
+            self.chat('codex', (-2, -1.9), computer='Desk PC', last=3700, doing='changed a.py', other=True)])
+        self.assertEqual(self.said(card)[2:], ['3 chats', 'This Mac', 'ran tests', '1 chat', 'Linux lab', 'working',
+                                               '1 chat', 'Desk PC', '1 h ago'])
+        self.assertEqual(self.dots(card), [True, True, False])
+
+    def test_the_age_of_a_row_keeps_running(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [self.chat('codex', (-3, -2.9), last=7200), self.chat('codex', (-1, -.9), last=30)])
+        self.assertIn('30 s ago', self.said(card))
+        card.tick(self.now + 270)
+        self.assertIn('5 min ago', self.said(card))
+
+    def test_another_computer_sends_at_most_twenty_chats(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [self.chat('codex', (-1, -.9), computer=name, last=30, other=other)
+                                   for name, other, number in (('This Mac', False, 21), ('Linux lab', True, 20),
+                                                               ('Desk PC', True, 19)) for _ in range(number)])
+        self.assertEqual([t for t in self.said(card) if 'chats' in t], ['21 chats', '19 chats', '20+ chats'])
+
+    def test_the_usual_names_have_room_and_a_cut_one_tells_all_of_it(self):
+        self.now = time.time()
+        for size in ('760x560', '1040x640'):
+            names = ['This Windows PC', 'This Linux computer', 'Lab workstation 1']
+            card = self.drawn(lambda: [self.chat('claude', (-1, 0), computer=name, last=30, other=bool(n))
+                                       for n, name in enumerate([*names, 'Lab workstation number 2 with Windows and two screens'])],
+                              size=size)
+            said = self.said(card)
+            for name in names:
+                self.assertIn(name, said, size)
+            cut = [text for item, text in card.lanes if card.type(item) == 'text']
+            self.assertEqual(cut, ['Lab workstation number 2 with Windows and two screens'], size)
+
+    def test_long_computer_names_and_long_work_are_cut(self):
+        self.now = time.time()
+        card = self.drawn(lambda: [self.chat('claude', (-1, 0), computer='A-computer-with-a-very-long-name-%d.local' % n,
+                                             busy=True, doing='changed a_file_with_a_really_long_name.py', other=True)
+                                   for n in (1, 2)], size='760x560')
+        self.assertEqual(sum('…' in t for t in self.said(card)), 4)
+        lane = card.coords(card.find_withtag('lane')[0])
+        for item in card.find_withtag('draw'):
+            if card.type(item) == 'text' and card.coords(item)[1] > card.ui.px(70):
+                box = card.bbox(item)
+                self.assertLessEqual(box[2], card.winfo_width())
+                if not re.fullmatch(r'\d\d:\d\d', card.itemcget(item, 'text')):
+                    self.assertTrue(box[2] <= lane[0] or box[0] >= lane[2], card.itemcget(item, 'text'))
 
 
 class Live(Case):
@@ -711,29 +847,28 @@ class Live(Case):
         app = self.start()
         card = app.live_cards['k1']
         app.schedule('live', 60000, app.again_live)
-        card.tick(card.data['chats'][0]['at'] + 30)
+        at = next(c['at'] for c in card.data['chats'] if c['computer'] == 'Windows PC')
+        card.tick(at + 30)
         self.assertIn('30 s ago', self.shown(card))
-        card.tick(card.data['chats'][0]['at'] + 300)
+        card.tick(at + 300)
         self.assertIn('5 min ago', self.shown(card))
 
     def test_content_and_hover(self):
         app = self.start()
         text = self.shown(app.live_cards['k1'])
-        for part in ('Goal: Compare three grid sizes', '2/5 steps', '4 chats · 3 computers', '0 issues',
-                     'changed control.py', 'grid_error.png', 'Linux lab · '):
+        for part in ('Goal: Compare three grid sizes', '2/5 steps', '3 chats', 'changed control.py', '0 issues',
+                     'grid_error.png', 'Linux lab · '):
             self.assertIn(part, text)
         third = self.shown(app.live_cards['k3'])
-        # The legend names only the apps with a chat of today: three in the first card, one in this one.
-        # It explains the outlined pieces where there are some.
-        self.assertEqual([text.count('Other computers'), third.count('Other computers')], [1, 0])
-        self.assertEqual([text.count(name) for name in ('Claude', 'Codex', 'Antigravity')], [3, 2, 2])
-        self.assertEqual([third.count(name) for name in ('Claude', 'Codex', 'Antigravity')], [2, 0, 0])
+        # The legend names the apps with a chat of today: three in the first card, one in this one.
+        self.assertEqual([text.count(name) for name in ('Claude Code', 'Codex', 'Antigravity')], [1, 1, 1])
+        self.assertEqual([third.count(name) for name in ('Claude Code', 'Codex', 'Antigravity')], [1, 0, 0])
         self.assertNotIn('steps', third)
         self.assertRegex(third, r'This Mac · \d+ \w{3} \d\d:\d\d')
         self.assertIn('Off: old-tests', app.off_line['text'])
         card = app.live_cards['k1']
         card.tip(*card.lanes[0])
-        self.assertRegex(card.itemcget(card.find_withtag('tip')[-1], 'text'), r'^\d\d:\d\d – \d\d:\d\d$')
+        self.assertRegex(card.itemcget(card.find_withtag('tip')[-1], 'text'), r'^Claude Code · [12] chats? · \d\d:\d\d – \d\d:\d\d$')
 
     def test_figure_is_read_once(self):
         app = self.start()
@@ -775,7 +910,7 @@ class Live(Case):
         self.assertEqual(self.sent('send_now')[-1]['key'], 'k2')
         app.issue('k3', 'aside')
         self.wait(lambda: app.dialog)
-        self.assertIn('2 chats set aside', self.shown())
+        self.assertIn('2 messages set aside', self.shown())
         app.dialog.close()
         app.issue('k3', 'mode')
         self.assertEqual(app.page, 'folders')
@@ -929,7 +1064,7 @@ class Waiting(Case):
             self.assertEqual(self.demo.do_status(None)['state'], 'done')
             self.card('k1').segments['off'].invoke()
             self.wait(lambda: app.dialog)
-        self.assertIn('2 chats not sent yet', self.shown())
+        self.assertIn('2 messages not sent yet', self.shown())
         self.assertEqual(self.asked(), [('k1', 'halt'), ('k1', 'off')])
         self.assertEqual(app.row('k2')['minutes'], 60)
         self.press('Cancel')
@@ -940,7 +1075,7 @@ class Waiting(Case):
         app.run('Changing the interval of paper-demo', 'interval', key='k2', minutes=60, confirmed=True)
         self.card('k1').segments['off'].invoke()
         self.wait(lambda: app.dialog)
-        self.assertIn('2 chats not sent yet', self.shown())
+        self.assertIn('2 messages not sent yet', self.shown())
         self.assertEqual(self.asked(), [('k1', 'halt'), ('k1', 'off')])
         self.press('Delete')
         self.idle()

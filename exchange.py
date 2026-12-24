@@ -48,6 +48,7 @@ SKEW_SECONDS = 120      # a clock that differs less from the website's is left a
 MAX_ANSWER = 4 * 1024 * 1024
 LAST_TIME = 4102444800  # 2100, far beyond any real time
 APPS = ("claude", "codex", "antigravity")
+MOST_CHATS = 20         # of one computer and day. The website takes no more.
 
 # The rules of the website for the texts of a status (validateField), so that nothing is sent that it refuses.
 WEBSITE = re.compile(
@@ -264,7 +265,7 @@ def own_chats(feed, root, day, start, end, now):
         if spans and chat["app"] in APPS:
             found.append(dict(app=chat["app"], at=min(chat["at"], end), busy=bool(chat["busy"]) and now < end,
                               spans=spans[-60:]))
-    return found[:20]
+    return found[:MOST_CHATS]
 
 
 def own_goal(feed, root, day):
@@ -360,7 +361,7 @@ def checked(status):
                 and count(at, 1)):
             return None
         chats = []
-        for chat in status["chats"][:20]:
+        for chat in status["chats"][:MOST_CHATS]:
             if chat["app"] in (*APPS, "") and count(chat["at"], 1):
                 chats.append(dict(app=chat["app"], at=chat["at"], busy=chat["busy"] is True,
                                   spans=[[a, b] for a, b in chat["spans"][:60]
@@ -429,7 +430,9 @@ def others(root, day=None):
             goal = status["goal"]
             result.append({
                 "from": status["from"], "computer": name, "day": status["day"], "at": at, "goal": goal,
-                "chats": [dict(app=c["app"], computer=name, busy=fresh and c["busy"], doing="", at=at, other=True,
+                "chats": [dict(app=c["app"], computer=name, busy=fresh and c["busy"], doing="",
+                               # A chat at work gives the time of its question, and its last piece runs on.
+                               at=local(max([c["at"], *(end for _, end in c["spans"])])), other=True,
                                spans=[[local(a), local(b)] for a, b in c["spans"]]) for c in status["chats"]],
                 "entries": [dict(e, at=local(e["at"]), computer=name) for e in status["entries"]]})
         return sorted(result, key=lambda s: (s["computer"].casefold(), s["day"]))

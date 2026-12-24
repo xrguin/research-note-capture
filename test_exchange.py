@@ -155,6 +155,19 @@ class CopyTest(Home):
         self.put(self.status(at=self.now - 901))
         self.assertFalse(exchange.others(self.root, self.day)[0]["chats"][0]["busy"])
 
+    def test_the_age_of_a_chat_is_that_of_its_last_work(self):
+        # The website takes a status again after ten minutes, also one in which nothing changed.
+        status = self.status(at=self.now - 30)
+        status["chats"][0].update(at=self.now - 3 * 3600, busy=False, spans=[[self.now - 4 * 3600, self.now - 3 * 3600]])
+        self.put(status)
+        found = exchange.others(self.root, self.day)[0]
+        self.assertEqual((found["at"], found["chats"][0]["at"]), (self.now - 30, self.now - 3 * 3600))
+        # While it works, it gives the time of the question. Its last piece runs on until the status.
+        status["chats"][0].update(at=self.now - 3000, busy=True, spans=[[self.now - 3000, self.now - 30]])
+        self.put(status)
+        chat, = exchange.others(self.root, self.day)[0]["chats"]
+        self.assertEqual((chat["busy"], chat["at"]), (True, self.now - 30))
+
     def test_times_are_those_of_this_computer(self):
         self.put(self.status(at=self.now - 30), skew=7200)
         found = exchange.others(self.root, self.day)[0]

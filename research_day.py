@@ -78,6 +78,10 @@ class Research:
         def count(of, what, number):
             totals.setdefault(of, dict(chats=0, entries=0, figures=0))[what] += number
 
+        def more(statuses):
+            """A computer sends no more than so many chats. It may have had more of them."""
+            return any(len(status["chats"]) >= exchange.MOST_CHATS for status in statuses)
+
         for root, name, mode in self.shown():
             store = store_of(root)
             chats, first = self.chats(root, figures.midnight(oldest)), self.recorded_since(root, today)
@@ -96,6 +100,8 @@ class Research:
             for status in remote:
                 count(status["day"], "chats", len(status["chats"]))
                 count(status["day"], "entries", len(status["entries"]))
+                if more([status]):
+                    totals[status["day"]]["more"] = True
             remote = [status for status in remote if status["day"] == day]
             of_day = sorted([note for note in notes if note["day"] == day] +
                             [dict(entry, text=entry["text"] or entry["next"] or entry["decision"])
@@ -112,7 +118,7 @@ class Research:
                 computers.add(live_feed.this_computer())
             number = len(chats.get(day, ())) + sum(len(status["chats"]) for status in remote)
             projects.append(dict(
-                key=key_of(str(root)), name=name, mode=mode, 
+                key=key_of(str(root)), name=name, mode=mode, more=more(remote),
                 chats=number or (None if day < first else 0),         # None: not recorded yet
                 computers=sorted(computers),
                 entries=[{k: note[k] for k in ("at", "computer", "app", "text")} for note in of_day],

@@ -22,13 +22,14 @@ from window_style import ACCENT, ANTIGRAVITY, BAD, CLAUDE, CODEX, EDGE, GOOD, GR
 PAGES = {'live': 'Live Monitor', 'research': 'Research', 'folders': 'Manage Folders'}
 MODES = {'off': 'Off', 'summary': 'Summary', 'chat': 'Chat'}
 APPS = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}
-# The name and the colour of a chat in the Live Monitor.
-CHAT_APPS = {'claude': ('Claude', CLAUDE), 'codex': ('Codex', CODEX), 'antigravity': ('Antigravity', ANTIGRAVITY)}
+# The colour of an app in the Live Monitor, and the order of the tracks.
+CHAT_APPS = {'claude': CLAUDE, 'codex': CODEX, 'antigravity': ANTIGRAVITY}
 INTERVALS = (5, 15, 30, 60, 180, 360, 720, 1440)
 ISSUE_BUTTONS = {'send_now': 'Send now', 'aside': 'Review…', 'connect': 'Connect…', 'mode': 'Manage'}
 LIVE_MS, LIST_MS, STATUS_MS = 2000, 20000, 400
 HERO = 108
 FIGURE = (124, 84)      # the newest figure on the Live Monitor
+MOST_CHATS = 20         # another computer sends no more of one day (exchange.py)
 
 
 def every(minutes):
@@ -59,6 +60,37 @@ def when(at):
     if then[:3] == time.localtime()[:3]:
         return clock(at)
     return f'{then.tm_mday} {time.strftime("%b", then)} {clock(at)}'
+
+
+def many(n):
+    return f'{n} chat{"" if n == 1 else "s"}'
+
+
+def computers(chats):
+    """[((other, computer), {app: chats})]: this computer first, then the others by their last activity."""
+    found = {}
+    for chat in chats:
+        app = chat.get('app') if chat.get('app') in CHAT_APPS else 'claude'
+        computer = bool(chat.get('other')), chat.get('computer') or ''
+        found.setdefault(computer, {}).setdefault(app, []).append(chat)
+
+    def place(item):
+        (other, name), apps = item
+        last = max(chat.get('at') or 0 for same in apps.values() for chat in same)
+        return other, -last if other else 0, name
+    return sorted(found.items(), key=place)
+
+
+def pieces(chats):
+    """[(begin, end, number of chats)] on one lane. Less than two minutes between two spans is one piece."""
+    out = []
+    for begin, end, chat in sorted((*span, number) for number, chat in enumerate(chats) for span in chat.get('spans') or ()):
+        if out and begin - out[-1][1] < 120:
+            out[-1][1] = max(out[-1][1], end)
+            out[-1][2].add(chat)
+        else:
+            out.append([begin, end, {chat}])
+    return [(begin, end, len(inside)) for begin, end, inside in out]
 
 
 def picture_key(figure):
@@ -157,7 +189,7 @@ class FolderCard(style.Card):
         if pending == 'recording':
             return 'Still recording. Choose Off.', True
         if aside:
-            return f'{aside} chat{"" if aside == 1 else "s"} set aside', True
+            return f'{aside} message{"" if aside == 1 else "s"} set aside', True
         if mode != 'off' and not row.get('connected'):
             return 'Not connected', False
         if mode != 'off':
@@ -168,7 +200,7 @@ class FolderCard(style.Card):
             if silent:
                 return 'Open and trust the folder in Antigravity', True
         waiting = row.get('waiting', 0)
-        return f'{waiting} chat{"" if waiting == 1 else "s"} waiting' if waiting else '', False
+        return f'{waiting} message{"" if waiting == 1 else "s"} waiting' if waiting else '', False
 
     def paint(self, width):
         row, task, ui = self.row, self.shown[1], self.ui
@@ -335,60 +367,69 @@ class LiveCard(style.Card):
         return y + s(18)
 
     def timeline(self, y, left, right, chats):
-        """One row per chat: state, app and computer, today's pieces, and what it did last."""
+        """One row per computer: state and name, a track per app, the number of its chats and what goes on."""
         ui = self.ui
         s = ui.px
         if not chats:
             self.text(left, y, 'No chats today', 13, fill=GRAY)
             return y + s(14)
-        computers = len({c.get('computer') for c in chats})
+        rows = computers(chats)
+        used = [app for app in CHAT_APPS if any(app in apps for _, apps in rows)]
         x = left
-        for app, color in [CHAT_APPS[a] for a in CHAT_APPS if any(c.get('app') == a for c in chats)]:
-            style.rounded(self, x, y - s(5), x + s(10), y + s(5), s(2), color)
-            self.text(x + s(16), y, app, 12, fill=GRAY)
-            x += s(30) + ui.face(12).measure(app)
-        if any(c.get('other') for c in chats):
-            self.create_rectangle(x + s(1), y - s(4), x + s(10), y + s(5), outline=GRAY, fill=PAPER, width=s(1.5), tags='draw')
-            self.text(x + s(16), y, 'Other computers', 12, fill=GRAY)
-        self.text(right, y, f'{len(chats)} chat{"" if len(chats) == 1 else "s"} · {computers} '
-                  f'computer{"" if computers == 1 else "s"}', 12, fill=GRAY, anchor='e')
-        y += s(14)
+        for app in used:
+            style.rounded(self, x, y - s(5), x + s(10), y + s(5), s(2), CHAT_APPS[app])
+            self.text(x + s(16), y, APPS[app], 12, fill=GRAY)
+            x += s(30) + ui.face(12).measure(APPS[app])
+        y += s(16)
         now = time.time()
         starts = [a for c in chats for a, _ in c.get('spans') or ()]
         first = time.localtime(min(starts, default=now))
         start = time.mktime((first.tm_year, first.tm_mon, first.tm_mday, first.tm_hour, 0, 0, 0, 0, -1))
         end = self.day_end
         start = min(start, end - 4*3600)
-        names, texts = s(172), min(s(190), (right - left) * 3 // 10)
-        x1, x2 = left + names, right - texts - s(12)
+        # The names of the computers get the room they need, up to a quarter of the card.
+        longest = max(ui.face(13, True).measure(computer) for (_, computer), _ in rows)
+        names = max(s(130), min(s(230), (right - left) // 4, longest + s(24)))
+        texts = max(s(150), min(s(230), (right - left) // 5))
+        x1, x2 = left + names, right - texts
+        room = right - x2 - s(12)
 
         def place(at):
             return x1 + (x2 - x1) * max(0, min(1, (at - start) / (end - start)))
-        for chat in chats:
-            middle = y + s(20)
-            app = chat.get('app', '')
-            busy = chat.get('busy')
+        # Every row has the same tracks, and is as high as the two lines at its right need.
+        height = max(s(40), s(10) * len(used) + s(14))
+        for (other, computer), apps in rows:
+            middle = y + height / 2
+            here = [chat for same in apps.values() for chat in same]
+            busy = max((c for c in here if c.get('busy')), key=lambda c: c.get('at') or 0, default=None)
             self.create_oval(left, middle - s(4), left + s(8), middle + s(4), width=s(1.5), tags='draw',
                              fill=WORKING if busy else PAPER, outline=WORKING if busy else '#aab2c6')
-            label, color = CHAT_APPS.get(app, CHAT_APPS['claude'])
-            other = chat.get('other')     # a chat of another computer: outlined pieces, never filled ones
-            self.text(left + s(15), middle, label, 13, True)
-            after = left + s(19) + ui.face(13, True).measure(label)
-            self.text(after, middle, style.short('· ' + chat.get('computer', ''), ui.face(13), x1 - after - s(10)))
-            self.create_line(x1, middle, x2, middle, fill='#e6e9f1', tags='draw')
-            for begin, finish in chat.get('spans') or ():
-                a = place(begin)
-                b = min(x2, max(a + s(3), place(finish)))
-                piece = self.create_rectangle(a, middle - s(7), b, middle + s(7), tags=('draw', 'piece'),
-                                              outline=color if other else '', fill=PAPER if other else color,
-                                              width=s(1.5) if other else 0)
-                self.lanes.append((piece, f'{clock(begin)} – {clock(finish)}'))
-            doing = chat.get('doing') or ('working' if busy else 'idle')
-            self.text(x2 + s(12), middle - s(8), style.short(doing, ui.face(13), texts), 13)
-            if chat.get('at'):
-                item = self.text(x2 + s(12), middle + s(9), age(chat['at'], now), 12, fill=GRAY)
-                self.ages.append((item, chat['at'], '{}'))
-            y += s(42)
+            name = style.short(computer, ui.face(13, True), names - s(22), True)
+            cut = name != computer
+            title = self.text(left + s(15), middle, name, 13, True, tags=('draw', 'piece') if cut else 'draw')
+            if cut:
+                self.lanes.append((title, computer))
+            for number, app in enumerate(used):
+                track = middle + s(10) * (number - (len(used) - 1) / 2)
+                self.create_line(x1, track, x2, track, fill='#eef1f6', tags=('draw', 'lane'))
+                same = apps.get(app, ())
+                for begin, finish, number_of in pieces(same):
+                    a = place(begin)
+                    b = min(x2, max(a + s(3), place(finish)))
+                    piece = self.create_rectangle(a, track - s(3.5), b, track + s(3.5), tags=('draw', 'piece'),
+                                                  outline='', fill=CHAT_APPS[app])
+                    self.lanes.append((piece, f'{APPS[app]} · {many(number_of)} · {clock(begin)} – {clock(finish)}'))
+            self.text(x2 + s(12), middle - s(8), f'{MOST_CHATS}+ chats' if other and len(here) >= MOST_CHATS else many(len(here)), 13)
+            at = max(c.get('at') or 0 for c in here)
+            if busy:
+                doing = busy.get('doing')
+                said = 'working' if doing in (None, '', 'finished its turn', 'idle') else doing
+            else:
+                said = age(at, now) if at else ''
+            item = self.text(x2 + s(12), middle + s(9), style.short(said, ui.face(12), room), 12, fill=GRAY)
+            if at and not busy:
+                self.ages.append((item, at, '{}'))
+            y += height
         hours = round((end - start) / 3600)
         stride = next((n for n in (1, 2, 3, 4, 6, 8, 12, 24) if (x2 - x1) * n / max(1, hours) >= s(52)), 24)
         for hour in range(0, hours + 1, stride):
@@ -993,7 +1034,7 @@ class App:
             entries.append(('Send now', lambda: self.send_now(key)))
         entries.append(('Recording apps…', lambda: dialogs.apps(self, row)))
         if row.get('aside'):
-            entries.append(('Review chats…', lambda: dialogs.aside(self, row)))
+            entries.append(('Review messages…', lambda: dialogs.aside(self, row)))
         entries.append(('Update helper…', lambda: dialogs.confirm(self, row, 'update')))
         entries.append(None)
         if not row.get('registered') and not row.get('clients'):

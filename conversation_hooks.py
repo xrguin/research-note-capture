@@ -629,8 +629,10 @@ def record(db, client, chat, event, epoch, registration, stamp=None):
     db.executemany("UPDATE turns SET answered='' WHERE seq=?", [(seq,) for seq, *_ in waiting])
     # A private message keeps its exchange local, also one from before a pause.
     private = any(row[2] is None for row in waiting)
-    waiting = [row for row in waiting if row[3] == epoch]
+    before, waiting = waiting, [row for row in waiting if row[3] == epoch]
     if not waiting:
+        # A private message from before a pause ends here too. Without a time it would look like a program's.
+        db.executemany("UPDATE turns SET answered=asked WHERE seq=? AND question IS NULL", [row[:1] for row in before])
         return
     covered = [] if private or not stamp else [
         row for row in waiting if configured(db, "auto-start/"+str(row[0])) == fingerprint(stamp, client, chat, *row[1:3])]

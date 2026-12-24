@@ -309,6 +309,8 @@ class Demo:
                 continue
             chats = [dict(app='claude', computer='This Mac', busy=True, doing='changed control.py', at=now - 12,
                           spans=spans((-6.2, -5.3), (-4.1, -2.7), (-.9, 0))),
+                     dict(app='claude', computer='This Mac', busy=False, doing='finished its turn', at=now - 2400,
+                          spans=spans((-2.3, -1.6), (-1.1, -.66))),
                      dict(app='antigravity', computer='This Mac', busy=False, doing='finished its turn', at=now - 480,
                           spans=spans((-5, -4.6), (-1.4, -.13))),
                      dict(app='claude', computer='Linux lab', busy=True, doing='', at=now - 180, other=True,

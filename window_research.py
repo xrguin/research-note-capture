@@ -29,6 +29,8 @@ def count(number, word):
 def chats_of(data):
     """None stands for a day before the app recorded the folder."""
     number = data.get('chats', 0)
+    if number and data.get('more'):
+        return f'{number}+ chats'
     return 'Not recorded' if number is None else count(number, 'chat') if number else 'No chats'
 
 

@@ -140,6 +140,8 @@ class Page(Research):
         self.research(edit=lambda d: d.research_days.pop(d.today))
         first = list(self.page.buttons.values())[0]
         self.assertEqual((first.head, first.under, first.work), ('Today', 'No chats', False))
+        self.assertEqual([window_research.chats_of(dict(chats=number, more=more)) for number, more in ((1, False), (21, False), (21, True))],
+                         ['1 chat', '21 chats', '21+ chats'])
         self.assertIn('Nothing on this day', self.shown(self.card()))
 
     def test_an_error_is_shown_and_can_be_tried_again(self):

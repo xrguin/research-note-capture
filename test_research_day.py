@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conversation_hooks as hooks
 import dashboard
 import desktop_support as desktop
+import exchange
 import figure_days
 import figures
 import install_capture as installer
@@ -104,6 +105,25 @@ class Research(unittest.TestCase):
         self.assertEqual([d["chats"] for d in data["days"]], [2, 1])
         earlier = self.data(data["days"][1]["day"])["projects"][0]
         self.assertEqual((earlier["chats"], earlier["entries"], earlier["figures"], earlier["next"]), (1, [], [], None))
+
+    def test_a_request_of_codex_itself_is_no_chat_of_the_day(self):
+        self.turn("one")
+        with hooks.store(self.root) as db, db:
+            for chat in ("one", "two"):
+                db.execute("INSERT INTO turns(client,chat,asked,question,answered) VALUES ('codex',?,?,NULL,'')",
+                           (chat, datetime.now(timezone.utc).isoformat()))
+        data = self.data()
+        self.assertEqual((data["projects"][0]["chats"], data["days"][0]["chats"]), (1, 1))
+
+    def test_a_computer_that_sends_the_most_chats_may_have_had_more(self):
+        at = int(time.time()) - 60
+        for number, more in ((19, False), (20, True)):
+            chats = [{"app": "codex", "busy": False, "at": at, "spans": [[at, at]]}] * number
+            exchange.write_json(exchange.file_of(self.root), {"statuses": {"0": {
+                "from": "a" * 16, "computer": "Linux lab", "day": self.today, "at": at, "goal": None, "chats": chats, "entries": []}}})
+            data = self.data()
+            self.assertEqual((data["projects"][0]["chats"], data["projects"][0]["more"], data["days"][0].get("more", False)),
+                             (number, more, more))
 
     def test_a_day_before_the_recording_is_not_a_day_without_chats(self):
         def days():

@@ -116,8 +116,12 @@ def index_query(db):
 def turns_query(since):
     def query(db):
         controls = dict(db.execute("SELECT key,value FROM controls"))
-        rows = db.execute("SELECT seq,client,chat,asked,answered FROM turns WHERE asked>=? OR answered>=? "
-                          "ORDER BY seq", (since, since)).fetchall()
+        # No text and closed at once: a request that a program made by itself. Alone it is no chat. Where a person
+        # wrote too, it is work of that chat, for example when a background task has reported to Claude.
+        rows = db.execute("SELECT seq,client,chat,asked,answered FROM turns WHERE (asked>=? OR answered>=?) "
+                          "AND chat IN (SELECT chat FROM turns WHERE NOT "
+                          "(question IS NULL AND answered IS NOT NULL AND answered='')) ORDER BY seq",
+                          (since, since)).fetchall()
         silent = [client for client in hooks.CONFIG if client in controls and not db.execute(
             "SELECT 1 FROM turns WHERE client=? AND seq>? AND (question IS NOT NULL OR client='antigravity') AND answered>'' LIMIT 1",
             (client, int(controls.get("setup-start/" + client) or 0))).fetchone()]
@@ -418,7 +422,7 @@ class Feed:
             stamps = relay.consent_stamps(Controls(values))     # chats of an earlier period can still wait
             count = self.sources.read(root / hooks.DB, "aside/" + "/".join(stamps), aside_query(stamps)) if stamps else 0
             if count:
-                problem(f'{count} chat{"" if count == 1 else "s"} set aside', "aside")
+                problem(f'{count} message{"" if count == 1 else "s"} set aside', "aside")
             if "antigravity" in controls and values.get(relay.REFUSED + "antigravity"):
                 problem("Chats of Antigravity wait for the website")
         if mode != "off" and silent:
