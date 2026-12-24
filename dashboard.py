@@ -569,6 +569,14 @@ def forget_cache(folder):
     except OSError:
         pass
 
+def replaced():
+    """Whether Setup runs. It opens a window of its own, so the old one closes without a word."""
+    from lifecycle_install import setup_running
+    try:
+        return setup_running()
+    except (OSError,ValueError):
+        return False
+
 class Service:
     """The pipe to the window: one reader, one worker for slow requests, one for live."""
 
@@ -652,6 +660,7 @@ class Service:
                 (exchange.every_minute,(self.done,lambda:not self.session.busy() and not self.session.removed))):
             threading.Thread(target=target,args=arguments,daemon=True).start()
         self.watch()
+        closing=replaced()      # an action can run longer than Setup
         self.session.hang_up()
         if self.closed_by_window:
             try:
@@ -661,6 +670,8 @@ class Service:
         with self.session.serial:
             self.session.closing=True   # no action starts from here on
             self.session.finish()
+            if closing or replaced():
+                self.send({"event":"close"})
             with self.writing:
                 try:
                     self.child.stdin.close()    # the window sees the end of its pipe

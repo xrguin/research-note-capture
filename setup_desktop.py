@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import importlib
 import json
 import os
@@ -261,30 +262,88 @@ def ensure_file(path, data, mode=0o600):
     write_exclusive(path, data, mode)
 
 
+def picture(name):
+    """An icon file. It lies beside this program, in the checkout as well as in the installed app."""
+    return Path(__file__).resolve().with_name(name)
+
+
+def mac_files(root, python, *, icon=True):
+    """What the Mac app consists of, in the order of writing. The first releases had no icon."""
+    info = {
+        "CFBundleIdentifier": "org.projectmonitor.desktop",
+        "CFBundleName": TITLE,
+        "CFBundleDisplayName": TITLE,
+        "CFBundlePackageType": "APPL",
+        "CFBundleExecutable": "launcher",
+        "CFBundleVersion": "1",
+        "LSUIElement": True,
+    }
+    files = {}
+    if icon:
+        info["CFBundleIconFile"] = "icon"
+        files["Contents/Resources/icon.icns"] = (picture("icon.icns").read_bytes(), 0o600)
+    files["Contents/Info.plist"] = (plistlib.dumps(info), 0o600)
+    files["Contents/MacOS/launcher"] = (
+        ("#!/bin/sh\ncd " + shlex.quote(str(root)) + " || exit 1\nexec " +
+         shlex.join(dashboard_command(root, python)) + "\n").encode(), 0o700)
+    return files
+
+
+def same_app(app, files):
+    directories = (app, app / "Contents", *{(app / name).parent for name in files})
+    return (all(existing_path(d) and ordinary_path(d, directory=True) for d in directories)
+            and all(existing_path(app / name) and ordinary_path(app / name)
+                    and (app / name).read_bytes() == content
+                    and ((app / name).stat().st_mode & stat.S_IXUSR if mode & stat.S_IXUSR else True)
+                    for name, (content, mode) in files.items()))
+
+
+# Beside the icon, the folder holds the new Info.plist for a moment. An interrupted change can leave both.
+MAC_NAMES = {"Contents": {"Info.plist", "MacOS", "Resources"}, "Contents/MacOS": {"launcher"},
+             "Contents/Resources": {"icon.icns", "Info.plist"}}
+
+
+def cut_off(resources, files):
+    """Whether an app without an icon has at most the beginnings of our own files there. All else belongs to the person."""
+    ours = {Path(name).name: content for name, (content, _) in files.items()}
+    return not existing_path(resources) or ordinary_path(resources, directory=True) and all(
+        path.name in ours and ordinary_path(path) and ours[path.name].startswith(path.read_bytes())
+        for path in resources.iterdir())
+
+
+def add_mac_icon(app, files):
+    """The app of an earlier release gets its icon. It stays that valid app until the last step."""
+    resources = app / "Contents/Resources"
+    if not existing_path(resources):
+        resources.mkdir(mode=0o700)
+    for name in ("Contents/Resources/icon.icns", "Contents/Info.plist"):
+        pending = resources / Path(name).name
+        pending.unlink(missing_ok=True)     # what an interrupted change left
+        write_exclusive(pending, *files[name])
+    os.replace(resources / "Info.plist", app / "Contents/Info.plist")
+    os.utime(app)       # Finder and the Dock look at the icon again when the date of the app changes.
+
+
+def remove_mac_app(app):
+    """Only what Setup puts into it. Anything else stops the removal."""
+    for folder, names in reversed(MAC_NAMES.items()):
+        if existing_path(app / folder):
+            for name in names - {"MacOS", "Resources"}:
+                (app / folder / name).unlink(missing_ok=True)
+            (app / folder).rmdir()
+    app.rmdir()
+
+
 def mac_launcher(root, python, desktop, *, verify_only=False):
     app = desktop / (TITLE + ".app")
-    files = {
-        "Contents/Info.plist": (plistlib.dumps({
-            "CFBundleIdentifier": "org.projectmonitor.desktop",
-            "CFBundleName": TITLE,
-            "CFBundleDisplayName": TITLE,
-            "CFBundlePackageType": "APPL",
-            "CFBundleExecutable": "launcher",
-            "CFBundleVersion": "1",
-            "LSUIElement": True,
-        }), 0o600),
-        "Contents/MacOS/launcher": (
-            ("#!/bin/sh\ncd " + shlex.quote(str(root)) + " || exit 1\nexec " +
-             shlex.join(dashboard_command(root, python)) + "\n").encode(), 0o700),
-    }
+    files = mac_files(root, python)
     if existing_path(app):
-        directories = (app, app / "Contents", app / "Contents/MacOS")
-        if (not all(existing_path(d) and ordinary_path(d, directory=True) for d in directories)
-                or not all(existing_path(app / name) and ordinary_path(app / name)
-                           and (app / name).read_bytes() == content
-                           and ((app / name).stat().st_mode & stat.S_IXUSR if mode & stat.S_IXUSR else True)
-                           for name, (content, mode) in files.items())):
-            raise SetupError(f"Existing application conflicts: {app}. Keep it or move it manually.")
+        if not same_app(app, files):
+            if not (same_app(app, mac_files(root, python, icon=False)) and cut_off(app / "Contents/Resources", files)):
+                raise SetupError(f"Existing application conflicts: {app}. Keep it or move it manually.")
+            if not verify_only:
+                with suppress(OSError):     # the app also works without an icon
+                    add_mac_icon(app, files)
         return app
     if verify_only:
         raise SetupError("The Mac shortcut disappeared during verification.")
@@ -292,7 +351,7 @@ def mac_launcher(root, python, desktop, *, verify_only=False):
     created_dirs = [app]
     created_files = []
     try:
-        for relative in ("Contents", "Contents/MacOS"):
+        for relative in ("Contents", "Contents/Resources", "Contents/MacOS"):
             directory = app / relative
             directory.mkdir(mode=0o700)
             created_dirs.append(directory)
@@ -333,22 +392,36 @@ def check_ubuntu_paths():
         raise SetupError("The Ubuntu applications path is redirected.")
 
 
+def pending_entry(path):
+    """Where the new Ubuntu entry is for a moment. An interrupted change can leave it."""
+    return path.with_name("." + path.name + "-new")
+
+
 def ubuntu_launcher(root, python, applications, *, verify_only=False):
     if applications.resolve() != applications:
         raise SetupError("The Ubuntu applications path is redirected.")
     path = applications / "org.projectmonitor.desktop"
-    content = (
+    earlier = (
         "[Desktop Entry]\nType=Application\nName=Project Monitor\n"
         "Comment=Open the local Project Monitor dashboard\n"
         "Exec=" + desktop_exec(dashboard_command(root, python)) + "\n"
         "Path=" + desktop_value(str(root)) + "\n"
         "Terminal=false\nCategories=Utility;\n"
-    ).encode()
+    ).encode()      # the first releases had no icon
+    # The window has the same class name, so the dock shows it under this entry.
+    content = earlier + ("Icon=" + desktop_value(str(root / "icon.png")) + "\nStartupWMClass=project-monitor\n").encode()
     if verify_only:
-        if not ordinary_path(path) or path.read_bytes()!=content:
+        if not ordinary_path(path) or path.read_bytes() not in (content, earlier):
             raise SetupError("The Ubuntu launcher changed during verification.")
         return path
     applications.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if existing_path(path) and ordinary_path(path) and path.read_bytes() == earlier:
+        with suppress(OSError):     # it also works without an icon
+            pending = pending_entry(path)
+            pending.unlink(missing_ok=True)
+            write_exclusive(pending, content)
+            os.replace(pending, path)
+        return path
     ensure_file(path, content)
     return path
 
@@ -375,21 +448,31 @@ def windows_launcher(root, python, desktop, *, verify_only=False):
                 os.path.normcase(actual[2]) == os.path.normcase(expected[2]) and
                 actual[3] == expected[3])
 
+    def place(move):
+        with tempfile.TemporaryDirectory(prefix=".project-monitor-", dir=desktop) as temporary:
+            pending = Path(temporary) / path.name
+            if existing_path(path):
+                shutil.copyfile(path, pending)      # keeps, for example, a key that the person gave to it
+            shortcut = shell.CreateShortcut(str(pending))
+            shortcut.TargetPath, shortcut.Arguments, shortcut.WorkingDirectory, shortcut.Description = expected
+            shortcut.IconLocation = str(root / "icon.ico") + ",0"
+            shortcut.Save()
+            if not same(properties(shell.CreateShortcut(str(pending)))):
+                raise SetupError("Windows did not preserve the requested shortcut properties.")
+            move(pending, path)
+
     if existing_path(path):
-        if not ordinary_path(path) or not same(properties(shell.CreateShortcut(str(path)))):
+        existing = ordinary_path(path) and shell.CreateShortcut(str(path))
+        if not existing or not same(properties(existing)):
             raise SetupError(f"Existing shortcut conflicts: {path}. Keep it or move it manually.")
+        # The first releases set no icon. One that the person chose stays.
+        if not verify_only and existing.IconLocation in ("", ",0"):
+            with suppress(Exception):   # it also works without an icon. A COM error is no OSError.
+                place(os.replace)
         return path
     if verify_only:
         raise SetupError("The Windows shortcut disappeared during verification.")
-    with tempfile.TemporaryDirectory(prefix=".project-monitor-", dir=desktop) as temporary:
-        pending = Path(temporary) / path.name
-        shortcut = shell.CreateShortcut(str(pending))
-        shortcut.TargetPath, shortcut.Arguments, shortcut.WorkingDirectory, shortcut.Description = expected
-        shortcut.Save()
-        if not same(properties(shell.CreateShortcut(str(pending)))):
-            raise SetupError("Windows did not preserve the requested shortcut properties.")
-        # Windows rename fails if the destination already exists.
-        os.rename(pending, path)
+    place(os.rename)        # Windows rename fails if the destination already exists.
     return path
 
 

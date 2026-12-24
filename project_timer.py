@@ -1,11 +1,14 @@
 """One per-login timer for a paired route and folders explicitly joined in Setup."""
 import argparse
+from contextlib import suppress
+import ctypes
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -14,6 +17,34 @@ import relay_sender as relay
 from relay_sender import require
 
 PLATFORM = sys.platform
+FETCH_SECONDS = 60
+FETCH = ("-type", "f", "-flags", "+dataless", "-exec", "/bin/cat", "{}", "+")
+
+
+def fetch_from_icloud():
+    """The Desktop can be in iCloud, and on a full disk macOS moves files of a project there. It refuses them to a
+    background job: "Resource deadlock avoided". Bring back what a check reads, before it locks anything, because a
+    hook waits only three seconds. All else stays there, such as the packs of Git, which can be large. A folder
+    whose files do not come in time is not sent. The others are."""
+    if PLATFORM != "darwin":
+        return
+    with suppress(Exception):
+        from conversation_hooks import CONFIG
+        names = (sender.STATE.parent, *CONFIG.values(), "research/goal.json", ".research-goal.json", ".research/health")
+        with sender.registry_copy() as db:
+            roots = [root for root, in db.execute("SELECT root FROM projects")]
+        macos = ctypes.CDLL(None)
+        before = macos.getiopolicy_np(3, 0)     # 3: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, 0: this process
+        macos.setiopolicy_np(3, 0, 2)           # on, also for the programs that start now
+        try:
+            running = [subprocess.Popen(["/usr/bin/find", *(os.path.join(root, name) for name in names), *FETCH],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       for root in roots]
+        finally:
+            macos.setiopolicy_np(3, 0, before)
+        end = time.monotonic() + FETCH_SECONDS
+        for child in running:
+            child.wait(max(0, end - time.monotonic()))
 
 
 def units(name, script, args):
@@ -295,6 +326,7 @@ def main():
             stage(units("project-monitor-send", HERE / "project_timer.py", scope))
             print("Verified registration. Timer files ready. No systemctl command run.")
         else:
+            fetch_from_icloud()
             try:
                 tick(scope, basic_only=args.tick_basic, require_desktop=PLATFORM in ("darwin", "win32"))
             finally:

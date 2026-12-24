@@ -62,7 +62,7 @@ After the window of **Project Monitor 24** reports ready, Setup removes verified
 
 Closing the window ends it at once. A change that is running is finished first. Recording and scheduled delivery run independently.
 
-- macOS requires Python 3.11 or newer with Tk, Git and time zone data. A current Python from python.org is recommended for the window. Delivery also requires the macOS keyring backend and launchctl.
+- macOS requires Python 3.11 or newer with Tk, Git and time zone data. A current Python from python.org is recommended for the window. Delivery also requires the macOS keyring backend and launchctl. If iCloud keeps the Desktop and the disk is full, macOS moves files of a project away. The sender fetches what it needs. To keep the folder on this Mac, choose **Keep Downloaded** in its Finder menu.
 - Windows requires native Python 3.13 or newer with Tk, pythonw.exe, Git, pywin32 and tzdata. Delivery also requires the Windows keyring backend.
 - Ubuntu requires the standard configuration directory, a working systemd user session, and Python 3.11 or newer with Tk, Git and time zone data. Approved system packages may include `git`, `python3-tk`, `python3-gi` and `gir1.2-secret-1`. Delivery needs an active systemd user-session timer service and an unlocked login Secret Service keyring. The system Python commonly provides access to the system desktop bindings.
 

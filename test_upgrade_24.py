@@ -1,9 +1,11 @@
 """Every earlier release upgrades to version 24. Fictional logins; the releases come from Git history."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,8 @@ def release_files(revision):
                          capture_output=True, check=True, timeout=60).stdout
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         names = set(archive.namelist())
-        return {name: archive.read(name) for name in install.V23_FILES if name in names}
+        listed = dict.fromkeys(install.V23_FILES + install.FILES_24)
+        return {name: archive.read(name) for name in listed if name in names}
 
 
 class UpgradeTo24(unittest.TestCase):
@@ -59,7 +62,11 @@ class UpgradeTo24(unittest.TestCase):
         receipt = dict(instance="0"*32, python=str(self.python),
                        files={name: install.digest(runtime/name) for name in files})
         setup.write_exclusive(runtime/install.RECEIPT, json.dumps(receipt, sort_keys=True).encode())
-        setup.install_launcher(runtime, self.python, self.system, home)
+        spec = importlib.util.spec_from_file_location("earlier_setup", runtime/"setup_desktop.py")
+        earlier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(earlier)
+        with patch.object(earlier, "windows_desktop", return_value=desk, create=True):
+            earlier.install_launcher(runtime, self.python, self.system, home)      # its own shortcut, without an icon
         with gui.index(create=True) as db:
             db.execute("INSERT INTO selected VALUES ('/fictional/folder','Fictional','[1, 2]')")
         return home, runtime, receipt
@@ -70,8 +77,21 @@ class UpgradeTo24(unittest.TestCase):
                 if path.is_file() and not path.is_relative_to(install.location())
                 and "rollback-" not in str(path)}
 
-    def test_every_release_that_23_accepts_and_23_upgrade(self):
-        self.assertIn("de3dc1b", RELEASES)
+    def has_icon(self):
+        """Whether the shortcut names an icon file that is there."""
+        app = install.launcher_path(self.system)
+        if self.system == "mac":
+            name = plistlib.loads((app/"Contents/Info.plist").read_bytes()).get("CFBundleIconFile")
+            return bool(name) and (app/"Contents/Resources"/(name+".icns")).is_file()
+        if self.system == "windows":
+            import win32com.client
+            name = win32com.client.Dispatch("WScript.Shell").CreateShortcut(str(app)).IconLocation.rsplit(",", 1)[0]
+        else:
+            name = next((line[5:] for line in app.read_text().splitlines() if line.startswith("Icon=")), "")
+        return bool(name) and Path(name).is_file()
+
+    def test_every_release_that_24_accepts(self):
+        self.assertLessEqual({"de3dc1b", "d310a45"}, set(RELEASES))
         for revision in RELEASES:
             with self.subTest(revision=revision):
                 home, runtime, _ = self.login(revision)
@@ -81,6 +101,11 @@ class UpgradeTo24(unittest.TestCase):
                 self.assertEqual(set(install.manifest(runtime)["files"]), set(install.FILES))
                 self.assertIsNotNone(install.verify(runtime))
                 self.assertEqual(self.outside_runtime(home), before)
+                self.assertEqual(install.inspect_install(HERE, self.python)[0], "Already current")
+                self.assertFalse(self.has_icon())
+                setup.install_launcher(runtime, self.python, self.system, home)
+                self.assertTrue(self.has_icon())
+                self.assertIsNotNone(install.verify(runtime))
                 self.assertEqual(install.inspect_install(HERE, self.python)[0], "Already current")
 
     def test_uninstall_and_cleanup_know_the_copy_of_23(self):
@@ -99,6 +124,23 @@ class UpgradeTo24(unittest.TestCase):
         finally:
             os.chdir(cwd)
         self.assertFalse(runtime.exists() or install.launcher_path(self.system).exists())
+
+    @unittest.skipIf(os.name == "nt", "the entry of Ubuntu")
+    def test_uninstall_on_ubuntu_takes_what_a_cut_off_change_left(self):
+        with patch.object(setup, "native_platform", return_value="ubuntu"):
+            self.system = "ubuntu"
+            home, runtime, _ = self.login("d310a45")
+            install.install(HERE, self.python)
+            with patch.object(setup.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                setup.install_launcher(runtime, self.python, "ubuntu", home)
+            entry = install.launcher_path("ubuntu")
+            self.assertEqual(len(list(entry.parent.iterdir())), 2)
+            cwd = Path.cwd()
+            try:
+                install.uninstall(runtime)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(list(entry.parent.iterdir()), [])
 
     @contextlib.contextmanager
     def held_by_windows(self, runtime, blocked=None):

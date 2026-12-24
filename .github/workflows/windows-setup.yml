@@ -8,6 +8,7 @@ on:
       - '*.py'
       - 'SOURCE_SETUP.md'
       - 'labpilot/*.py'
+      - 'icon.*'
       - 'requirements-desktop.txt'
       - '.gitattributes'
       - '.github/workflows/windows-setup.yml'

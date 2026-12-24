@@ -26,6 +26,7 @@ LEGACY_CRLF = {
     ".gitignore": "623c9a2bc3a3163d4c13fcb28c511d53a69d6b1502f9409ded814ef3a9f3afc6",
 }
 KNOWN = {
+    "d310a454f51afefa116f39b1e3ffb35433984e32",
     "de3dc1b3d2d41b0c1051dafb5c736af8ce10b298",
     "108c339c2b636205a6b722bc4369ff45adfef8aa",
     "1540ac03e73032243b1dede5325ff3196a3c2f7b",

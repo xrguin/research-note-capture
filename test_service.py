@@ -539,6 +539,38 @@ class Ends(Base):
         send(3, dashboard.MAX_LINE)
         self.assertEqual(window.read()["id"], 3)
 
+    def test_the_old_window_closes_when_setup_opens_a_new_one(self):
+        folder = dashboard.cache_folder()
+        _, lock = dashboard.one_window(folder, "")
+        self.addCleanup(lock.close)
+        marker = self.home / ".project-monitor-gui/.upgrading"
+        for setup, messages in ((True, [{"event": "close"}, None]), (False, [None])):
+            with self.subTest(setup=setup):
+                if setup:
+                    marker.mkdir(parents=True)      # without an owner file it always counts
+                else:
+                    marker.rmdir()
+                window = self.start(folder)
+                (folder / dashboard.QUIT).touch()
+                self.assertEqual([window.read() for _ in messages], messages)
+                self.thread.join(5)
+                (folder / dashboard.QUIT).unlink()
+
+    def test_the_old_window_also_closes_when_its_action_outlasts_setup(self):
+        folder = dashboard.cache_folder()
+        _, lock = dashboard.one_window(folder, "")
+        self.addCleanup(lock.close)
+        marker = self.home / ".project-monitor-gui/.upgrading"
+        marker.mkdir(parents=True)
+        window = self.start(folder)
+        self.api.gate.clear()
+        window.reply(window.ask("send_now", key=self.row(), confirmed=True))
+        (folder / dashboard.QUIT).touch()
+        time.sleep(.5)
+        marker.rmdir()      # Setup waited a minute for this window, opened its own and ended
+        self.api.gate.set()
+        self.assertEqual([window.read(), window.read()], [{"event": "close"}, None])
+
     def test_a_second_start_brings_the_window_forward(self):
         folder = dashboard.cache_folder()
         go, lock = dashboard.one_window(folder, "")

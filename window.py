@@ -564,6 +564,8 @@ class App:
             self.hello(message['hello'])
         elif message.get('event') == 'raise':
             self.raise_window()
+        elif message.get('event') == 'close':
+            self.close()
         elif reply := self.pending.pop(message.get('id'), None):
             reply(message.get('data') or {}, message.get('error'))
 
@@ -1044,12 +1046,12 @@ def main():
     root.geometry(f'{width}x{height}+{max(0, (root.winfo_screenwidth() - width) // 2)}'
                   f'+{max(0, (root.winfo_screenheight() - height) // 3)}')
     root.minsize(min(ui.px(760), width), min(ui.px(560), height))
-    root.deiconify()
-
-    def icon():
-        root.icon = ui.icon()
+    try:
+        root.icon = tk.PhotoImage(master=root, file=str(Path(__file__).with_name('icon.png')))
         root.iconphoto(True, root.icon)
-    app.schedule('icon', 400, icon)     # After the first picture: drawing it takes a moment.
+    except tk.TclError:
+        pass    # the window also works without its icon
+    root.deiconify()
     root.mainloop()
     link.close()
 

@@ -1067,6 +1067,16 @@ class Waiting(Case):
         self.assertIn('Project Monitor stopped. Open it again.', self.shown(ROOT))
         self.assertEqual(app.close_button['takefocus'], '1')
 
+    def test_the_service_closes_the_window_without_a_word(self):
+        app = self.start()
+        with patch.object(ROOT, 'destroy') as destroy:
+            self.link.inbox.put({'event': 'close'})
+            self.link.inbox.put(None)       # the end of the pipe, which would show the last page
+            self.wait(lambda: app.closed)
+            settle(ROOT, .2)
+        destroy.assert_called_once_with()
+        self.assertFalse(app.ended)
+
     def test_old_tk_line_and_raise(self):
         app = self.start()
         self.link.inbox.put({'hello': {'computer': 'Lab PC', 'tk_old': True}})

@@ -24,10 +24,13 @@ V23_FILES = (
     "lifecycle_folder.py", "lifecycle_jobs.py", "lifecycle_install.py",
     "cleanup_assets.py", "cleanup_history.py", "cleanup_local.py")
 REMOVED_IN_24 = ("index.html", "style.css", "app.js", "chrome_launch.py")
-FILES = tuple(p for p in V23_FILES if p not in REMOVED_IN_24) + (
+# The first version 24, which had no icon.
+FILES_24 = tuple(p for p in V23_FILES if p not in REMOVED_IN_24) + (
     "folder_mode.py", "live_feed.py", "figures.py", "figure_days.py", "research_day.py", "exchange.py",
     "daily_line.py", "agy_hooks.py",
     "window.py", "window_dialogs.py", "window_research.py", "window_style.py")
+ICONS = ("icon.icns", "icon.png", "icon.ico")
+FILES = FILES_24 + ICONS
 PRE_CLEAN_FILES = V23_FILES[:-3]
 RECEIPT = "installed.json"
 
@@ -157,6 +160,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "f641afde7171b7e9d43ca72e56dbbf8d5b18c503445a9ef38c290c0112be4fa5": "d310a45",   # on one computer only
     "520a4833b0a114dadeb3e2d8478cebfaebf686c6b475ce46c1df5386c0803a71": "de3dc1b",
     "f69a0c8b8fe0908d862c0194b445c161e0bff0fc28cf227d2ef74336737e2fcb": "108c339",
     "d20560adb0061fb54da6b29d1f1c7a8d060d507a58ccafab7cfc04630f324d6e": "1540ac0",
@@ -265,12 +269,13 @@ def identify(target, verified):
         return "fresh", None
     private_directory(target,"existing runtime directory")
     # The newest file of each file list tells which list an installation has.
+    icons = ICONS if os.path.lexists(target/"icon.png") else ()
     if os.path.lexists(target/"window.py"):
-        previous = manifest(target)
+        previous = _read_manifest(target, FILES_24 + icons)
         if previous["files"] == verified:
             return "current", previous
     elif os.path.lexists(target/"cleanup_history.py"):
-        previous = _read_manifest(target, V23_FILES)
+        previous = _read_manifest(target, V23_FILES + icons)
         if previous["files"] == verified:
             return "current", previous
     elif os.path.lexists(target/"chrome_launch.py"):
@@ -431,7 +436,7 @@ def _swap_verified(stage, target, previous, backup):
     except PermissionError as exc:
         if (setup.native_platform() == "windows" and getattr(exc, "winerror", None) == 32
                 and PREVIOUS.get(map_digest(previous["files"])) in (
-                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b")):
+                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b", "d310a45")):
             return _replace_in_directory(stage, target, previous, backup)
         raise
     try:
@@ -484,11 +489,7 @@ def install(source, python):
             replacement = pending / "Project Monitor.app"
             if os.path.lexists(replacement):
                 setup.mac_launcher(target, python, pending, verify_only=True)
-                (replacement / "Contents/MacOS/launcher").unlink()
-                (replacement / "Contents/Info.plist").unlink()
-                (replacement / "Contents/MacOS").rmdir()
-                (replacement / "Contents").rmdir()
-                replacement.rmdir()
+                setup.remove_mac_app(replacement)
             if stage.is_dir() and not stage.is_symlink():
                 if (stage/"labpilot").is_dir() and not (stage/"labpilot").is_symlink():
                     for p in (*FILES,RECEIPT):
@@ -523,12 +524,14 @@ def verify_launcher(root,receipt):
         return None
     check(app.resolve() == app and not app.is_symlink())
     if platform == "mac":
-        for folder, names in ((app, {"Contents"}), (app/"Contents", {"Info.plist","MacOS"}),
-                              (app/"Contents/MacOS", {"launcher"})):
-            check(folder.is_dir() and folder.resolve() == folder and
-                  {p.name for p in folder.iterdir()} == names)
-        digest(app/"Contents/MacOS/launcher")
-        digest(app/"Contents/Info.plist")
+        for name, names in {"": {"Contents"}, **setup.MAC_NAMES}.items():
+            folder = app/name
+            if name != "Contents/Resources" or os.path.lexists(folder):     # the first releases had no icon
+                check(folder.is_dir() and folder.resolve() == folder and
+                      {p.name for p in folder.iterdir()} <= names)
+        for path in (app/"Contents").rglob("*"):
+            if not path.is_dir():
+                digest(path)
     else:
         digest(app)
     # Existing launchers are verified byte-for-byte (shortcut properties on Windows).
@@ -541,13 +544,10 @@ def uninstall(root):
     os.chdir(Path.home())
     if app:
         if setup.native_platform() == "mac":
-            (app/"Contents/MacOS/launcher").unlink()
-            (app/"Contents/Info.plist").unlink()
-            (app/"Contents/MacOS").rmdir()
-            (app/"Contents").rmdir()
-            app.rmdir()
+            setup.remove_mac_app(app)
         else:
             app.unlink()
+            setup.pending_entry(app).unlink(missing_ok=True)
     manifest(root)
     for f in (*FILES, RECEIPT):
         (root/f).unlink()

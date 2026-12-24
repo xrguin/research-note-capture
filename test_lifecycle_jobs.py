@@ -3,9 +3,11 @@ from pathlib import Path
 import os
 import plistlib
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -287,6 +289,75 @@ class WindowsRemoval(unittest.TestCase):
             lifecycle.remove_windows(["fictional pythonw"])
         self.task.Stop.assert_not_called()
         self.folder.DeleteTask.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "only macOS moves files to iCloud")
+class FilesInTheCloud(unittest.TestCase):
+    """A test cannot send a file to iCloud. Another mark of a file stands for it, and a script stands for the reading."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.log = self.home / "log"
+        with patch.object(Path, "home", return_value=self.home), relay.sender.registry(create=True) as db:
+            for name in ("one", "two"):
+                (self.home / name).mkdir()
+                db.execute("INSERT INTO projects VALUES (?,?,?,?,'{}',0)", (name, str(self.home / name), name, name))
+
+    def away(self, name):
+        path = self.home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        os.chflags(path, stat.UF_NODUMP)
+
+    def check(self, script, *lines):
+        """One check of the timer in its own process, started without the right to such files, as launchd does it."""
+        program = self.home / "read"
+        program.write_text("#!/bin/sh\n" + script)
+        program.chmod(0o700)
+        code = ["import ctypes, sys",
+                "macos = ctypes.CDLL(None)",
+                "macos.setiopolicy_np(3, 0, 1)",
+                f"sys.path.insert(0, {str(timer.HERE)!r})",
+                "import project_timer as timer",
+                "timer.exchange_statuses = timer.collect_figures = lambda: None",
+                f"timer.FETCH = [{{'+dataless': '+nodump', '/bin/cat': {str(program)!r}}}.get(x, x) for x in timer.FETCH]",
+                f"timer.tick = lambda *a, **k: open({str(self.log)!r}, 'a').write(f'sent {{macos.getiopolicy_np(3, 0)}}')",
+                "sys.argv = ['project_timer.py', '--tick', 'a', 'b', 'c', 'd']",
+                *lines, "timer.main()"]
+        done = subprocess.run([sys.executable, "-I", "-B", "-c", "\n".join(code)], capture_output=True, text=True,
+                              timeout=60, env=dict(os.environ, HOME=str(self.home)))
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return self.log.read_text().splitlines()
+
+    def test_a_check_first_brings_back_what_it_reads_and_nothing_else(self):
+        """Without it, a read fails with "Resource deadlock avoided" and nothing is sent."""
+        needed = ["one/.project-monitor/.research-notes/entries.git/index", "one/.project-monitor/conversations.sqlite",
+                  "one/.claude/settings.local.json", "one/research/goal.json", "one/.research/health/a/b.json",
+                  "two/.codex/hooks.json", "two/.agents/hooks.json", "two/.research-goal.json"]
+        for name in (*needed, "one/.git/objects/pack/large.pack", "one/data.csv", "two/.claude/launch.json"):
+            self.away(name)
+        (self.home / "two/.project-monitor").mkdir()
+        (self.home / "two/.project-monitor/here").touch()
+        policy = f"{sys.executable} -I -S -c 'import ctypes; print(ctypes.CDLL(None).getiopolicy_np(3, 0))'"
+        *read, last = self.check(f"""for f; do echo "$({policy}) $f" >> {self.log}; done""")
+        self.assertEqual(sorted(read), sorted(f"2 {self.home / name}" for name in needed))
+        self.assertEqual(last, "sent 1")
+
+    def test_a_file_that_does_not_come_holds_up_no_other_folder(self):
+        self.away("one/.project-monitor/file")
+        self.assertEqual(timer.FETCH_SECONDS, 60)
+        begin = time.monotonic()
+        self.assertEqual(self.check("exec sleep 9", "timer.FETCH_SECONDS = .2"), ["sent 1"])
+        self.assertLess(time.monotonic() - begin, 9)
+
+    def test_a_check_that_cannot_start_a_program_goes_on_without_the_right(self):
+        self.assertEqual(self.check("exit 1", "timer.subprocess.Popen = None"), ["sent 1"])
+
+    def test_a_check_without_a_registry_goes_on(self):
+        (self.home / ".project-monitor-sender/registry.sqlite").unlink()
+        self.assertEqual(self.check("exit 1"), ["sent 1"])
 
 
 if __name__ == "__main__":

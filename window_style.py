@@ -135,23 +135,6 @@ class Theme:
         canvas.create_line(*((x if i % 2 == 0 else y) + v * k * self.scale for i, v in enumerate(line)),
                            fill=PAPER, width=self.px(2*k), capstyle='round', joinstyle='round', tags=tags)
 
-    def icon(self):
-        """The same mark for the Dock and the task bar."""
-        image = tk.PhotoImage(master=self.root, width=128, height=128)
-        points = [v * 128 / 28 for v in (5, 15, 10, 15, 12.5, 8, 16.5, 21, 19, 12.5, 20.5, 15, 23, 15)]
-        segments = [points[i:i+4] for i in range(0, len(points) - 2, 2)]
-        for y in range(8, 120):
-            for x in range(8, 120):
-                if math.hypot(max(36 - x, 0, x - 91), max(36 - y, 0, y - 91)) > 28:
-                    continue
-                near = 99.0
-                for ax, ay, bx, by in segments:
-                    vx, vy = bx - ax, by - ay
-                    t = max(0, min(1, ((x-ax)*vx + (y-ay)*vy) / (vx*vx + vy*vy)))
-                    near = min(near, math.hypot(x - ax - t*vx, y - ay - t*vy))
-                image.put(PAPER if near < 4.5 else ACCENT, (x, y))
-        return image
-
     def wave(self, canvas, right, height, tags):
         """A family of soft curves at the top right, as in Research Lab."""
         left = right - self.px(455)

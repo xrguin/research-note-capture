@@ -95,8 +95,11 @@ class CleanupTests(unittest.TestCase):
     def test_backup_and_extra(self):
         parent=assets.gui() / ("rollback-"+"a"*24)
         parent.mkdir(mode=0o700)
-        app=assets.setup.mac_launcher(assets.legacy(),assets.install.DIRECT_PYTHON,parent)
-        app.rename(parent/"previous.app")
+        # The first installation made its app without an icon.
+        for name,(content,mode) in assets.setup.mac_files(assets.legacy(),assets.install.DIRECT_PYTHON,icon=False).items():
+            path=parent/"previous.app"/name
+            path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            assets.setup.write_exclusive(path,content,mode)
         with patch.object(assets.setup,"native_platform",return_value="mac"):
             plan=assets.inventory()
             self.assertEqual(assets.describe(plan)["backups"],1)
