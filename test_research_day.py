@@ -1,4 +1,5 @@
 """The Research page's data and the two new requests, on a fictional installed project."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -103,6 +105,38 @@ class Research(unittest.TestCase):
         earlier = self.data(data["days"][1]["day"])["projects"][0]
         self.assertEqual((earlier["chats"], earlier["entries"], earlier["figures"], earlier["next"]), (1, [], [], None))
 
+    def test_a_day_before_the_recording_is_not_a_day_without_chats(self):
+        def days():
+            return [(d["day"], d["chats"]) for d in self.data()["days"]]
+        noon = figures.midnight(self.today) + 12 * 3600
+        for shade, ago in enumerate((4, 1)):
+            (self.root / f"{ago}.png").write_bytes(png(shade=shade))
+            os.utime(self.root / f"{ago}.png", (noon - ago * 86400,) * 2)
+        four, two, one = (figures.day_of(noon - ago * 86400) for ago in (4, 2, 1))
+        self.assertEqual(days(), [(self.today, 0), (one, None), (four, None)])
+        self.turn("first", ago=2)
+        self.assertEqual(days(), [(self.today, 0), (one, 0), (two, 1), (four, None)])
+        self.assertEqual([self.data(of)["projects"][0]["chats"] for of in (one, two, four)], [0, 1, None])
+
+    def test_not_recorded_with_two_folders(self):
+        """One folder is recorded since four days ago, the other since yesterday. In the list a day is "Not recorded" only
+        if it was before both, and each card says it for its own folder."""
+        second = self.project("wing-model", "chat")
+        noon = figures.midnight(self.today) + 12 * 3600
+        five, two, one = (figures.day_of(noon - ago * 86400) for ago in (5, 2, 1))
+        for shade, ago in enumerate((5, 2, 1)):
+            (self.root / f"{ago}.png").write_bytes(png(shade=shade))
+            os.utime(self.root / f"{ago}.png", (noon - ago * 86400,) * 2)
+        for root, ago in ((self.root, 4), (second, 1)):
+            with hooks.store(root, create=True) as db, db:
+                db.execute("INSERT INTO turns(client,chat,asked,question) VALUES ('codex','a',?,'')",
+                           ((datetime.now(timezone.utc) - timedelta(days=ago)).isoformat(),))
+        listed = {d["day"]: d["chats"] for d in self.data()["days"]}
+        self.assertEqual([listed[of] for of in (five, two, one)], [None, 0, 1])
+        self.assertEqual({of: {card["name"]: card["chats"] for card in self.data(of)["projects"]} for of in (five, two, one)},
+                         {five: {"pendulum-demo": None, "wing-model": None}, two: {"pendulum-demo": 0, "wing-model": None},
+                          one: {"pendulum-demo": 0, "wing-model": 1}})
+
     def test_entries_stay_after_the_queue_dropped_its_text(self):
         self.note("First", "A finding that was sent.", "None")
         with sqlite3.connect(self.root / ".project-monitor/.research-notes/publisher.sqlite") as db:
@@ -112,12 +146,12 @@ class Research(unittest.TestCase):
         self.assertIsNone(card["next"])
         self.assertEqual(live_feed.latest_note(live_feed.Sources(), self.root)["text"], "A finding that was sent.")
 
-    def test_today_is_first_also_when_empty_and_at_most_sixty_days(self):
+    def test_today_is_first_also_when_empty_and_the_page_goes_back_a_month(self):
         for ago in range(1, 70):
             self.turn("c", ago=ago)
         days = self.data()["days"]
         self.assertEqual(days[0], dict(day=self.today, chats=0, entries=0, figures=0))
-        self.assertEqual(len(days), 60)
+        self.assertEqual((len(days), days[-1]["day"]), (30, figures.day_of(figures.midnight(self.today) + 43200 - 29 * 86400)))
         self.assertEqual([d["day"] for d in days], sorted((d["day"] for d in days), reverse=True))
 
     def session(self):
@@ -166,6 +200,29 @@ class Research(unittest.TestCase):
                     session.handle(dict(bad, action="open"))
         self.assertEqual(opened, [str(self.root / "selected_figures" / self.today), str(self.root / "a.png")])
 
+    def test_a_busy_list_is_an_error_and_not_an_empty_page(self):
+        """The window gets "Busy, try again" and keeps what it shows, for the page and after a click on a figure."""
+        (self.root / "a.png").write_bytes(png())
+        session, key, _ = self.session()
+        card, = session.handle({"action": "research", "day": ""})["projects"]
+        sent, connect = [], sqlite3.connect
+        service = SimpleNamespace(session=session, send=sent.append)
+        opened = dict(action="open", what="day_figure", key=key, day=self.today, figure=card["figures"][0]["id"])
+        with closing(connect(research_day.store_of(self.root) / "figures.sqlite")) as other, \
+                patch.object(sqlite3, "connect", lambda *a, **k: connect(*a, **{**k, "timeout": .01})):
+            other.execute("BEGIN EXCLUSIVE")
+            for request in (dict(action="research", day=""), opened):
+                dashboard.Service.answer(service, dict(request, id=7))
+        self.assertEqual(sent, [{"id": 7, "error": "Busy, try again"}] * 2)
+
+    def test_the_check_gives_the_figures_a_way_to_icloud(self):
+        """Without it a figure that is only in iCloud would never come back."""
+        calls = []
+        with patch.object(research_day.Research, "shown", lambda _: [(self.root, "pendulum-demo", "chat")]), \
+                patch.object(figure_days, "collect", lambda *args: calls.append(args)):
+            research_day.collect(1000, fetch=print)
+        self.assertEqual(calls, [(self.root, research_day.store_of(self.root), 1000, print)])
+
     def test_the_check_collects_the_folders_that_are_on(self):
         (self.root / "a.png").write_bytes(png())
         (self.off / "b.png").write_bytes(png(shade=1))
@@ -212,10 +269,12 @@ class Research(unittest.TestCase):
             raise RuntimeError("no network")
         argv = ["project_timer.py", "--tick", "a", "b", "c", "d"]
         with patch.object(sys, "argv", argv), patch.object(project_timer, "tick", fail), \
-                patch.object(research_day, "collect", lambda: calls.append(1)):
-            with self.assertRaises(SystemExit):
-                project_timer.main()
-        self.assertEqual(calls, [1])
+                patch.object(research_day, "collect", lambda **more: calls.append(more)):
+            for system in ("darwin", "linux"):
+                with patch.object(project_timer, "PLATFORM", system), patch.object(project_timer, "fetch_from_icloud"), \
+                        self.assertRaises(SystemExit):
+                    project_timer.main()
+        self.assertEqual(calls, [{"fetch": project_timer.bring_back}, {"fetch": None}])
 
     def test_the_check_goes_on_when_the_figures_fail(self):
         calls = []

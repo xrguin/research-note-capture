@@ -390,8 +390,7 @@ def removal(app, row=None):
     def preview(data):
         """The counts of what would be deleted. An incomplete answer approves nothing."""
         history, assets, paths = data.get('history') or {}, data.get('assets') or {}, data.get('paths')
-        labels = (('folders', 'Folders'), ('turns', 'Chat records'), ('summaries', 'Summaries'), ('drafts', 'Drafts'),
-                  ('pending', 'Queued attachments'))
+        labels = (('folders', 'Folders'), ('turns', 'Chat records'), ('summaries', 'Summaries'), ('drafts', 'Drafts'))
 
         def count(value):
             return type(value) is int and value >= 0

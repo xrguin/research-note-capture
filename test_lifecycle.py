@@ -82,6 +82,14 @@ class Integration(unittest.TestCase):
                 setup.install_launcher(runtime,self.py,"mac",self.home)
                 self.assertEqual(installer.verify(runtime),app)
 
+    def test_a_figure_queued_by_version_23_does_not_hold_a_folder(self):
+        with sender.workspace(self.folder/sender.STATE) as (pub,_):
+            pub.set_control(sender.EXTRA_GRANT,"queued")
+        gui.perform("remove",self.folder,expected=self.review())
+        self.assertEqual(gui.list_folders(),[])
+        with sender.workspace(self.folder/sender.STATE,allow_unbound=True) as (pub,_):
+            self.assertEqual(pub.control(sender.EXTRA_GRANT),"")
+
     def test_reuse_prior_rule(self):
         gui.perform("remove",self.folder,expected=self.review())
         gui.perform("add",self.folder,alias="My-project",clients="codex")

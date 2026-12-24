@@ -229,7 +229,7 @@ class CopyTest(Home):
         self.assertEqual((looks, exchange.file_of(self.root).exists()), ([], False))
 
     def test_a_damaged_copy_does_not_stop_the_others(self):
-        self.put(self.status(at=self.now - 61 * 86400), self.status("b" * 16))
+        self.put(self.status(at=self.now - 31 * 86400), self.status("b" * 16))
         (exchange.copies() / "0.json").mkdir()
         exchange.write_json(exchange.copies() / "1.json", dict(statuses=5))
         rows = [dict(root=root, version=None) for root in (self.root, self.root.parent / "second")]
@@ -241,8 +241,8 @@ class CopyTest(Home):
             state = dict(present=present)
             self.assertTrue(exchange.keep(state, dict(present=["a" * 16], status=[]), self.now))
 
-    def test_copies_older_than_60_days_are_gone(self):
-        self.put(self.status(at=self.now - 61 * 86400), self.status("b" * 16, at=self.now - 59 * 86400))
+    def test_copies_older_than_30_days_are_gone(self):
+        self.put(self.status(at=self.now - 31 * 86400), self.status("b" * 16, at=self.now - 29 * 86400))
         self.assertEqual(len(exchange.others(self.root)), 1)
         with patch.object(exchange, "registry", lambda: dict(folders=[dict(root=self.root, version=None)])):
             exchange.run(peek=lambda root: None)

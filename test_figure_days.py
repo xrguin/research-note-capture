@@ -1,5 +1,5 @@
 """Figures by day on fictional repositories: the cases that move a file time without drawing anything."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
@@ -41,6 +41,15 @@ def png(width=4, height=4, shade=0):
     rows = b"".join(b"\0" + bytes([shade % 256]) * width for _ in range(height))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def pdf(width=460.8, height=345.6, pages=1, packed=False):
+    """As matplotlib writes it, or with the pages packed as newer programs do."""
+    body = b"<< /Type /Pages /Count %d >>\n" % pages + b"<< /Type /Page /MediaBox [ 0 0 %g %g ] >>\n" % (width, height) * pages
+    if packed:
+        data = zlib.compress(body)
+        body = b"<< /Type /ObjStm /Length %d /Filter /FlateDecode >>\nstream\n" % len(data) + data + b"\nendstream\n"
+    return b"%PDF-1.5\n" + body + b"%%EOF\n"
 
 
 class Base(unittest.TestCase):
@@ -101,32 +110,43 @@ class Base(unittest.TestCase):
         folder = self.root / "selected_figures" / day(ago)
         return {path.name: path.read_bytes() for path in folder.iterdir()} if folder.is_dir() else None
 
-    def save(self, ago, *paths):
-        keep, drop = self.ticks(ago, *paths)
+    def save(self, ago, *ticked):
+        keep, drop = self.ticks(ago, *ticked)
         return figure_days.save(self.root, self.store, day(ago), keep, drop)
 
-    def ticks(self, ago, *paths):
-        """What the page sends: the ids it listed, ticked and unticked."""
+    def ticks(self, ago, *ticked):
+        """What the page sends: the drawings with a tick, and those that were saved and have none any more. ticked holds
+        paths, for each drawing of that file, or a path with the shade of one drawing."""
         items = figure_days.of_day(self.root, self.store, day(ago))
-        return ([item["id"] for item in items if item["path"] in paths],
-                [item["id"] for item in items if item["path"] not in paths])
+        keep = [item["id"] for item in items if item["path"] in ticked or (item["path"], self.shade(item)) in ticked]
+        return keep, [item["id"] for item in items if item["saved"] and item["id"] not in keep]
+
+    def shade(self, item):
+        """Which drawing an entry of the page is."""
+        return next((shade for shade in range(100)
+                     if figure_days.figure_id(figure_days.blob(png(shade=shade)), item["path"]) == item["id"]), None)
+
+    def page(self, ago=0):
+        """What the owner sees: the file, the drawing and the word of each entry. "Saved" is the one with the tick."""
+        return [(item["path"], self.shade(item), "Saved" if item["saved"] else "New drawing" if item["new"] else "")
+                for item in figure_days.of_day(self.root, self.store, day(ago))]
 
 
 class Days(Base):
     def setUp(self):
         super().setUp()
-        self.draw("a.png", 1, ago=9)
-        self.draw("b.png", 2, ago=9)
-        self.commit(ago=9)
+        self.draw("a.png", 1, ago=7)
+        self.draw("b.png", 2, ago=7)
+        self.commit(ago=7)
 
     def test_fresh_clone_keeps_the_days_of_git(self):
         self.clone()
         self.assertEqual(self.paths(), [])
-        self.assertEqual(self.paths(9), ["a.png", "b.png"])
-        self.assertEqual(self.one(9)["origin"], "git")
+        self.assertEqual(self.paths(7), ["a.png", "b.png"])
+        self.assertEqual(self.one(7)["origin"], "git")
 
     def test_a_commit_made_here_is_from_here_also_unseen(self):
-        self.assertEqual(self.one(9)["origin"], "here")
+        self.assertEqual(self.one(7)["origin"], "here")
 
     def test_pull_of_an_older_figure(self):
         self.clone()
@@ -187,10 +207,62 @@ class Days(Base):
 
     def test_ignored_output_and_the_folders_that_count(self):
         (self.root / ".gitignore").write_text("out/\n.research/\n")
-        for path in ("out/i.png", ".research/runs/r/x.png", ".research/previews/page.png", "previews/p.png",
+        for path in ("out/i.png", ".research/runs/r/x.png", ".research/previews/topic/draft.png", "previews/p.png",
+                     ".research/previews/topic/prior/grid.png",      # earlier plots in full size, not pages of a document
+                     ".research/previews/topic/render/page-1.png", "previews/tmp/print.png", "render/r.png",
                      ".hidden/h.png", "paper/main.pdf", "figures/f.pdf"):
             self.draw(path, len(path), data=path.encode() if path.endswith(".pdf") else None)
-        self.assertEqual(self.paths(), [".research/runs/r/x.png", "figures/f.pdf", "out/i.png"])
+        self.assertEqual(self.paths(), [".research/previews/topic/draft.png", ".research/previews/topic/prior/grid.png",
+                                        ".research/runs/r/x.png", "figures/f.pdf", "out/i.png", "previews/p.png", "render/r.png"])
+
+    def test_a_pdf_is_a_figure_or_a_document(self):
+        documents = dict(two=pdf(pages=2), a4=pdf(595.276, 841.89), letter=pdf(792, 612), empty=b"",
+                         packed_a4=pdf(595, 842, packed=True), packed_two=pdf(pages=2, packed=True),
+                         broken=b"%PDF-1.5 /Type /ObjStm >>\nstream\nnonsense\nendstream")
+        drawings = dict(plot=pdf(), square=pdf(300, 300), wide=pdf(612, 300), packed=pdf(400, 300, packed=True))
+        for name, data in {**documents, **drawings}.items():
+            self.draw(f"out/{name}.pdf", data=data)
+        want = sorted(f"out/{name}.pdf" for name in drawings)
+        self.assertEqual(self.paths(), want)
+        with patch.object(figure_days, "drawing", side_effect=AssertionError("an unchanged PDF was read again")):
+            self.assertEqual(self.paths(), want)
+        self.draw("out/two.pdf", data=pdf(200, 200))        # the same name, now a figure
+        self.assertIn("out/two.pdf", self.paths())
+
+    def test_a_pdf_beside_the_picture_of_the_same_name_is_one_figure(self):
+        self.draw("out/loss.png", 51)
+        self.draw("out/loss.pdf", data=pdf())
+        self.draw("out/only.pdf", data=pdf(300, 200))
+        self.draw("out/swing.mp4", 52)                      # a film is not the same figure
+        self.draw("out/swing.pdf", data=pdf(310, 200))
+        self.assertEqual(self.paths(), ["out/loss.png", "out/only.pdf", "out/swing.mp4", "out/swing.pdf"])
+
+    def test_a_pdf_keeps_the_day_of_its_commit(self):
+        """Also with a list from before the rule: it reads all commits once more."""
+        self.draw("out/plot.pdf", data=pdf(), ago=3)
+        self.draw("out/text.pdf", data=pdf(pages=3), ago=3)
+        self.commit(ago=3)
+        self.clone()
+        self.assertEqual((self.paths(), self.paths(3)), ([], ["out/plot.pdf"]))
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db, db:
+            db.execute("DELETE FROM history WHERE path LIKE '%.pdf'")
+            db.execute("DELETE FROM meta WHERE key='rule'")
+        with patch.object(figure_days, "committed", side_effect=ValueError("Git does not answer")):
+            self.assertEqual(self.paths(7), ["a.png", "b.png"])     # what was read before stays
+        self.assertEqual((self.paths(), self.paths(3)), ([], ["out/plot.pdf"]))
+        (self.root / "out/plot.pdf").unlink()
+        self.assertEqual(self.paths(3), ["out/plot.pdf"])
+
+    def test_copies_of_one_file_are_one_figure(self):
+        for path in (".research/previews/t/x.png", "results/final/loss.png", "results/final/copy/loss.png"):
+            self.draw(path, 61)
+        self.assertEqual(self.paths(), ["results/final/loss.png"])
+        self.save(0, "results/final/loss.png")
+        self.draw("loss.png", 61)                           # a better place, but the other one was saved
+        self.assertEqual(self.paths(), ["results/final/loss.png"])
+        self.assertTrue(self.one(path="results/final/loss.png")["saved"])
+        self.save(0)
+        self.assertIsNone(self.selected())
 
     def test_copy_that_keeps_the_old_time(self):
         self.draw("from_pc.png", 8, ago=6)
@@ -300,13 +372,13 @@ class Days(Base):
         self.assertEqual(list((self.store / "copies").iterdir()), [])
 
     def test_svg_of_a_windows_checkout(self):
-        self.draw("s.svg", data=b"<svg>\n</svg>\n", ago=9)
-        self.commit(ago=9)
+        self.draw("s.svg", data=b"<svg>\n</svg>\n", ago=7)
+        self.commit(ago=7)
         self.draw("s.svg", data=b"<svg>\r\n</svg>\r\n")
         self.assertEqual(self.paths(), [])
-        self.assertIn("s.svg", self.paths(9))
-        self.save(9, "s.svg")
-        self.assertEqual(self.selected(9), {"s.svg": b"<svg>\r\n</svg>\r\n"})
+        self.assertIn("s.svg", self.paths(7))
+        self.save(7, "s.svg")
+        self.assertEqual(self.selected(7), {"s.svg": b"<svg>\r\n</svg>\r\n"})
 
     @unittest.skipUnless(hasattr(os, "chflags"), "needs file flags")
     def test_a_file_in_icloud_only_is_never_read(self):
@@ -331,21 +403,103 @@ class Days(Base):
         os.chflags(target, stat.UF_HIDDEN)
         with patch.object(figures, "DATALESS", stat.UF_HIDDEN), patch.object(Path, "read_bytes", read_bytes):
             found = {item["path"]: item["state"] for item in figure_days.of_day(self.root, self.store, TODAY)}
-        self.assertEqual(found.get("cloud.png", ""), "")    # waiting in iCloud is not deleted
+        self.assertEqual(found["cloud.png"], "")            # waiting in iCloud is not deleted
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for iCloud")
+    def test_a_figure_that_moved_to_icloud_is_saved(self):
+        """Without a private copy, and Git does not know it: saving reads the original, which brings it back."""
+        self.look()
+        target = self.draw("cloud.png", 34)
+        self.look()
+        shutil.rmtree(self.store / "copies")
+        os.chflags(target, stat.UF_HIDDEN)
+        with patch.object(figures, "DATALESS", stat.UF_HIDDEN):
+            self.assertEqual(self.paths(), ["cloud.png"])
+            self.assertEqual(self.save(0, "cloud.png"), "1 saved")
+        self.assertEqual(self.selected(), {"cloud.png": png(shade=34)})
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for iCloud")
+    def test_the_check_brings_recent_figures_back_from_icloud_once(self):
+        new, old = self.draw("new.png", 71, ago=2), self.draw("old.png", 72, ago=8)
+        asked = []
+
+        def fetch(commands):
+            asked.append(commands)
+            os.chflags(new, 0)
+        for target in (new, old):
+            os.chflags(target, stat.UF_HIDDEN)
+        with patch.object(figures, "DATALESS", stat.UF_HIDDEN):
+            figure_days.collect(self.root, self.store, NOW)     # where nothing can be fetched
+            self.assertEqual(self.paths(2), [])
+            figure_days.collect(self.root, self.store, NOW, fetch)
+            self.assertEqual(asked, [[["/bin/cat", str(new)]]])
+            self.assertEqual(self.paths(2), ["new.png"])
+            os.chflags(new, stat.UF_HIDDEN)                     # it moves out again and stays known
+            figure_days.collect(self.root, self.store, NOW, fetch)
+            self.assertEqual(self.paths(2), ["new.png"])
+        self.assertEqual(len(asked), 1)
+
+    def test_a_file_that_came_back_with_a_slightly_other_time_is_not_read_again(self):
+        target = self.draw("back.png", ago=1, data=png() + bytes(2000))
+        self.look()
+        info = target.stat()
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns - 109))      # as iCloud was seen to do
+        real = open
+
+        def guarded(file, *args, **kwargs):
+            self.assertNotEqual(Path(file).name, "back.png")
+            return real(file, *args, **kwargs)
+        with patch.object(figure_days, "open", guarded, create=True):
+            self.assertEqual(self.paths(1), ["back.png"])
+
+
+class Week(Base):
+    def test_what_was_not_saved_is_forgotten_after_a_week(self):
+        """It leaves the page, and the copies of the app are deleted. The original stays, and so does what was saved."""
+        self.look()
+        for shade, name in enumerate(("kept.png", "not_saved.png", "replaced.png"), 1):
+            self.draw(name, shade)
+        self.assertEqual(self.save(0, "kept.png"), "1 saved")
+        figure_days.wait_pictures()
+        self.draw("replaced.png", 4, ago=-1)
+        copies, pictures = self.store / "copies", self.store / "pictures"
+        everything = ["kept.png", "not_saved.png", "replaced.png"]
+        figure_days.collect(self.root, self.store, noon(-7))
+        self.assertEqual([item["path"] for item in self.look(noon(-7))[TODAY]], everything)
+        self.assertEqual(len(list(copies.iterdir())), 4)
+        figure_days.collect(self.root, self.store, noon(-8))
+        found = self.look(noon(-8))
+        self.assertEqual({of: [item["path"] for item in items] for of, items in found.items()},
+                         {TODAY: ["kept.png"], day(-1): ["replaced.png"]})
+        self.assertEqual([path.stem for path in copies.iterdir()], [figure_days.blob(png(shade=4))])
+        if sys.platform == "darwin":
+            self.assertEqual([path.stem for path in pictures.iterdir()], [figure_days.blob(png(shade=1))])
+        self.assertEqual([(self.root / name).read_bytes() for name in everything], [png(shade=n) for n in (1, 2, 4)])
+        self.assertEqual(self.selected(), {"kept.png": png(shade=1)})
+
+    def test_a_saved_figure_of_an_old_day_can_be_taken_back(self):
+        self.draw("a.png", 1)
+        self.save(0, "a.png")
+        with patch.object(figure_days.time, "time", lambda: noon(-30)):
+            self.assertTrue(self.one()["saved"])
+            self.assertEqual(self.save(0), "None saved")
+            self.assertEqual(figure_days.of_day(self.root, self.store, TODAY), [])
+        self.assertIsNone(self.selected())
+        self.assertTrue((self.root / "a.png").is_file())
 
 
 class Failures(Base):
     def setUp(self):
         super().setUp()
-        self.draw("a.png", 1, ago=9)
-        self.commit(ago=9)
+        self.draw("a.png", 1, ago=7)
+        self.commit(ago=7)
 
     def test_damaged_list_locked_repository_missing_git_full_disk(self):
         figure_days.collect(self.root, self.store, NOW)
         (self.store / "figures.sqlite").write_bytes(b"not a database" * 100)
-        self.assertEqual(self.paths(9), ["a.png"])
+        self.assertEqual(self.paths(7), ["a.png"])
         (self.root / ".git" / "index.lock").write_bytes(b"")
-        self.assertEqual(self.paths(9), ["a.png"])
+        self.assertEqual(self.paths(7), ["a.png"])
         self.draw("d.png", 2)
         with patch.object(figure_days.shutil, "copyfile", side_effect=OSError(28, "full")), \
                 patch.object(figure_days.sys, "platform", "linux"):
@@ -359,14 +513,14 @@ class Failures(Base):
 
     def test_a_folder_without_git_uses_the_file_times(self):
         shutil.rmtree(self.root / ".git")
-        self.assertEqual(self.paths(9), ["a.png"])
+        self.assertEqual(self.paths(7), ["a.png"])
 
     def test_git_only_answers(self):
         index = (self.root / ".git" / "index").stat().st_mtime_ns
         head = self.git(self.root, "for-each-ref")
         self.draw("a.png", 1)
         self.look()
-        self.save(9, "a.png")
+        self.save(7, "a.png")
         self.assertEqual((self.root / ".git" / "index").stat().st_mtime_ns, index)
         self.assertEqual(self.git(self.root, "for-each-ref"), head)
 
@@ -379,31 +533,34 @@ class Saving(Base):
         self.look()
 
     def test_save_change_and_save_again(self):
+        """The new drawing of a saved file comes beside the saved one, with a number. Without a tick both go."""
         self.assertEqual(self.save(0, "a.png", "b.png"), "2 saved")
         self.assertTrue(self.one()["saved"])
         self.assertEqual(self.save(0, "a.png"), "1 saved")
         self.assertEqual(sorted(self.selected()), ["a.png"])
         self.draw("a.png", 40)
-        self.assertFalse(self.one()["saved"])
-        self.save(0, "a.png")
-        self.assertEqual(self.selected(), {"a.png": png(shade=40)})
+        self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("b.png", 2, ""), ("a.png", 40, "New drawing")])
+        self.assertEqual(self.save(0, "a.png"), "2 saved")
+        self.assertEqual(self.selected(), {"a.png": png(shade=1), "a-2.png": png(shade=40)})
         self.assertEqual(self.save(0), "None saved")
         self.assertFalse((self.root / "selected_figures").exists())
         self.assertEqual((self.root / "a.png").read_bytes(), png(shade=40))
 
-    def test_what_was_left_out_stays_left_out(self):
-        """Also when it is drawn again. A figure that came after the Save is not left out."""
-        def left_out():
-            return {item["path"]: item["left_out"] for item in figure_days.of_day(self.root, self.store, TODAY)}
-        self.assertEqual(left_out(), {"a.png": False, "b.png": False})
+    def test_a_saved_figure_that_is_drawn_again_stays_chosen(self):
+        """The owner sees both drawings: the saved one with its tick, the new one without. Saving another figure
+        changes neither, and each of the two can be saved or taken out by itself."""
         self.save(0, "a.png")
-        self.draw("b.png", 41)
+        self.draw("a.png", 41)
         self.draw("c.png", 3)
-        self.assertEqual(left_out(), {"a.png": False, "b.png": True, "c.png": False})
-        self.save(0)
-        self.assertEqual(left_out(), {"a.png": True, "b.png": True, "c.png": True})
-        self.save(0, "a.png", "b.png", "c.png")
-        self.assertEqual(set(left_out().values()), {False})
+        first, second = ("a.png", 1), ("a.png", 41)
+        self.assertEqual(self.page(), [(*first, "Saved"), ("b.png", 2, ""), (*second, "New drawing"), ("c.png", 3, "")])
+        self.assertEqual(self.save(0, first, "c.png"), "2 saved")
+        self.assertEqual(self.selected(), {"a.png": png(shade=1), "c.png": png(shade=3)})
+        self.assertEqual(self.save(0, first, second, "c.png"), "3 saved")
+        self.assertEqual(self.selected(), {"a.png": png(shade=1), "a-2.png": png(shade=41), "c.png": png(shade=3)})
+        self.assertEqual(self.page(), [(*first, "Saved"), ("b.png", 2, ""), (*second, "Saved"), ("c.png", 3, "Saved")])
+        self.assertEqual(self.save(0, second, "c.png"), "2 saved")
+        self.assertEqual(self.selected(), {"a-2.png": png(shade=41), "c.png": png(shade=3)})
 
     def test_foreign_files_are_never_touched(self):
         folder = self.root / "selected_figures" / TODAY
@@ -428,16 +585,19 @@ class Saving(Base):
         self.assertEqual(self.selected(), {"a.png": b"annotated", "a-2.png": png(shade=1)})
 
     def test_an_interrupted_save_leaves_old_or_new(self):
+        """The computer goes off during Save: the saved one is as it was, the new one can still be saved."""
         self.save(0, "a.png")
         self.draw("a.png", 41)
-        self.one()
-        figure_days.wait_pictures()
-        with patch.object(figure_days.os, "replace", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.save(0, "a.png")
-        self.assertEqual(self.selected()["a.png"], png(shade=1))
-        self.save(0, "a.png")
-        self.assertEqual(self.selected(), {"a.png": png(shade=41)})
+        page = [("a.png", 1, "Saved"), ("b.png", 2, ""), ("a.png", 41, "New drawing")]
+        with patch.object(figure_days.os, "link", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.save(0, "a.png")
+        self.assertEqual((self.page(), self.selected()["a.png"]), (page, png(shade=1)))
+        self.assertEqual(self.save(0, "a.png"), "2 saved")
+        self.assertEqual(self.selected(), {"a.png": png(shade=1), "a-2.png": png(shade=41)})
+        with patch.object(Path, "unlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.save(0, ("a.png", 1))
+        self.assertEqual(self.save(0, ("a.png", 1)), "1 saved")
+        self.assertEqual((self.page(), self.selected()), (page, {"a.png": png(shade=1)}))
         self.save(0)
         self.assertIsNone(self.selected())
 
@@ -531,8 +691,8 @@ class Review(Base):
             self.draw("a.png", 2)
             keep, drop = self.ticks(0, "a.png")
             self.draw("a.png", 3)
-            self.assertEqual(figure_days.save(self.root, self.store, TODAY, keep, drop), "None saved, 1 failed")
-        self.assertEqual(self.kept(), {"a.png": png(shade=1)})
+            self.assertEqual(figure_days.save(self.root, self.store, TODAY, keep, drop), "1 saved, 1 failed")
+        self.assertEqual(self.kept(), {"a.png": png(shade=1)})      # the first is saved, the second is gone
 
     @unittest.skipUnless(hasattr(os, "chflags"), "macOS lock")
     def test_a_locked_figure_does_not_empty_the_project(self):
@@ -694,16 +854,17 @@ class Review(Base):
             self.assertEqual(self.save(0), "None saved, 1 failed")
             self.assertTrue(self.one()["saved"])
 
-    def test_a_figure_drawn_after_the_page_was_read_is_not_left_out(self):
+    def test_a_figure_drawn_after_the_page_was_read_is_not_touched(self):
         self.draw("a.png", 1)
         keep, drop = self.ticks(0)
         self.draw("c.png", 3)
-        figure_days.save(self.root, self.store, TODAY, keep, drop)
-        self.assertEqual((self.one()["left_out"], self.one(path="c.png")["left_out"]), (True, False))
+        self.save(0, "c.png")
+        figure_days.save(self.root, self.store, TODAY, keep, drop)      # of the page that did not show it yet
+        self.assertEqual(self.selected(), {"c.png": png(shade=3)})
 
     def test_a_popped_stash_keeps_its_day(self):
-        self.draw("a.png", 1, ago=9)
-        self.commit(ago=9)
+        self.draw("a.png", 1, ago=7)
+        self.commit(ago=7)
         self.draw("a.png", 2)
         self.git(self.root, "stash", "-q", when=datetime.fromtimestamp(noon(5), figures.ZONE).isoformat())
         self.look()
@@ -721,17 +882,17 @@ class Review(Base):
         self.assertEqual(self.paths(3), ["a.png"])
 
     def test_one_entry_per_content(self):
-        self.draw("a.png", 1, ago=9)
-        self.commit(ago=9)
+        self.draw("a.png", 1, ago=7)
+        self.commit(ago=7)
         self.look()
         (self.root / "a.png").rename(self.root / "b.png")
         self.draw("a.png", 2)
-        self.assertEqual(self.paths(9), ["b.png"])
+        self.assertEqual(self.paths(7), ["b.png"])
         for old, new in (("b.png", "B.png"), ("B.png", unicodedata.normalize("NFC", "\u00e9.png"))):
             (self.root / old).rename(self.root / new)
-            self.assertEqual(self.paths(9), [new])
+            self.assertEqual(self.paths(7), [new])
         (self.root / new).rename(self.root / unicodedata.normalize("NFD", new))
-        self.assertEqual(len(self.paths(9)), 1)
+        self.assertEqual(len(self.paths(7)), 1)
 
     def test_an_older_version_is_opened_as_a_read_only_copy(self):
         self.look()
@@ -875,13 +1036,13 @@ class Recheck(Base):
     def test_the_same_bytes_long_after_keep_their_day(self):
         self.look()
         for shade, hour in ((1, 0), (2, 60)):
-            os.utime(self.draw("a.png", shade), (noon(9) + hour,) * 2)
-            self.look(noon(9) + hour)
+            os.utime(self.draw("a.png", shade), (noon(8) + hour,) * 2)
+            self.look(noon(8) + hour)
         figure_days.collect(self.root, self.store, NOW)
         self.assertEqual(self.rows_of_seen(), 1)
         self.draw("a.png", 1)
         self.assertEqual(self.paths(), [])
-        self.assertEqual(self.paths(9), ["a.png"])
+        self.assertEqual([item["path"] for item in self.look(noon(1))[day(8)]], ["a.png"])     # as the page was yesterday
 
     def rows_of_seen(self):
         with closing(sqlite3.connect(self.store / "figures.sqlite")) as db:
@@ -924,17 +1085,19 @@ class Recheck(Base):
         with patch.object(figures, "DATALESS", stat.UF_HIDDEN):
             os.chflags(folder / "a.png", stat.UF_HIDDEN)
             self.draw("a.png", data=new)
-            self.assertEqual(self.save(0, "a.png"), "1 saved")
+            self.assertEqual(self.save(0, "a.png"), "2 saved")
             self.assertEqual((folder / "a-2.png").read_bytes(), new)
-            self.assertTrue(self.one()["saved"])            # the copy that can be read counts
+            self.assertEqual([word for _, _, word in self.page()], ["Saved", "Saved"])
 
     def test_renamed_only_in_case_and_drawn_again(self):
+        """The owner sees the saved drawing and the new one, and both can be kept."""
         self.draw("loss.png", 1)
         self.save(0, "loss.png")
         (self.root / "loss.png").rename(self.root / "Loss.png")
         self.draw("Loss.png", 2)
-        self.assertEqual(self.save(0, "Loss.png"), "1 saved")
-        self.assertEqual(list(self.selected().values()), [png(shade=2)])
+        self.assertEqual([(shade, word == "Saved") for _, shade, word in self.page()], [(1, True), (2, False)])
+        self.assertEqual(self.save(0, "loss.png", "Loss.png"), "2 saved")
+        self.assertEqual(self.selected(), {"loss.png": png(shade=1), "Loss-2.png": png(shade=2)})
         self.assertEqual(self.save(0), "None saved")
         self.assertIsNone(self.selected())
 
@@ -947,15 +1110,6 @@ class Recheck(Base):
         self.assertEqual(self.save(2), "None saved")
         self.assertIsNone(self.selected(2))
 
-    def test_an_older_day_renamed_in_case_stays_unticked(self):
-        self.look()
-        self.draw("loss.png", 1, ago=2)
-        self.look()
-        (self.root / "loss.png").rename(self.root / "Loss.png")
-        self.draw("Loss.png", 2)
-        self.save(2)
-        self.assertTrue(self.one(2, "Loss.png")["left_out"])
-
     @unittest.skipIf(os.name == "nt", "modes")
     def test_a_disk_that_refuses_chmod(self):
         self.look()
@@ -966,6 +1120,518 @@ class Recheck(Base):
                 patch.object(figure_days.os, "chmod", side_effect=PermissionError("refused")):
             self.assertEqual(self.save(0, "a.png"), "1 saved")
             self.assertIsNotNone(figure_days.path_of(self.root, self.store, day(2), item["id"]))
+
+
+class Repair(Base):
+    """What the review of version 24 found. Each test says what the owner sees."""
+
+    def move(self, old, new):
+        (self.root / new).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(self.root / old, self.root / new)
+
+    def check(self, at=None):
+        """The five-minute check, on another day with the clock of that day."""
+        figure_days.collect(self.root, self.store, at or time.time())
+
+    def at(self, moment):
+        """The clock of the app stands at this moment."""
+        return patch.object(figure_days.time, "time", lambda: moment)
+
+    # --- 1. a saved picture is never lost ---
+
+    def test_no_click_on_save_loses_the_saved_drawing_of_a_file_that_was_drawn_again(self):
+        """The owner saved loss.png, a script draws it again. The first drawing stays, whatever is ticked, until its own
+        tick is taken away."""
+        self.draw("other.png", 3)
+        self.draw("loss.png", 1)
+        self.save(0, "loss.png")
+        self.draw("loss.png", 2)
+        page = [("other.png", 3, ""), ("loss.png", 1, "Saved"), ("loss.png", 2, "New drawing")]
+        self.assertEqual(self.page(), page)
+        self.assertEqual(self.save(0, ("loss.png", 1)), "1 saved")                  # nothing was changed
+        self.assertEqual(self.selected(), {"loss.png": png(shade=1)})
+        self.assertEqual(self.save(0, ("loss.png", 1), "other.png"), "2 saved")     # another one is ticked
+        self.assertEqual(self.selected(), {"loss.png": png(shade=1), "other.png": png(shade=3)})
+        self.assertEqual(self.save(0, ("loss.png", 2)), "1 saved")                  # the new one instead of the first
+        self.assertEqual(self.selected(), {"loss.png": png(shade=2)})
+
+    def test_a_saved_file_that_was_renamed_and_drawn_again(self):
+        """plot.png is saved and renamed to plot_good.png, and plot.png is drawn again. The tick is at plot_good.png."""
+        self.draw("plot.png", 1)
+        self.save(0, "plot.png")
+        self.move("plot.png", "plot_good.png")
+        self.draw("plot.png", 2)
+        self.draw("third.png", 3)
+        self.assertEqual(self.page(), [("plot_good.png", 1, "Saved"), ("plot.png", 2, ""), ("third.png", 3, "")])
+        self.assertEqual(self.save(0, "plot_good.png", "third.png"), "2 saved")
+        self.assertEqual(self.selected(), {"plot.png": png(shade=1), "third.png": png(shade=3)})
+        self.assertEqual(self.save(0, "plot_good.png", "plot.png"), "2 saved")
+        self.assertEqual(self.selected(), {"plot.png": png(shade=1), "plot-2.png": png(shade=2)})
+
+    def test_a_saved_file_that_was_moved_over_another_saved_one(self):
+        """Both stay on the page with a tick, both as x.png. Taking one tick away takes out that one."""
+        self.draw("x.png", 1)
+        self.draw("y.png", 2)
+        self.save(0, "x.png", "y.png")
+        self.move("y.png", "x.png")
+        self.assertEqual(self.page(), [("x.png", 1, "Saved"), ("x.png", 2, "Saved")])
+        self.draw("z.png", 3)
+        self.assertEqual(self.save(0, "x.png", "z.png"), "3 saved")
+        self.assertEqual(self.selected(), {"x.png": png(shade=1), "y.png": png(shade=2), "z.png": png(shade=3)})
+        self.assertEqual(self.save(0, ("x.png", 1), "z.png"), "2 saved")
+        self.assertEqual(self.selected(), {"x.png": png(shade=1), "z.png": png(shade=3)})
+
+    def test_a_script_that_keeps_the_drawing_before(self):
+        """Each run moves plot.png to plot_prev.png. The one that was saved in between is there after a month."""
+        for shade in range(1, 6):
+            if shade > 1:
+                self.move("plot.png", "plot_prev.png")
+            self.draw("plot.png", shade)
+            self.page()
+            if shade == 2:
+                self.save(0, "plot.png")
+        self.assertEqual(self.page(), [("plot.png", 2, "Saved"), ("plot_prev.png", 4, ""), ("plot.png", 5, "New drawing")])
+        self.check(noon(-20))
+        with self.at(noon(-20)):
+            self.assertEqual(self.page(), [("plot.png", 2, "Saved")])
+        self.assertEqual(self.selected(), {"plot.png": png(shade=2)})
+
+    def test_a_file_that_was_renamed_after_the_page_was_read(self):
+        """The page still shows the old name. Its tick, and the tick that is taken away, mean the same picture."""
+        self.draw("a.png", 1)
+        self.draw("b.png", 2)
+        self.save(0, "a.png")
+        keep, drop = self.ticks(0, "b.png")
+        self.move("a.png", "one.png")
+        self.move("b.png", "two.png")
+        shutil.rmtree(self.store / "copies")                # the moved file is the only place that has it
+        self.assertEqual(figure_days.save(self.root, self.store, TODAY, keep, drop), "1 saved")
+        self.assertEqual(self.selected(), {"two.png": png(shade=2)})
+        self.assertEqual(self.page(), [("one.png", 1, ""), ("two.png", 2, "Saved")])
+
+    def test_two_saved_files_with_one_content(self):
+        """The installed version saved each file. The owner sees every copy, and can take out each by itself."""
+        for path in ("a.png", "copy/a.png"):
+            self.draw(path, 1)
+        self.save(0, "a.png")
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db, db:
+            db.execute("INSERT INTO saved VALUES (?,?,?,?)", (TODAY, "copy--a.png", "copy/a.png", figure_days.blob(png(shade=1))))
+        folder = self.root / "selected_figures" / TODAY
+        (folder / "copy--a.png").write_bytes(png(shade=1))
+        self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("copy/a.png", 1, "Saved")])
+        self.assertEqual(self.save(0, "a.png"), "1 saved")
+        self.assertEqual(sorted(self.selected()), ["a.png"])
+        (self.root / "a.png").unlink()
+        self.assertEqual(self.page(), [("copy/a.png", 1, "Saved")])         # the tick goes where the picture is
+
+    def test_a_list_of_the_installed_version(self):
+        """The installed one noted its last check only as "yes", and a list of figures that were left out. What was
+        saved with it is shown as saved, also when it was drawn again."""
+        first, second, third = (figure_days.blob(png(shade=shade)) for shade in (1, 2, 3))
+        for name, shade in (("a.png", 1), ("b.png", 2)):
+            self.draw(name, shade, ago=2)
+            self.draw(f"selected_figures/{day(2)}/{name}", shade)
+        self.draw("c.png", 3, ago=1)
+        self.store.mkdir()
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db, db:
+            for table in ("files(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, oid TEXT)",
+                          "seen(oid TEXT, path TEXT, at REAL, uncommitted INTEGER, PRIMARY KEY(oid, path))",
+                          "history(oid TEXT, path TEXT, at REAL, local INTEGER, PRIMARY KEY(oid, path))",
+                          "saved(day TEXT, name TEXT, path TEXT, oid TEXT, PRIMARY KEY(day, name, oid, path))",
+                          "left_out(day TEXT, path TEXT, PRIMARY KEY(day, path))",
+                          "meta(key TEXT PRIMARY KEY, value TEXT)", "born(oid TEXT PRIMARY KEY, at REAL) WITHOUT ROWID"):
+                db.execute("CREATE TABLE " + table)
+            for path, oid, ago in (("a.png", first, 2), ("b.png", second, 2), ("c.png", third, 1)):
+                info = (self.root / path).stat()
+                db.execute("INSERT INTO files VALUES (?,?,?,?)", (path, info.st_size, info.st_mtime_ns, oid))
+                db.execute("INSERT INTO seen VALUES (?,?,?,1)", (oid, path, noon(ago)))
+            db.executemany("INSERT INTO saved VALUES (?,?,?,?)", [(day(2), "a.png", "a.png", first), (day(2), "b.png", "b.png", second)])
+            db.execute("INSERT INTO left_out VALUES (?,?)", (day(1), "c.png"))
+            db.executemany("INSERT INTO meta VALUES (?,?)", [("checked", "yes"), (f"made/selected_figures/{day(2)}", "yes")])
+        self.draw("b.png", 4)
+        self.assertEqual(self.page(2), [("a.png", 1, "Saved"), ("b.png", 2, "Saved")])
+        self.assertEqual((self.page(1), self.page()), ([("c.png", 3, "")], [("b.png", 4, "")]))
+        self.assertEqual(self.save(2, "a.png"), "1 saved")
+        self.assertEqual(self.selected(2), {"a.png": png(shade=1)})
+
+    # --- 2 and 11. a list that is busy ---
+
+    def test_a_busy_list_is_neither_an_empty_page_nor_one_without_ticks(self):
+        """The owner sees "Busy, try again" over the page as it was. Save answers the same and changes nothing."""
+        self.draw("a.png", 1)
+        self.draw("b.png", 2)
+        self.save(0, "a.png")
+        keep, drop = self.ticks(0, "b.png")
+        connect = sqlite3.connect
+        with closing(connect(self.store / "figures.sqlite")) as other, \
+                patch.object(figure_days.sqlite3, "connect", lambda path, timeout: connect(path, timeout=.01)):
+            other.execute("BEGIN EXCLUSIVE")
+            for ask in (lambda: figure_days.look(self.root, self.store), self.page,
+                        lambda: figure_days.path_of(self.root, self.store, TODAY, keep[0])):
+                with self.assertRaisesRegex(figure_days.Busy, "^Busy, try again$"):
+                    ask()
+            self.assertEqual(figure_days.save(self.root, self.store, TODAY, keep, drop), "Busy, try again")
+            other.rollback()
+        self.assertEqual(self.selected(), {"a.png": png(shade=1)})
+        self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("b.png", 2, "")])
+
+    # --- 3. a picture that was deleted, and the PDF beside it ---
+
+    def test_a_deleted_picture_does_not_hide_the_pdf_beside_it(self):
+        """loss.png is deleted, loss.pdf is there. The owner sees the PDF."""
+        self.draw("out/loss.png", 1)
+        self.draw("out/loss.pdf", data=pdf())
+        self.assertEqual(self.paths(), ["out/loss.png"])
+        self.check()
+        (self.root / "out/loss.png").unlink()
+        self.assertIn("out/loss.pdf", self.paths())
+        self.draw("out/loss.png", 2)
+        self.assertEqual(self.paths(), ["out/loss.png"])
+
+    # --- 4. a saved picture opens from its copy ---
+
+    def test_a_saved_picture_opens_and_has_its_small_picture_after_a_month(self):
+        """The original was drawn again, Git does not know it. A click opens the saved drawing, from a file of its own."""
+        self.check()
+        self.draw("a.png", 1)
+        self.save(0, "a.png")
+        self.draw("a.png", 2)
+        figure_days.wait_pictures()
+        self.check(noon(-20))
+        self.assertEqual([file.stem for file in (self.store / "copies").iterdir()], [])
+        with self.at(noon(-20)), patch.object(figure_days, "shrink", shutil.copyfile):
+            item = self.one()
+            opened = Path(figure_days.path_of(self.root, self.store, TODAY, item["id"]))
+            self.assertEqual(opened.read_bytes(), png(shade=1))
+            self.assertNotIn(self.root, opened.parents)     # what a program writes there does not change what was saved
+            found, = self.look(noon(-20))[TODAY]
+            small = self.tmp / "small.png"
+            figure_days.make_picture(self.root, self.store, found, small)
+            self.assertEqual(small.read_bytes(), png(shade=1))
+
+    def test_a_small_picture_shows_the_drawing_of_its_tile(self):
+        """A script draws a.png again in the moment in which its small picture is made. The owner never sees the new
+        drawing on the tile of the saved one."""
+        self.check()
+        self.draw("a.png", 1)
+        self.save(0, "a.png")
+        figure_days.wait_pictures()
+        for file in (self.store / "pictures").glob("*.png"):
+            file.unlink()
+
+        def shrink(source, target):
+            if source == self.root / "a.png":
+                self.draw("a.png", 2)
+            shutil.copyfile(source, target)
+        with patch.object(figure_days.sys, "platform", "darwin"), patch.object(figure_days, "shrink", shrink):
+            for expected in ({}, {1: 1, 2: 2}):
+                self.page()
+                figure_days.wait_pictures()
+                pictures = {self.shade(item): item["picture"] for item in figure_days.of_day(self.root, self.store, TODAY)}
+                figure_days.wait_pictures()
+                self.assertEqual({shade: next(n for n in (1, 2) if Path(file).read_bytes() == png(shade=n))
+                                  for shade, file in pictures.items() if file}, expected)
+
+    def test_what_was_ticked_is_saved_although_another_file_took_its_place(self):
+        """A script moves plot.png to plot_prev.png while the owner picks. The drawing that they ticked is saved, also when
+        the check came in between. Then the page shows both."""
+        self.check(noon(1) - 7200)
+        for path, shade, at in (("plot_prev.png", 1, -3600), ("plot.png", 2, -1800)):
+            os.utime(self.draw(path, shade), (noon(1) + at,) * 2)
+        with self.at(noon(1)):
+            self.check(noon(1))
+            ticked = self.ticks(1, "plot_prev.png")
+        self.move("plot.png", "plot_prev.png")
+        self.check(noon(1) + 60)
+        with self.at(noon(1) + 120):
+            self.assertEqual(figure_days.save(self.root, self.store, day(1), *ticked), "1 saved")
+            self.assertEqual(self.page(1), [("plot_prev.png", 1, "Saved"), ("plot_prev.png", 2, "New drawing")])
+        self.assertEqual(self.selected(1), {"plot_prev.png": png(shade=1)})
+
+    # --- 5. what comes to a path on a later day ---
+
+    def test_a_drawing_of_yesterday_moved_over_another_of_yesterday(self):
+        """Today run2/loss.png is moved over loss.png, and run2/err.png over err.png. The page of yesterday shows all
+        four, and each can be saved all week."""
+        with self.at(noon(1) + 60):
+            self.check()
+            for path, shade, second in (("run2/loss.png", 4, 0), ("loss.png", 5, 30), ("err.png", 6, 0), ("run2/err.png", 7, 30)):
+                os.utime(self.draw(path, shade), (noon(1) + second,) * 2)
+            self.check(noon(1) + 60)
+        for path in ("loss.png", "err.png"):
+            self.move("run2/" + path, path)
+        for moment in (NOW, NOW + 3600, noon(-5), noon(-6) + 11 * 3600):      # until the evening of the last day
+            self.check(moment)
+            with self.at(moment):
+                self.assertEqual(self.page(1), [("err.png", 6, ""), ("loss.png", 4, ""), ("err.png", 7, ""), ("loss.png", 5, "")])
+        self.assertEqual(self.save(1, ("loss.png", 5)), "1 saved")
+        self.assertEqual(self.selected(1), {"loss.png": png(shade=5)})
+        self.assertIn(("loss.png", 4, "New drawing"), self.page(1))         # it came to that place later
+        self.save(1, ("loss.png", 4))
+        self.assertIn(("loss.png", 5, ""), self.page(1))                    # the earlier one is not new
+        self.assertEqual(self.page(), [])
+        self.check(noon(-7))
+        self.assertEqual(self.table("stood"), [])
+
+    def test_a_file_of_yesterday_that_comes_from_elsewhere(self):
+        """As the test before, with a file that the app never saw, for example from a computer that calculates."""
+        with self.at(noon(1) + 60):
+            self.check()
+            self.draw("loss.png", 5, ago=1)
+            self.check(noon(1) + 60)
+            self.check(noon(1) + 7200)
+        os.utime(self.draw("loss.png", 6), (noon(1) + 3600,) * 2)
+        self.assertEqual(self.page(1), [("loss.png", 5, ""), ("loss.png", 6, "")])
+        self.draw("loss.png", 7)                            # both are replaced
+        self.assertEqual(self.page(1), [("loss.png", 5, ""), ("loss.png", 6, "")])
+        self.assertEqual(self.page(), [("loss.png", 7, "")])
+
+    def test_the_last_drawing_before_midnight_is_the_one_of_the_day(self):
+        """A figure drawn again just before midnight is seen just after it. Yesterday has one entry, the last one."""
+        midnight = figures.midnight(TODAY)
+        self.check(midnight - 1200)
+        for shade, drawn, seen in ((1, -900, -600), (2, -120, 180)):
+            os.utime(self.draw("loss.png", shade), (midnight + drawn,) * 2)
+            self.check(midnight + seen)
+        self.assertEqual(self.page(1), [("loss.png", 2, "")])
+        self.draw("loss.png", 3)
+        self.assertEqual((self.page(1), self.page()), ([("loss.png", 2, "")], [("loss.png", 3, "")]))
+
+    def test_a_script_that_goes_back_to_an_earlier_drawing(self):
+        """Yesterday 1, 2 and again 1. Today it is drawn anew. The page of yesterday shows 1, what was there at night."""
+        with self.at(noon(1)):
+            self.check()
+        for hour, shade in enumerate((1, 2, 1)):
+            os.utime(self.draw("plot.png", shade), (noon(1) + 3600 * hour,) * 2)
+            self.check(noon(1) + 3600 * hour + 60)
+        self.draw("plot.png", 3)
+        self.assertEqual((self.page(1), self.page()), ([("plot.png", 1, "")], [("plot.png", 3, "")]))
+        self.check(NOW + 3600)
+        self.assertEqual(self.page(1), [("plot.png", 1, "")])           # its private copy is there too
+
+    def table(self, name):
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db:
+            return db.execute("SELECT * FROM " + name).fetchall()
+
+    # --- 8 and 9. what is only in the cloud ---
+
+    @contextmanager
+    def cloud(self):
+        """A flag stands for "only in the cloud". Gives the files that were read and the folders that were looked into
+        all the same: there the real app waits for the network."""
+        waited, lstat, whole = [], os.lstat, Path.read_bytes
+
+        def far(path):
+            try:
+                return bool(lstat(path).st_flags & stat.UF_HIDDEN)
+            except OSError:
+                return False
+
+        def look_at(path, *args, **kwargs):
+            waited.extend(folder.name for folder in Path(path).parents if self.root in folder.parents and far(folder))
+            return lstat(path, *args, **kwargs)
+
+        def read_bytes(path):
+            if far(path):
+                waited.append(path.name)
+                os.chflags(path, 0)                 # it comes back
+            return whole(path)
+        with patch.object(figures, "DATALESS", stat.UF_HIDDEN), patch.object(os, "lstat", look_at), \
+                patch.object(Path, "read_bytes", read_bytes):
+            yield waited
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for the cloud")
+    def test_neither_the_page_nor_its_small_pictures_wait_for_the_cloud(self):
+        """The owner sees every figure at once, without a small picture where only the cloud has it. Removing the
+        project waits for a small picture that is being made, so that must not wait either."""
+        self.draw("gone.png", 1, ago=3)
+        self.draw("results/run/b.png", 2)
+        self.draw("a.png", 3)
+        self.save(3, "gone.png")
+        (self.root / "gone.png").unlink()
+        self.commit()                               # Git has them, and is not in the cloud
+        self.draw("new.png", 4)
+        self.look()
+        shutil.rmtree(self.store / "copies")
+        for path in ("a.png", "new.png", "results", f"selected_figures/{day(3)}"):
+            os.chflags(self.root / path, stat.UF_HIDDEN)
+        today = [("a.png", 3, ""), ("results/run/b.png", 2, ""), ("new.png", 4, "")]
+        with self.cloud() as waited, patch.object(figure_days, "shrink", shutil.copyfile):
+            for system in ("linux", "darwin"):
+                with patch.object(figure_days.sys, "platform", system):
+                    self.assertEqual((self.page(3), self.page()), ([("gone.png", 1, "Saved")], today))
+                    figure_days.wait_pictures()
+                    small = {item["path"]: item["picture"] for item in figure_days.of_day(self.root, self.store, TODAY)}
+                    self.assertEqual([path for path in small if small[path]], ["a.png", "results/run/b.png"])
+            self.assertEqual(waited, [])
+            # Only what the owner asks for brings a file back: here one click on Save. Then it has its picture too.
+            self.assertEqual(self.save(0, "new.png"), "1 saved")
+            self.assertEqual(waited, ["new.png"])
+            self.page()
+            figure_days.wait_pictures()
+            self.assertEqual(Path(self.one(path="new.png")["picture"]).read_bytes(), png(shade=4))
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for the cloud")
+    def test_a_file_that_comes_from_the_cloud_is_compared(self):
+        """Another computer drew a.png again, and only the cloud has it. Save writes the drawing that the owner ticked."""
+        self.draw("a.png", 1)
+        self.commit()
+        keep, drop = self.ticks(0, "a.png")
+        os.chflags(self.draw("a.png", 2), stat.UF_HIDDEN)
+        with self.cloud() as waited:
+            self.assertEqual(figure_days.save(self.root, self.store, TODAY, keep, drop), "1 saved")
+            self.assertEqual(waited, ["a.png"])
+        self.assertEqual(self.selected(), {"a.png": png(shade=1)})
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for the cloud")
+    def test_saved_pictures_of_an_old_day_that_are_only_in_the_cloud(self):
+        """After a month the owner still sees them as saved. Save says "2 saved", for nothing that was asked failed."""
+        for shade, path in enumerate(("a.png", "b.png", "c.png"), 1):
+            self.draw(path, shade)
+        self.save(0, "a.png", "b.png", "c.png")
+        for shade, path in enumerate(("a.png", "b.png", "c.png"), 4):
+            self.draw(path, shade)
+        folder = self.root / "selected_figures" / TODAY
+        for path in ("a.png", "b.png"):
+            os.chflags(folder / path, stat.UF_HIDDEN)
+        self.check(noon(-20))
+        with self.cloud() as waited, self.at(noon(-20)):
+            self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("b.png", 2, "Saved"), ("c.png", 3, "Saved")])
+            self.assertEqual(self.save(0, "a.png", "b.png"), "2 saved")
+            self.assertEqual(self.save(0, "a.png"), "1 saved, 1 failed")      # b.png cannot be compared now, and stays
+            self.assertEqual(waited, [])
+            self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("b.png", 2, "Saved")])
+        self.assertEqual(sorted(self.selected()), ["a.png", "b.png"])
+
+    # --- 13. a file that is there already ---
+
+    def test_a_picture_that_is_in_the_folder_already_shows_as_saved_after_save(self):
+        """After a lost list, or when the owner put it there by hand. It is not written twice, and as the app cannot
+        tell whose file it is, it only loses its tick when that is taken away."""
+        self.draw("a.png", 1)
+        self.save(0, "a.png")
+        shutil.rmtree(self.store)
+        self.assertEqual(self.page(), [("a.png", 1, "")])
+        self.assertEqual(self.save(0, "a.png"), "1 saved")
+        self.assertEqual((self.page(), self.selected()), ([("a.png", 1, "Saved")], {"a.png": png(shade=1)}))
+        self.assertEqual(self.save(0), "None saved")
+        self.assertEqual((self.page(), self.selected()), ([("a.png", 1, "")], {"a.png": png(shade=1)}))
+        (self.root / "selected_figures" / TODAY / "a.png").unlink()
+        self.save(0, "a.png")
+        self.save(0)                                        # this one the app wrote itself
+        self.assertEqual(self.selected(), {})
+
+    # --- 14. a saved copy that the owner changed ---
+
+    def test_a_saved_picture_of_an_old_day_that_the_owner_drew_on(self):
+        """It is the owner's file now. The page of the old day does not offer the drawing again, the week is over. If it
+        was saved once more in the week, its tick stands for that copy only."""
+        self.draw("a.png", 1)
+        self.draw("b.png", 2)
+        self.save(0, "a.png", "b.png")
+        copy = self.root / "selected_figures" / TODAY / "a.png"
+        copy.write_bytes(b"with an arrow")
+        self.assertEqual(self.page(), [("a.png", 1, ""), ("b.png", 2, "Saved")])
+        with self.at(noon(-20)):
+            self.assertEqual(self.page(), [("b.png", 2, "Saved")])
+        self.save(0, "a.png", "b.png")
+        self.assertEqual(sorted(self.selected()), ["a-2.png", "a.png", "b.png"])
+        with self.at(noon(-20)):
+            self.assertEqual(self.page(), [("a.png", 1, "Saved"), ("b.png", 2, "Saved")])
+            self.assertEqual(self.save(0), "None saved")
+        self.assertEqual(self.selected(), {"a.png": b"with an arrow"})
+
+    def test_a_drawing_whose_saved_copy_was_changed_is_shown_once(self):
+        """The same picture lies at two places. The owner saves it, draws on the copy, and saves it again."""
+        self.draw("a.png", 1)
+        self.save(0, "a.png")
+        self.move("a.png", "old/a.png")
+        self.draw("old/b.png", 1)
+        (self.root / "selected_figures" / TODAY / "a.png").write_bytes(b"with an arrow")
+        self.assertEqual(self.page(), [("old/a.png", 1, "")])
+        self.assertEqual(self.save(0, "old/a.png"), "1 saved")
+        self.assertEqual(self.page(), [("old/a.png", 1, "Saved")])
+        self.assertEqual(self.selected(), {"a.png": b"with an arrow", "a-2.png": png(shade=1)})
+
+    # --- 18. rules that no test held ---
+
+    def test_legal_and_a3_pages_are_documents(self):
+        for name, sheet in dict(legal=(612, 1008), legal_wide=(1008, 612), a3=(841.89, 1190.55), a3_wide=(1190.55, 841.89)).items():
+            self.draw(f"out/{name}.pdf", data=pdf(*sheet))
+        self.draw("out/plot.pdf", data=pdf(612, 1000))
+        self.assertEqual(self.paths(), ["out/plot.pdf"])
+
+    def test_a_document_is_read_once(self):
+        """A paper of many pages is not read at each check."""
+        self.draw("out/paper.pdf", data=pdf(pages=9))
+        self.check()
+        with patch.object(figure_days, "drawing", side_effect=AssertionError("read again")):
+            for _ in range(3):
+                self.check()
+                self.assertEqual(self.known(), ["out/paper.pdf"])
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for iCloud")
+    def test_a_check_brings_back_300_mb_at_most(self):
+        """The small ones first, and none that would be too much."""
+        for size, name in ((100, "a.png"), (300, "c.png"), (200, "b.png")):
+            os.chflags(self.draw(name, data=bytes(size)), stat.UF_HIDDEN)
+        asked = []
+        with patch.object(figures, "DATALESS", stat.UF_HIDDEN), patch.object(figure_days, "COPY_PROJECT", 599):
+            figure_days.collect(self.root, self.store, NOW, asked.extend)
+        self.assertEqual([Path(file).name for command in asked for file in command[1:]], ["a.png", "b.png"])
+
+    # --- 6, 7 and 15. very many files, and a folder that was skipped ---
+
+    def test_what_git_holds_in_prior_gets_its_own_day_after_the_update(self):
+        """The installed version skipped these folders. After the update the owner finds a plot of two days ago on that
+        day, and not among the new ones of today, although the file came today."""
+        path = ".research/previews/topic/prior/grid.png"
+        self.draw(path, 1)
+        self.commit(ago=2)
+        with patch.object(figures, "WORKING", figures.WORKING | {"prior"}), patch.object(figure_days, "RULE", "2"):
+            self.assertEqual(self.look(), {})
+        self.assertEqual((self.page(2), self.page()), ([(path, 1, "")], []))
+
+    def test_a_very_large_folder_still_shows_the_new_figures(self):
+        """The walk alone takes longer than the time for reading. The newest come first, the rest at the next check."""
+        clock, walk, look_at = [0], figures.files, figure_days.plain
+
+        def files(*args):
+            clock[0] += 60
+            yield from walk(*args)
+
+        def plain(path):
+            clock[0] += .3
+            return look_at(path)
+        for number in range(5):
+            os.utime(self.draw(f"plot{number}.png", number), (NOW - 100 + number,) * 2)
+        with patch.object(figures, "files", files), patch.object(figure_days, "plain", plain), \
+                patch.object(figure_days.time, "monotonic", lambda: clock[0]):
+            figure_days.collect(self.root, self.store, NOW)
+            self.assertEqual(self.known(), ["plot2.png", "plot3.png", "plot4.png"])
+            figure_days.collect(self.root, self.store, NOW)
+        self.assertEqual(self.known(), [f"plot{number}.png" for number in range(5)])
+
+    def known(self):
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db:
+            return [path for path, in db.execute("SELECT path FROM files ORDER BY path")]
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "a flag stands in for iCloud")
+    def test_a_check_asks_for_some_of_very_many_files_in_icloud(self):
+        """With 45 000 names no program starts, and the clean-up of the check was skipped."""
+        for number in range(5):
+            os.chflags(self.draw(f"plot{number}.png", number), stat.UF_HIDDEN)
+        asked = []
+
+        def fetch(commands):
+            asked.append([file for command in commands for file in command[1:]])
+            for file in asked[-1]:
+                os.chflags(file, 0)
+        with patch.object(figures, "DATALESS", stat.UF_HIDDEN), patch.object(figure_days, "FETCH_FILES", 3):
+            for _ in range(3):
+                figure_days.collect(self.root, self.store, NOW, fetch)
+        self.assertEqual([len(files) for files in asked], [3, 2])
+        self.assertEqual(self.paths(), [f"plot{number}.png" for number in range(5)])
 
 
 class Pictures(Base):
@@ -995,7 +1661,9 @@ class Pictures(Base):
         self.draw("big.png", data=png(3000, 2000))
         with patch.object(figure_days.sys, "platform", "linux"):
             found = {item["name"]: item["picture"] for item in figure_days.of_day(self.root, self.store, TODAY)}
+            newest = figure_days.newest_picture(self.root, self.store, self.root / "small.png", NOW)
         self.assertEqual(found, {"small.png": str(self.root / "small.png"), "big.png": None})
+        self.assertEqual(newest, str(self.root / "small.png"))      # the one of the Live Monitor
 
 
 if __name__ == "__main__":

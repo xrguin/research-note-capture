@@ -75,6 +75,14 @@ class CliDiagnostics(unittest.TestCase):
                 self.assertNotIn(self.SECRET, message)
                 self.assertIsNone(failure.exception.__cause__)
 
+    def test_no_command_attaches_a_figure(self):
+        with tempfile.TemporaryDirectory(prefix="pm-cli-figure-") as temp:
+            for choice in ("latest", "claude", "1"):
+                done = subprocess.run([sys.executable, "-I", "-B", str(gui.INSTALLER), "--attach-to-chat", choice],
+                                      cwd=temp, capture_output=True, encoding="utf-8", timeout=60)
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertIn("invalid choice", done.stderr)
+
     def test_trusted_helper_uses_utf8_and_keeps_success_output(self):
         args = ("--project", "Fictional")
         with patch.object(gui.subprocess, "run", return_value=subprocess.CompletedProcess(

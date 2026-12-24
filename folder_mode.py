@@ -127,9 +127,8 @@ class Status:
         needed = {*waiting, *aside}
         if self.periods:
             needed |= {seq for seq, in hooks.uncovered(chats)}  # they wait for their reply
-        # A person sent these by hand, in the terminal. The next check needs them.
-        needed |= {json.loads(pub.control(sender.CHAT_GRANT) or "[0]")[0],
-                   json.loads(pub.control(sender.EXTRA_GRANT) or "[[0]]")[0][0]}
+        # A person sent this one by hand, in the terminal. The next check needs it.
+        needed.add(json.loads(pub.control(sender.CHAT_GRANT) or "[0]")[0])
         old = {seq for seq, in chats.execute("SELECT seq FROM turns WHERE question>'' OR reply>''")} - needed
         return waiting, aside, old
 

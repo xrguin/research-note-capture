@@ -42,7 +42,7 @@ BUDGET = 10             # seconds that the requests of one run may take together
 REQUEST_SECONDS = 5
 MINUTE = 60
 OLDER_SECONDS = 86400   # an older website is asked again after a day
-KEEP_SECONDS = 60 * 86400
+KEEP_SECONDS = 30 * 86400       # as long as the Research page shows a day
 IDLE_SECONDS = 900      # a status older than this counts as idle
 SKEW_SECONDS = 120      # a clock that differs less from the website's is left alone
 MAX_ANSWER = 4 * 1024 * 1024
@@ -383,7 +383,7 @@ def checked(status):
 
 
 def stored(state, now):
-    """The copies of a file that are not older than 60 days, each checked."""
+    """The copies of a file that are not older than 30 days, each checked."""
     kept = state.get("statuses")
     kept = kept.values() if isinstance(kept, dict) else []
     skew = state.get("skew") if count(state.get("skew"), -LAST_TIME) else 0

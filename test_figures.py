@@ -66,7 +66,8 @@ class Figures(unittest.TestCase):
 
     def test_which_files_are_figures(self):
         self.assertIsNone(self.newest())
-        for name in ("paper.pdf", "notes.txt", ".hidden/a.png", ".research/a.png", "previews/a.png",
+        for name in ("paper.pdf", "notes.txt", ".hidden/a.png", ".research/a.png", ".research/previews/x/render/a.png",
+                     "previews/tmp/a.png",
                      "selected_figures/a.png", "node_modules/a.png", "venv/a.png", "env3/a.png", ".dot.png",
                      ".research/health/figs/a.png"):
             self.put(name)
@@ -76,7 +77,8 @@ class Figures(unittest.TestCase):
         os.symlink(self.base, self.root / "linked")
         self.assertIsNone(self.newest())
         for age, name in enumerate(("a.mp4", "a.gif", "a.svg", "a.jpeg", "a.JPG", "out/a.png",
-                                    "figures/deep/paper.pdf", ".research/runs/r1/loss.png")):
+                                    "figures/deep/paper.pdf", ".research/previews/x/a.png", "render/a.png",
+                                    ".research/runs/r1/loss.png")):
             with self.subTest(name=name):
                 self.put(name, age=100 - age)
                 self.assertEqual(self.newest(), name)

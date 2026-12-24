@@ -161,6 +161,7 @@ def manifest(root):
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
     "f641afde7171b7e9d43ca72e56dbbf8d5b18c503445a9ef38c290c0112be4fa5": "d310a45",   # on one computer only
+    "adf589f861e0afc9bc80ab3fc0cd54e90df56245514c17f6199db5971df84cee": "ace2d53",   # on the same computer
     "520a4833b0a114dadeb3e2d8478cebfaebf686c6b475ce46c1df5386c0803a71": "de3dc1b",
     "f69a0c8b8fe0908d862c0194b445c161e0bff0fc28cf227d2ef74336737e2fcb": "108c339",
     "d20560adb0061fb54da6b29d1f1c7a8d060d507a58ccafab7cfc04630f324d6e": "1540ac0",
@@ -436,7 +437,7 @@ def _swap_verified(stage, target, previous, backup):
     except PermissionError as exc:
         if (setup.native_platform() == "windows" and getattr(exc, "winerror", None) == 32
                 and PREVIOUS.get(map_digest(previous["files"])) in (
-                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b", "d310a45")):
+                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b", "d310a45", "ace2d53")):
             return _replace_in_directory(stage, target, previous, backup)
         raise
     try:

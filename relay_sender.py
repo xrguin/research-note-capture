@@ -109,7 +109,7 @@ def request(origin, action, secret, data, before=None):
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
                            "auto-check", "auto-chat", "chat-status", "folder-choice",
-                           "attachment", "pair-status", "connect-project", "allow-future-discussion"))
+                           "pair-status", "connect-project", "allow-future-discussion"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_default_certs()
@@ -122,7 +122,7 @@ def request(origin, action, secret, data, before=None):
         connection = http.client.HTTPSConnection(host, timeout=10 if action == "folder-choice" else 60, context=context)
         connection.debuglevel = 0
         body = encode(data).encode("utf-8")
-        require(len(body) <= (720000 if action == "attachment" else 98304))
+        require(len(body) <= 98304)
         connection.connect()
         if before:
             before()
@@ -617,15 +617,9 @@ def send_once(*, settings_only=False, scope=None, require_desktop=False, only=No
                 except sender.ERRORS:
                     info["archive"] = "unconfirmed"
                     info["unconfirmed"] = True
-                if summary_clear and not info.get("unconfirmed"):
-                    try:
-                        import chat_extras
-                        extra = chat_extras.deliver(project, account, origin, token, version)
-                        if extra:
-                            info["attachment"] = extra
-                    except sender.ERRORS:
-                        info["attachment"] = "unconfirmed"
-                        info["unconfirmed"] = True
+                with suppress(*sender.ERRORS):
+                    import chat_extras
+                    chat_extras.drop(project)
     # Release the registry between pages, especially while waiting for the
     # device rate window. Every continuation rechecks the original pins.
     drain_chats(drains, scope, deadline)
@@ -875,7 +869,7 @@ def automatic_consent(root, choice):
                     pub.set_control(sender.AUTO_GRANT, "")
                     pub.set_control(sender.AUTO_WINDOW, "")
                     pub.set_control(sender.EXTRA_GRANT, "")
-                    print("Automatic sharing off. Pending attachment cancelled. Individual chat reviews unchanged.")
+                    print("Automatic sharing off. Individual chat reviews unchanged.")
                     return
                 origin, = db.execute("SELECT origin FROM relay WHERE confirmed=1").fetchone()
                 require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])

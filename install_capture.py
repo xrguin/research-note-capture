@@ -507,8 +507,8 @@ if __name__ == "__main__":
     mode.add_argument("--hooks", choices=("preview", "enable", "status", "latest", "disable"),
                       help="manage optional, project-local recording of submitted prompts and replies")
     mode.add_argument("--receive-hook", nargs=2, help=argparse.SUPPRESS)
-    mode.add_argument("--attach-to-chat", metavar="APP|latest|NUMBER|status|cancel",
-                      help="privately select a PNG or references for a verified chat, or check/cancel")
+    mode.add_argument("--attach-to-chat", choices=("status", "cancel"),
+                      help="check or cancel a figure that version 23 queued. Figures stay on this computer")
     mode.add_argument("--archive-exchange", metavar="APP|latest|NUMBER|status|cancel",
                       help="privately review one hook exchange for a future delivery, or check/cancel it")
     mode.add_argument("--auto-archive", choices=("enable","disable","status"),
@@ -602,7 +602,7 @@ if __name__ == "__main__":
         parser.exit(1, "Missing time zone data for America/Indiana/Indianapolis.\n")
     except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyError, subprocess.SubprocessError, EOFError) as exc:
         if args.attach_to_chat is not None:
-            parser.exit(1, "Attachment unavailable. Check the verified chat, file, references and sharing status.\n")
+            parser.exit(1, "Attachment status unavailable. Check that this folder is registered.\n")
         if args.allow_future_discussion is not None:
             parser.exit(1, "Discussion permission unconfirmed. Check the registered folder, pairing and keyring. "
                         "Retry this command in your own terminal. Do not unregister.\n")

@@ -602,7 +602,7 @@ class Service:
         try:
             result=self.session.handle(data)
             reply={"id":number,"data":result}
-        except (Problem,self.session.api.GuiError) as exc:
+        except (Problem,self.session.api.GuiError,figure_days.Busy) as exc:
             result,reply={},{"id":number,"error":str(exc)}
         except (Exception,SystemExit):
             result,reply={},{"id":number,"error":"The folder state is unavailable. Try refreshing."}

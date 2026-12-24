@@ -108,7 +108,7 @@ NOTES = ('Compared three grid sizes and kept the middle one.',
 def figure_of(name, at, **other):
     stem = os.path.splitext(name)[0]
     result = dict(id=f'{zlib.crc32(name.encode()):08x}-{int(at)}', name=name, path=f'results/{stem}{name[len(stem):]}',
-                  at=at, origin='here', saved=False, picture=None, state='', kind=0)
+                  at=at, origin='here', saved=False, new=False, picture=None, state='', kind=0)
     result.update(other)
     return result
 
@@ -365,7 +365,7 @@ class Demo:
         result[1] = [project('k1', at, [entry(at, 'This Mac', 'claude', NOTES[0])], 2,
                              [figure_of('grid_error.png', at + 300, saved=True),
                               figure_of('old_mesh.png', at + 900, kind=2, saved=True, state='gone'),
-                              figure_of('scratch.png', at + 1500, kind=1, left_out=True)])]
+                              figure_of('scratch.png', at + 1500, kind=1)])]
         for back in range(2, days):
             at = noon(back)
             result[back] = [project('k1', at, [entry(at, 'Linux lab', 'claude', NOTES[back % len(NOTES)])],
@@ -406,7 +406,8 @@ class Demo:
         days = []
         for name in sorted(set(self.research_days) | {self.today}, reverse=True):
             found = [p for p in self.research_days.get(name, []) if p['key'] in watched]
-            days.append(dict(day=name, chats=sum(p['chats'] for p in found),
+            known = [p['chats'] for p in found if p['chats'] is not None]
+            days.append(dict(day=name, chats=sum(known) if known or not found else None,
                              entries=sum(len(p['entries']) for p in found),
                              figures=sum(len(p['figures']) for p in found)))
         days = [d for d in days if d['day'] == self.today or d['chats'] or d['entries'] or d['figures']][:60]
@@ -420,7 +421,6 @@ class Demo:
         for figure in project['figures']:
             if figure['id'] in data['keep'] + data['drop']:
                 figure['saved'] = figure['id'] in data['keep']
-                figure['left_out'] = not figure['saved']
         number = len(data['keep'])
         return dict(message=f'{number} saved' if number else 'None saved')
 

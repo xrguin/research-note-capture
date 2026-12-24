@@ -11,7 +11,10 @@ from labpilot.localgit import no_console
 
 ZONE = ZoneInfo("America/Indiana/Indianapolis")
 KINDS = (".png", ".jpg", ".jpeg", ".svg", ".gif", ".mp4")
-SKIPPED = {"previews", "preview", "selected_figures", "node_modules", "__pycache__", "venv", "env", "site-packages"}
+SKIPPED = {"selected_figures", "node_modules", "__pycache__", "venv", "env", "site-packages"}
+PREVIEWS = {"previews", "preview"}
+# Below previews: the pages of a document, and the copies that were made to build it.
+WORKING = {"render", "renders", "build", "clean", "tmp", "temp", "dist", "output", "check-source", "backup"}
 DATALESS = 0x40000000   # macOS: the file is in iCloud only. Reading it would download it.
 # Windows: a symlink and a junction. OneDrive marks its files with other tags, also those that are here.
 LINK_TAGS = (0xA000000C, 0xA0000003)
@@ -36,18 +39,19 @@ def present(info):
 def wanted(folder, name):
     """Whether figures are looked for in this subfolder. folder is the relative path of its parent."""
     if folder == ".research":
-        return name == "runs"
+        return name in ("runs", "previews")
+    if name in WORKING and not PREVIEWS.isdisjoint(folder.split("/")):
+        return False
     return name == ".research" or not (name.startswith(".") or name in SKIPPED)
 
 
-def figure_name(folder, name, under_fig):
+def figure_name(folder, name, any_pdf):
     kind = os.path.splitext(name)[1].lower()
-    return (folder != ".research" and not name.startswith(".")
-            and (kind in KINDS or kind == ".pdf" and under_fig))
+    return folder != ".research" and not name.startswith(".") and (kind in KINDS or kind == ".pdf" and any_pdf)
 
 
-def is_figure(relative):
-    """The same rules for a path that only Git knows."""
+def is_figure(relative, any_pdf=False):
+    """The same rules for a path that only Git knows. A PDF counts in a folder fig…, elsewhere its pages decide."""
     *folders, name = relative.split("/")
     folder, under_fig = "", False
     for part in folders:
@@ -55,11 +59,12 @@ def is_figure(relative):
             return False
         folder = folder + "/" + part if folder else part
         under_fig = under_fig or part.lower().startswith("fig")
-    return figure_name(folder, name, under_fig)
+    return figure_name(folder, name, under_fig or any_pdf)
 
 
-def files(root):
-    """(relative path, stat) of every figure file on this computer."""
+def files(root, every=False):
+    """(relative path, stat) of every figure file on this computer. With every also of each PDF, and of the files
+    that are only in the cloud."""
     stack = [("", False)]
     while stack:
         folder, under_fig = stack.pop()
@@ -71,7 +76,7 @@ def files(root):
             name = entry.name
             try:
                 info = entry.stat(follow_symlinks=False)
-                if not present(info):
+                if not (present(info) or every and stat.S_ISREG(info.st_mode)):
                     continue
                 relative = folder + "/" + name if folder else name
                 if stat.S_ISDIR(info.st_mode):
@@ -80,7 +85,7 @@ def files(root):
                     continue
             except OSError:
                 continue
-            if stat.S_ISREG(info.st_mode) and figure_name(folder, name, under_fig):
+            if stat.S_ISREG(info.st_mode) and figure_name(folder, name, under_fig or every):
                 yield relative, info
 
 

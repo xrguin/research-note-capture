@@ -70,10 +70,8 @@ def clear_pairing(db):
     db.execute("UPDATE sender SET id=?",(secrets.token_hex(12),))
 
 
-def stop(root, row, db, *, purge=False):
+def stop(root, row, db):
     with sender.workspace(root/sender.STATE,lock_timeout=3) as (pub,host):
-        require(purge or not pub.control(sender.EXTRA_GRANT),
-                "This folder has a queued attachment. Cancel the attachment first or review permanent deletion.")
         if row:
             account = sender.sender_id(db)
             sender.sharing_stopped(pub, account, row)
@@ -165,7 +163,7 @@ def remove(root, *, expected, purge=False, clear=False, whole=False, approval=No
                 if path in selected:
                     require(selected[path][1]==encode(file_identity(Path(path))),"Selected folder changed.")
                 history.remember(Path(path))
-                stop(Path(path), registered.get(path), db, purge=purge)
+                stop(Path(path), registered.get(path), db)
             goodbye(db, [registered[path] for path in sorted(targets) if path in registered])
             # A failed cleanup leaves the project stopped and the registration available for repair.
             for path in sorted(targets):

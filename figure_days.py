@@ -1,8 +1,11 @@
 """Figures by day: what was seen, what Git knows, private copies, small pictures and saving a selection.
 
 The content is dated, not the file. A content is its Git blob hash, and its day is the earliest of the time the
-app saw it written and the author date of a commit that holds it. Originals are only read, Git only answers, and
-nothing here writes into the research folder except `save`, below selected_figures.
+app saw it written and the author date of a commit that holds it. One entry of the page is one drawing, a content
+at a path, and its tick means that this drawing is saved: a later one of the same file is an entry of its own.
+Originals are only read, Git only answers, and nothing here writes into the research folder except `save`, below
+selected_figures. A figure is offered for a week. What was not saved by then is forgotten: it leaves the page, and
+the copies of the app are deleted.
 """
 from contextlib import closing, suppress
 import ctypes
@@ -20,7 +23,8 @@ import sys
 import threading
 import time
 import unicodedata
-from datetime import datetime
+import zlib
+from datetime import date, timedelta
 
 import desktop_support as desktop
 import figures
@@ -31,12 +35,16 @@ COPY_DAYS = 7
 COPY_FILE = 50 * 1000 * 1000
 COPY_PROJECT = 300 * 1000 * 1000
 READ_SECONDS = .8               # new contents read in one check, the rest waits for the next one
+FETCHERS = 8                    # programs that bring figures back from iCloud at the same time
+FETCH_FILES = 2000              # in one check. The system takes no more than 1 MB of names for a program
 PICTURE_WIDTH = 320
 PLAIN_PIXELS, PLAIN_BYTES = 4_000_000, 4 * 1000 * 1000
 PICTURES_KEPT = 1000
 OPEN_LIMIT = 100 * 1000 * 1000  # versions that pictures may write out, where the system shows them itself
 LOG_SECONDS = 90                # the five-minute check may take longer than a page to read the commits
 POINTER = b"version https://git-lfs.github.com/spec/"
+SHEETS = (595, 842), (612, 792), (612, 1008), (842, 1191)      # A4, Letter, Legal and A3 in points
+RULE = "3"                      # of what is read from Git. Another one: read all commits again
 # Git also knows names that Windows cannot make. A backslash in one would lead out of the store.
 BAD_NAME = re.compile(r'[\\:*?"<>|]') if sys.platform == "win32" else None
 UMASK = None                    # the person's umask, where the service narrowed its own for the private store
@@ -44,12 +52,24 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, oid TEXT);
 CREATE TABLE IF NOT EXISTS seen(oid TEXT, path TEXT, at REAL, uncommitted INTEGER, PRIMARY KEY(oid, path));
 CREATE TABLE IF NOT EXISTS history(oid TEXT, path TEXT, at REAL, local INTEGER, PRIMARY KEY(oid, path));
+CREATE TABLE IF NOT EXISTS stood(oid TEXT, path TEXT, PRIMARY KEY(oid, path));
+CREATE TABLE IF NOT EXISTS replaced(oid TEXT PRIMARY KEY, at REAL);
 CREATE TABLE IF NOT EXISTS saved(day TEXT, name TEXT, path TEXT, oid TEXT, PRIMARY KEY(day, name, oid, path));
-CREATE TABLE IF NOT EXISTS left_out(day TEXT, path TEXT, PRIMARY KEY(day, path));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS born(oid TEXT PRIMARY KEY, at REAL) WITHOUT ROWID;
 """
 FAILURES = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
+
+
+class Busy(Exception):
+    """Another process writes the list just now. Nothing is known, so nothing may be shown as not saved."""
+
+    def __str__(self):
+        return "Busy, try again"
+
+
+def locked(error):
+    return isinstance(error, sqlite3.OperationalError) and "locked" in str(error)
 
 
 def blob(data):
@@ -61,6 +81,29 @@ def same(data, oid):
     return blob(data) == oid or b"\r\n" in data and blob(data.replace(b"\r\n", b"\n")) == oid
 
 
+def drawing(data):
+    """Whether this PDF is a figure and not a document: one page, and not the size of a sheet of paper."""
+    pages, box = 0, None
+    for text in unpacked(data):
+        pages += len(re.findall(rb"/Type\s*/Page(?![A-Za-z])", text))
+        box = box or re.search(rb"/MediaBox\s*\[" + rb"\s*([-+]?(?:\d+\.?\d*|\.\d+))" * 4, text)
+        if pages > 1:
+            return False
+    if pages != 1 or not box:
+        return False
+    left, bottom, right, top = map(float, box.groups())
+    short, long = sorted((abs(right - left), abs(top - bottom)))
+    return all(abs(short - a) > 4 or abs(long - b) > 4 for a, b in SHEETS)
+
+
+def unpacked(data):
+    """The PDF as it is, then each part in which newer programs pack the descriptions of the pages."""
+    yield data
+    for found in re.finditer(rb"/ObjStm\b.{0,500}?stream\r?\n", data, re.S):
+        with suppress(zlib.error):
+            yield zlib.decompressobj().decompress(data[found.end():data.find(b"endstream", found.end())], 4_000_000)
+
+
 def plain(path):
     """The stat of an ordinary file that is on this computer, else None."""
     try:
@@ -70,13 +113,17 @@ def plain(path):
     return info if stat.S_ISREG(info.st_mode) and figures.present(info) else None
 
 
-def away(path, size=None):
-    """Whether this ordinary file is only in the cloud (and has this size)."""
+def away(root, path):
+    """Whether this file, or a folder above it, is only in the cloud. A look into such a folder would wait for it."""
+    if root not in path.parents:
+        return False
+    if away(root, path.parent):
+        return True
     try:
         info = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and not figures.present(info) and size in (None, info.st_size)
+    return (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)) and not figures.present(info)
 
 
 def read(path, oid):
@@ -137,7 +184,7 @@ def committed(root, known, timeout):
         if oid is not None:                 # the path that belongs to the line before
             if merged:
                 token = token[len(prefix):] if token.startswith(prefix) else ""
-            if (oid and at is not None and figures.is_figure(token) and storable(token)
+            if (oid and at is not None and figures.is_figure(token, True) and storable(token)
                     and not (BAD_NAME and BAD_NAME.search(token))):
                 before = found.get((oid, token))
                 found[oid, token] = (min(at, before[0]), local or before[1]) if before else (at, local)
@@ -201,9 +248,10 @@ def read_history(db, root, timeout):
         except ValueError:
             pass                            # a repository without a commit
         stamp = hashlib.sha256(refs).hexdigest()
-        if meta(db, "refs") != stamp:
+        if meta(db, "refs") != stamp or meta(db, "rule") != RULE:
             shallow = git(root, "rev-parse", "--is-shallow-repository").strip().decode("ascii", "replace")
-            known = [] if "true" in (shallow, meta(db, "shallow")) else (meta(db, "tips") or "").split()
+            again = "true" in (shallow, meta(db, "shallow")) or meta(db, "rule") != RULE
+            known = [] if again else (meta(db, "tips") or "").split()
             rows, tips, whole = committed(root, known, timeout)
             stays = {row[0] for row in rows}
             with db:
@@ -216,6 +264,7 @@ def read_history(db, root, timeout):
                                "SET at=MIN(at,excluded.at), local=MAX(local,excluded.local)", rows)
                 meta(db, "tips", " ".join(tips))
                 meta(db, "refs", stamp)
+                meta(db, "rule", RULE)
     except FAILURES:
         pass                                # keep what was read before
     return meta(db, "refs") is not None
@@ -229,28 +278,58 @@ def pointer(path):
         return False
 
 
-def refresh(db, root, store, now, timeout=10):
+def offered_since(now):
+    """Midnight of the oldest day whose figures are offered."""
+    today = date.fromisoformat(figures.day_of(now))
+    return figures.midnight((today - timedelta(days=COPY_DAYS)).isoformat())
+
+
+def refresh(db, root, store, now, timeout=10, missing=None):
     """Note what is in the folder. Returns {relative path: oid or None if its content is not known}, and
-    whether the commits of the folder are known."""
+    whether the commits of the folder are known. missing collects (size, file) of the recent figures that are only
+    in the cloud and were never read."""
     known = {path: (size, mtime, oid) for path, size, mtime, oid in db.execute("SELECT * FROM files")}
-    current, read_now, deadline = {}, [], time.monotonic() + READ_SECONDS
-    for path, info in figures.files(root):
+    current, documents, unread, read_now, written = {}, set(), [], [], {}
+    since = offered_since(now)
+    for path, info in figures.files(root, True):
         if not storable(path):
             continue
-        if info.st_size < 1024 and pointer(root / path):
+        here = figures.present(info)
+        if here and info.st_size < 1024 and pointer(root / path):
             continue                        # a figure of Git LFS that was not fetched
         old = known.get(path)
-        if old and old[:2] == (info.st_size, info.st_mtime_ns):
-            current[path] = old[2]
+        # A file that comes back from iCloud can differ by some nanoseconds.
+        if old and old[0] == info.st_size and abs(old[1] - info.st_mtime_ns) < 1000:
+            if old[2]:
+                current[path] = old[2]
+            else:
+                documents.add(path)
+            continue
+        written[path] = info.st_mtime
+        by_pages = not figures.is_figure(path)      # a PDF outside a folder fig…
+        if by_pages and info.st_size > COPY_FILE:
             continue
         current[path] = None
+        if not here:
+            if missing is not None and info.st_size <= COPY_FILE and info.st_mtime >= since:
+                missing.append((info.st_size, root / path))
+            continue
+        unread.append((info.st_mtime_ns, path, by_pages))
+    deadline = time.monotonic() + READ_SECONDS      # from here: the walk through a large folder can take longer
+    for _, path, by_pages in sorted(unread, reverse=True):      # the newest first
         if time.monotonic() > deadline:
+            break
+        info = plain(root / path)
+        if not info:
             continue
         try:
             digest = hashlib.sha1(b"blob %d\0" % info.st_size)
             text = path.lower().endswith(".svg") and info.st_size <= COPY_FILE
             if text:
                 oid = blob((root / path).read_bytes().replace(b"\r\n", b"\n"))
+            elif by_pages:
+                data = (root / path).read_bytes()
+                oid = blob(data) if drawing(data) else ""
             else:
                 with open(root / path, "rb") as file:
                     while chunk := file.read(1 << 20):
@@ -258,19 +337,34 @@ def refresh(db, root, store, now, timeout=10):
                 oid = digest.hexdigest()
         except OSError:
             continue
-        current[path] = oid
+        if oid:
+            current[path] = oid
+        else:
+            del current[path]
+            documents.add(path)
         read_now.append((path, info.st_size, info.st_mtime_ns, oid))
     ready = read_history(db, root, timeout)     # after the walk: a pull in between must not look uncommitted
-    first_check = meta(db, "checked") is None
+    checked = meta(db, "checked")               # the time of the last check. Older lists say "yes"
+    last = float(checked) if checked not in (None, "yes") else 0
+    replaced = [(oid, path) for path, (_, _, oid) in known.items() if oid and current.get(path) != oid]
+    first, today = first_times(db) if replaced else {}, figures.midnight(figures.day_of(now))
     with db:
+        # What a path still held when its day was over stays on the page of that day, whatever comes to the path later.
+        # Only a file that was written on that same day, after the last check, took its place in time.
+        for oid, path in replaced:
+            at = written.get(path, now)
+            if since <= first.get(oid, 0) < today and (at < last or figures.day_of(at) != figures.day_of(first[oid])):
+                db.execute("INSERT OR IGNORE INTO stood VALUES (?,?)", (oid, path))
         for path, size, mtime, oid in read_now:
             db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?)", (path, size, mtime, oid))
+            if not oid:
+                continue
             uncommitted = ready and not db.execute("SELECT 1 FROM history WHERE oid=?", (oid,)).fetchone()
             db.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?,?)", (oid, path, min(mtime / 1e9, now), uncommitted))
-        for path in set(known) - set(current):
+        for path in set(known) - set(current) - documents:
             db.execute("DELETE FROM files WHERE path=?", (path,))
-        meta(db, "checked", "yes")
-    keep_copies(db, root, Path(store), current, now, first_check)
+        meta(db, "checked", str(now))
+    keep_copies(db, root, Path(store), current, now, checked is None)
     return current, ready
 
 
@@ -284,11 +378,14 @@ def first_times(db):
 def prune(db, now):
     """Drop the versions that no page shows: replaced more than 7 days ago by a later one of its path and day.
 
-    Kept are also what is in the folder now and what was saved. Of a dropped content its date stays, so that
-    the same bytes written again do not move to another day.
+    Kept are also what is in the folder now, what was saved, and what stood when its day was over. Of a dropped content
+    its date stays, so that the same bytes written again do not move to another day.
     """
     first = first_times(db)
-    keep = {row[0] for row in db.execute("SELECT oid FROM files UNION SELECT oid FROM saved")}
+    with db:
+        over = [row for row in db.execute("SELECT DISTINCT oid FROM stood") if first.get(row[0], 0) < offered_since(now)]
+        db.executemany("DELETE FROM stood WHERE oid=?", over)
+    keep = {row[0] for row in db.execute("SELECT oid FROM files UNION SELECT oid FROM saved UNION SELECT oid FROM stood")}
     last, gone = {}, []
     for row, oid, path, at in db.execute("SELECT rowid,oid,path,at FROM seen ORDER BY at,rowid"):
         key = path, figures.day_of(first.get(oid, at))
@@ -306,18 +403,15 @@ def keep_copies(db, root, store, current, now, first_check):
     """Private copies of the recent figures that Git does not hold, so that a redraw loses nothing."""
     first = first_times(db)
     held = {row[0] for row in db.execute("SELECT oid FROM history")}
-    since = now - COPY_DAYS * 86400
+    since = offered_since(now)
     folder = store / "copies"
     folder.mkdir(mode=0o700, exist_ok=True)
-    there = {}
-    last, recent = {}, set()                    # the last version of each path and day is the one that is listed
-    for oid, path, at in db.execute("SELECT oid,path,at FROM seen WHERE at>=? ORDER BY at,rowid", (since - 86400,)):
+    there, last = {}, {}                        # the last version of each path and day is the one that is listed
+    for oid, path in db.execute("SELECT oid,path FROM seen WHERE at>=? ORDER BY at,rowid", (since - 86400,)):
         if oid in first:
-            key = path, figures.day_of(first[oid])
-            if key in last and at > now - 600:
-                recent.add(last[key])
-            last[key] = oid
-    useful = set(last.values()) | {oid for oid in current.values() if oid}
+            last[path, figures.day_of(first[oid])] = oid
+    useful = set(last.values()) | {oid for oid in current.values() if oid} | {oid for oid, in db.execute("SELECT oid FROM stood")}
+    replaced, left = dict(db.execute("SELECT oid,at FROM replaced")), {}
     for name in os.listdir(folder):
         if name.startswith("part-"):            # being written now, or left by a process that was cut off
             info = plain(folder / name)
@@ -325,10 +419,16 @@ def keep_copies(db, root, store, current, now, first_check):
                 drop(folder / name)
             continue
         oid = name.partition(".")[0]
-        if oid in held or first.get(oid, 0) < since or oid not in useful | recent:
+        if oid not in useful:                   # a page that shows it can be open: it stays for ten minutes more
+            left[oid] = replaced.get(oid, now)
+        if oid in held or first.get(oid, 0) < since or left.get(oid, now) < now - 600:
             drop(folder / name)
         else:
             there[oid] = folder / name
+    if left != replaced:
+        with db:
+            db.execute("DELETE FROM replaced")
+            db.executemany("INSERT INTO replaced VALUES (?,?)", left.items())
     room = COPY_PROJECT
     sizes = {oid: file.stat().st_size for oid, file in there.items()}
     new = {} if first_check else {
@@ -405,13 +505,12 @@ def figure_id(oid, path):
     return hashlib.sha256((oid + "\0" + path).encode("utf-8", "surrogateescape")).hexdigest()[:20]
 
 
-def versions(db, root, store, current):
-    """Every version that can still be had, as {day: {id: figure}}."""
-    first = first_times(db)
+def versions(db, root, store, current, now):
+    """Every version that is offered or saved and can still be had, as {day: {id: figure}}. After a week only what was saved."""
+    first, oldest = first_times(db), figures.day_of(offered_since(now))
     uncommitted = {row for row in db.execute("SELECT oid,path FROM seen WHERE uncommitted=1")}
     local = {row[0] for row in db.execute("SELECT oid FROM history WHERE local=1")}
     held = {row[0] for row in db.execute("SELECT oid FROM history")}
-    saved = {(day, path, oid): name for day, name, path, oid in db.execute("SELECT * FROM saved")}
     spelled = {alike(path): path for path in current}
 
     def same_file(path):
@@ -421,75 +520,95 @@ def versions(db, root, store, current):
             return now if now != path and os.path.samefile(root / now, root / path) else path
         except OSError:
             return path
-    pairs = {(oid, same_file(path)) for oid, path in db.execute("SELECT oid,path FROM seen UNION SELECT oid,path FROM history")}
+    stood = {(oid, same_file(path)) for oid, path in db.execute("SELECT oid,path FROM stood")}
+    saved, saved_on = {}, {}                    # {(day, content): {copy: path}} and {content: days}
+    for day, name, path, oid in db.execute("SELECT * FROM saved"):
+        copy = root / SELECTED / day / name
+        # One that the owner changed is no copy any more. Of old days only the page that is shown looks at the content.
+        if away(root, copy) or (holds(copy, oid) if day >= oldest else plain(copy)):
+            saved.setdefault((day, oid), {})[copy] = same_file(path)
+            saved_on.setdefault(oid, set()).add(day)
+    figure = {oid for oid, in db.execute("SELECT oid FROM seen")}        # the pages of these were looked at
+    pairs = {(oid, same_file(path)) for oid, path in db.execute("SELECT oid,path FROM seen UNION SELECT oid,path FROM history")
+             if oid in figure or figures.is_figure(path)}
+    pairs |= {(oid, path) for (_, oid), copies in saved.items() for path in copies.values()}
     wanted = {(figures.day_of(first[oid]), oid, path) for oid, path in pairs if oid in first}
-    saved = {(day, same_file(path), oid): name for (day, path, oid), name in saved.items()}
-    wanted |= {(day, oid, path) for day, path, oid in saved}
+    wanted |= {(day, oid, path) for oid, path in pairs for day in saved_on.get(oid, ())}
     there = {}
 
     def present(path):
         """"" for absent. None for a file that is there but whose content is not known."""
         if path not in there:
-            there[path] = current[path] if path in current else (None if os.path.lexists(root / path) else "")
+            there[path] = (current[path] if path in current else
+                           None if away(root, root / path) or os.path.lexists(root / path) else "")
         return there[path]
 
     days = {}
     for day, oid, path in wanted:
-        now = present(path)
-        name = saved.get((day, path, oid))
-        kept = name and plain(root / SELECTED / day / name)
-        if not (now == oid or oid in held or kept or copy_of(store, oid, path).is_file()):
+        copies = saved.get((day, oid), {})
+        if day < oldest and not copies:
             continue
-        state = "" if now in (oid, None) else "gone" if not now else "changed"
+        there_now = present(path)
+        if not (copies or there_now == oid or oid in held or copy_of(store, oid, path).is_file()):
+            continue
+        state = "" if there_now in (oid, None) else "gone" if not there_now else "changed"
         days.setdefault(day, {})[figure_id(oid, path)] = dict(
             id=figure_id(oid, path), oid=oid, path=path, name=path.rsplit("/", 1)[-1], at=first.get(oid, 0),
-            origin="here" if (oid, path) in uncommitted or oid in local or oid not in held else "git", state=state)
+            origin="here" if (oid, path) in uncommitted or oid in local or oid not in held else "git", state=state,
+            here=there_now == oid, stood=(oid, path) in stood,
+            offered=day >= oldest and oid in first and figures.day_of(first[oid]) == day,
+            copies=sorted(copy for copy, of in copies.items() if of == path))
     return days
 
 
 def listed(found):
-    """One entry per path of a day: the version that is there now, else the last one."""
-    best = {}
-    for item in found.values():
-        rank = (item["state"] == "", item["at"], item["id"])
-        if item["path"] not in best or rank > best[item["path"]][0]:
-            best[item["path"]] = rank, item
-    chosen = [item for _, item in best.values()]
-    # A moved or renamed file is one figure, not a deleted or changed one and a new one.
-    rank = {"": 2, "changed": 1, "gone": 0}
-    kept = {}
-    for item in chosen:
-        if item["state"] and rank[item["state"]] >= rank.get(kept.get(item["oid"], item)["state"], 0):
-            kept[item["oid"]] = item
-    present = {item["oid"] for item in chosen if not item["state"]}
-    chosen = [item for item in chosen if not item["state"] or item["oid"] not in present and kept[item["oid"]] is item]
-    return sorted(chosen, key=lambda item: (item["at"], item["path"]))
+    """The entries of a day: every drawing that is saved, and of each path what it holds now and what it held when the
+    day was over, else its last drawing. Several files with one content are one entry."""
+    items = sorted(found.values(), key=lambda item: (      # of several files the one that is there, in the better place
+        not item["here"], ("", "changed", "gone").index(item["state"]),
+        not figures.PREVIEWS.isdisjoint(item["path"].split("/")), len(item["path"]), item["path"]))
+    drawn, last, moved = {}, [], {}
+    for item in sorted(items, key=lambda item: (item["at"], item["id"])):
+        if item["offered"]:
+            drawn.setdefault(item["path"], []).append(item)
+    for of in drawn.values():
+        last += [item for item in of if item["here"] or item["stood"]] or of[-1:]
+    # A PDF beside the picture of the same name is the same figure, as long as the picture is there.
+    stem = {item["id"]: os.path.splitext(item["path"]) for item in last}
+    pictures = {stem[item["id"]][0] for item in last
+                if item["state"] != "gone" and stem[item["id"]][1].lower() in (".png", ".jpg", ".jpeg", ".svg")}
+    offered = {ident for ident, (start, kind) in stem.items() if not (kind.lower() == ".pdf" and start in pictures)}
+    for item in items:
+        item["offered"] = item["id"] in offered
+        if item["here"] and not item["copies"]:
+            moved.setdefault(item["oid"], []).append(item)
+    shown, contents = [], set()
+    for item in items:
+        if item["copies"]:
+            if item["state"] and moved.get(item["oid"]):    # the file was moved or renamed, and its tick goes with it
+                item = dict(moved[item["oid"]].pop(0), copies=item["copies"])
+            shown.append(item)
+            contents.add(item["oid"])
+    for item in items:
+        if item["offered"] and item["oid"] not in contents:
+            shown.append(item)
+            contents.add(item["oid"])
+    return sorted(shown, key=lambda item: (item["at"], item["path"]))
 
 
-def relink(db, day, items):
-    """A saved figure that was moved since belongs to its new path."""
-    paths = {item["path"] for item in items}
-    spelled = {alike(path): path for path in paths}
-    with db:
-        for name, path in db.execute("SELECT DISTINCT name,path FROM saved WHERE day=?", (day,)).fetchall():
-            if path not in paths and alike(path) in spelled:
-                db.execute("UPDATE OR REPLACE saved SET path=? WHERE day=? AND name=? AND path=?", (spelled[alike(path)], day, name, path))
-        for item in items:
-            rows = db.execute("SELECT name,path FROM saved WHERE day=? AND oid=?", (day, item["oid"])).fetchall()
-            for name, path in rows:
-                if path not in paths:
-                    db.execute("UPDATE saved SET path=? WHERE day=? AND name=? AND oid=?",
-                               (item["path"], day, name, item["oid"]))
+def saved_copies(root, item):
+    """The copies in selected_figures that are still this drawing. One that is only in the cloud counts."""
+    return [copy for copy in item["copies"] if away(root, copy) or holds(copy, item["oid"])]
 
 
-def saved_now(db, root, day):
-    """{path: (name, oid)} of the copies of this day that are still the ones the app made."""
-    found = {}
-    for name, path, oid in db.execute("SELECT name,path,oid FROM saved WHERE day=?", (day,)):
-        here = read(root / SELECTED / day / name, oid) is not None
-        if here or path not in found and away(root / SELECTED / day / name):
-            found[path] = name, oid
-    return found
+def forget_pictures(db, store, now):
+    """The small pictures of what is no longer offered."""
+    first, since = first_times(db), offered_since(now)
+    saved = {oid for oid, in db.execute("SELECT oid FROM saved")}
+    for small in (store / "pictures").glob("*.png"):
+        info = plain(small)
+        if info and small.stem not in saved and first.get(small.stem, info.st_mtime) < since:
+            drop(small)
 
 
 def repaired(store, work):
@@ -506,31 +625,45 @@ def repaired(store, work):
             (Path(store) / "figures.sqlite").unlink(missing_ok=True)
 
 
-def look(root, store, now=None):
-    """{day: [figure, ...]} of this folder as it is now. Empty if it cannot be read."""
-    root = Path(root)
-
+def by_day(root, store, now):
+    """{day: {id: version}} of this folder as it is now."""
     def work(db):
-        current, ready = refresh(db, root, store, now or time.time())
-        if not ready:
-            return {}                       # without Git an old figure could pass as new
-        return {day: listed(found) for day, found in versions(db, root, Path(store), current).items()}
+        current, ready = refresh(db, root, store, now)
+        return versions(db, root, store, current, now) if ready else {}     # without Git an old figure could pass as new
+    return repaired(store, work)
+
+
+def look(root, store, now=None):
+    """{day: [figure, ...]} of this folder as it is now. Empty if it cannot be read, Busy if that can pass in a moment."""
     try:
-        return repaired(store, work)
-    except FAILURES:
+        return {day: listed(found) for day, found in by_day(Path(root), Path(store), now or time.time()).items()}
+    except FAILURES as error:
+        if locked(error):
+            raise Busy from None
         return {}
 
 
-def collect(root, store, now):
-    """The five-minute check. Returns how many figures of today are new. Never raises."""
+def collect(root, store, now, fetch=None):
+    """The five-minute check. Returns how many figures of today are new. Never raises. fetch(commands) starts programs
+    that may read what is only in iCloud, which this check may not."""
     root = Path(root)
     today = figures.day_of(now)
 
     def work(db):
-        before = {row for row in db.execute("SELECT oid,path FROM seen")}
-        if not refresh(db, root, store, now, LOG_SECONDS)[1]:
+        before, missing = {row for row in db.execute("SELECT oid,path FROM seen")}, []
+        ready = refresh(db, root, store, now, LOG_SECONDS, missing)[1]
+        if missing and fetch:
+            room, small = COPY_PROJECT, []
+            for size, path in sorted(missing)[:FETCH_FILES]:
+                room -= size
+                if room >= 0:
+                    small.append(str(path))
+            fetch([["/bin/cat", *small[first::FETCHERS]] for first in range(min(FETCHERS, len(small)))])
+            ready = refresh(db, root, store, now, LOG_SECONDS)[1]
+        if not ready:
             return 0
         prune(db, now)
+        forget_pictures(db, Path(store), now)
         first = first_times(db)
         return sum(1 for oid, path in db.execute("SELECT oid,path FROM seen")
                    if (oid, path) not in before and figures.day_of(first[oid]) == today)
@@ -546,31 +679,41 @@ def days(root, store):
 
 def of_day(root, store, day, found=None):
     """The figures of the page. found is the answer of look, if the caller has it already."""
-    root, store = Path(root), Path(store)
-    items = (look(root, store) if found is None else found).get(day, [])
-    if not items:
-        return []
-    try:
-        with closing(database(store)) as db:
-            relink(db, day, items)
-            saved = saved_now(db, root, day)
-            left_out = {path for path, in db.execute("SELECT path FROM left_out WHERE day=?", (day,))}
-    except FAILURES:
-        saved, left_out = {}, set()
+    root, store, shown, saved = Path(root), Path(store), [], {}
+    for item in (look(root, store) if found is None else found).get(day, []):
+        kept = bool(saved_copies(root, item))
+        if kept or item["offered"]:                 # of an old day only what is still as it was saved
+            shown.append((item, kept))
+        if kept:
+            saved.setdefault(item["path"], []).append((item["here"], item["at"]))
     return [dict(id=item["id"], name=item["name"], path=item["path"], at=item["at"], origin=item["origin"],
-                 state=item["state"], saved=saved.get(item["path"], ("", ""))[1] == item["oid"], left_out=item["path"] in left_out,
-                 picture=picture(root, store, item)) for item in items]
+                 state=item["state"], saved=kept,
+                 new=not kept and any((item["here"], item["at"]) > other for other in saved.get(item["path"], ())),
+                 picture=picture(root, store, item)) for item, kept in shown]
 
 
 # --- where the bytes of a version are ---
 
-def content(root, store, item, day, name=None):
-    """The bytes of a version: the original, the private copy, the saved copy, or Git."""
-    for path in (root / item["path"], copy_of(store, item["oid"], item["path"]),
-                 *([root / SELECTED / day / name] if name else [])):
+def places(root, store, item):
+    """The files on this computer that may hold a version: the original, the private copy and what was saved."""
+    return [path for path in (root / item["path"], copy_of(store, item["oid"], item["path"]), *item["copies"])
+            if not away(root, path)]
+
+
+def content(root, store, item, cloud=False):
+    """The bytes of a version, from this computer or from Git. With cloud also from a file that is only in the cloud.
+    That waits for it, so only what the owner asked for may do it: to save or to open this one figure."""
+    for path in places(root, store, item):
         data = read(path, item["oid"])
         if data is not None:
             return data
+    waiting = ([] if item["state"] else [root / item["path"]]) + item["copies"]
+    for path in waiting if cloud else ():
+        if away(root, path):
+            with suppress(OSError):         # this brings it back, and quicker than a pack of Git
+                data = path.read_bytes()
+                if same(data, item["oid"]):
+                    return data
     try:
         data = git(root, "cat-file", "blob", item["oid"])
     except FAILURES:
@@ -597,15 +740,15 @@ def holds(path, oid):
     return True
 
 
-def file_of(root, store, item, day, opening=False):
-    """A file that holds this version, made in the store if there is none. To open it, never the private copy:
-    what the person's program writes there would be lost."""
-    for path in (root / item["path"], *([] if opening else [copy_of(store, item["oid"], item["path"])])):
+def file_of(root, store, item, opening=False):
+    """A file that holds this version, made in the store if there is none. To open it, never one of the copies: what
+    the person's program writes there would be lost, or would change what was saved."""
+    for path in [root / item["path"]] if opening else places(root, store, item):
         if holds(path, item["oid"]):
             return path
     target = store / "open" / item["oid"] / item["name"]
     if not holds(target, item["oid"]):
-        data = content(root, store, item, day)
+        data = content(root, store, item, cloud=opening)
         if data is None:
             return None
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -627,7 +770,7 @@ def path_of(root, store, day, ident):
     for item in look(root, store).get(day, []):
         if item["id"] == ident:
             try:
-                found = file_of(root, store, item, day, opening=True)
+                found = file_of(root, store, item, opening=True)
             except (OSError, ValueError):
                 return None
             return str(found) if found else None
@@ -687,9 +830,14 @@ def make_picture(root, store, item, target):
 def make_one(root, store, item, target):
     try:
         target.parent.mkdir(mode=0o700, exist_ok=True)      # not the store: a removed project stays removed
-        source = file_of(root, store, item, figures.day_of(item["at"]))
-        if source:
-            shrink(source, target)
+        source = file_of(root, store, item)
+        try:
+            if source:
+                shrink(source, target)
+        finally:
+            if not source or not holds(source, item["oid"]):    # only in the cloud, or drawn again meanwhile
+                drop(target)
+                _asked.discard(target)
         kept = sorted(target.parent.glob("*.png"), key=lambda path: path.stat().st_mtime)
         for old in kept[:-PICTURES_KEPT]:
             old.unlink(missing_ok=True)
@@ -706,17 +854,15 @@ def make_pictures():
 
 def plain_source(root, store, item):
     """The file that the system shows itself. A large one is not read, and writing out stops at OPEN_LIMIT."""
-    target = store / "open" / item["oid"] / item["name"]
-    for path in (root / item["path"], copy_of(store, item["oid"], item["path"]), target):
+    for path in (*places(root, store, item), store / "open" / item["oid"] / item["name"]):
         info = plain(path)
         if info and info.st_size <= PLAIN_BYTES and holds(path, item["oid"]):
             return path
-    original = plain(root / item["path"])
-    if original and original.st_size > PLAIN_BYTES and not item["state"]:
-        return None
+        if info and info.st_size > PLAIN_BYTES and path == root / item["path"] and not item["state"]:
+            return None
     if sum(path.stat().st_size for path in (store / "open").glob("*/*")) >= OPEN_LIMIT:
         return None
-    return file_of(root, store, item, figures.day_of(item["at"]))
+    return file_of(root, store, item)
 
 
 def picture(root, store, item, make=None):
@@ -758,7 +904,8 @@ def newest_picture(root, store, path, at):
         return None
     mark = str(path), info.st_size, info.st_mtime_ns
     if mark not in _newest:
-        item = dict(oid=blob(path.read_bytes()), path=path.relative_to(root).as_posix(), at=at)
+        item = dict(oid=blob(path.read_bytes()), path=path.relative_to(root).as_posix(), name=path.name, at=at,
+                    state="", copies=[])
         database(store).close()
         found = picture(root, store, item, make=make_picture)
         if len(_newest) > 200:
@@ -805,28 +952,17 @@ def alike(name):
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def target_name(folder, name, data, ours, taken=()):
-    """(name to use, whether these bytes are there already).
-
-    name itself if nothing is there or the app made what is there, else a numbered name. ours holds the
-    contents the app has written under each name.
-    """
+def target_name(folder, name, oid):
+    """(name to use, whether this drawing is there already). A name that holds anything else is taken: the next number."""
     stem, suffix = os.path.splitext(name)
+    there = {alike(other): other for other in os.listdir(folder)}
     for number in range(1, 1000):
         candidate = name if number == 1 else f"{stem}-{number}{suffix}"
-        target = folder / candidate
-        if alike(candidate) in taken:         # the copy of another figure
-            continue
-        if not os.path.lexists(target):
-            return candidate, None
-        try:
-            there = target.read_bytes() if plain(target) else None
-        except OSError:
-            there = None
-        if there == data or away(target, len(data)) and any(same(data, oid) for oid in ours.get(alike(candidate), ())):
-            return candidate, True
-        if there is not None and any(same(there, oid) for oid in ours.get(alike(candidate), ())):
+        other = there.get(alike(candidate))
+        if other is None:
             return candidate, False
+        if holds(folder / other, oid):
+            return other, True
     raise ValueError("No free file name")
 
 
@@ -837,128 +973,89 @@ def rights(path, folder=False):
             os.chmod(path, (0o777 if folder else 0o666) & ~UMASK | (0o700 if folder else 0o600))
 
 
-def place(temporary, target, free):
-    """Put the written file under its name. A file that appeared under a free name just now is not overwritten."""
-    if free:
-        try:
-            os.link(temporary, target)
-            temporary.unlink()
-            return
-        except FileExistsError:
+def place(temporary, target):
+    """Give the written file its name. A file that appeared under it just now is not overwritten."""
+    try:
+        os.link(temporary, target)
+    except OSError:                         # there is such a file, or the disk has no links
+        if os.path.lexists(target):
             raise
-        except OSError:
-            pass                            # a disk without links
-    os.replace(temporary, target)
+        os.replace(temporary, target)
+    drop(temporary)
 
 
 def save(root, store, day, keep, drop=()):
-    """Copy the ticked figures into selected_figures/<day> and remove the unticked copies that the app made.
+    """Copy the ticked drawings into selected_figures/<day>, and take out the copies of those that lost their tick.
 
-    keep and drop are the ids of the ticked and the unticked figures that the person saw. Nothing else is
-    touched: a figure drawn since then is neither saved nor left out.
+    keep and drop are ids of the page. Each stands for one drawing: another one of the same file is not touched. What
+    is saved already is not written again, and no name that is taken is used.
     """
     root, store = Path(root), Path(store)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         return "Choose a day."
-    parent, folder = root / SELECTED, root / SELECTED / day
+    parent, folder, failed, done, write = root / SELECTED, root / SELECTED / day, 0, 0, {}
     try:
-        current = look(root, store)     # also notes what changed since the page was read
+        every = by_day(root, store, time.time()).get(day, {})       # also notes what changed since the page was read
+        shown = {item["id"]: item for item in listed(every)}
         with closing(database(store)) as db:
-            every = versions(db, root, store, dict(db.execute("SELECT path,oid FROM files"))).get(day, {})
-            chosen = {every[ident]["path"]: every[ident] for ident in keep if ident in every}
-            shown = current.get(day, [])
-            relink(db, day, shown)
-            # A tick can name a version that was replaced a moment ago. Its path counts as listed.
-            paths = {item["path"] for item in shown} | set(chosen)
-            known = {figure_id(oid, path): path for oid, path in
-                     db.execute("SELECT oid,path FROM seen UNION SELECT oid,path FROM history UNION SELECT oid,path FROM saved")}
-            known.update({ident: item["path"] for ident, item in every.items()})
-            unwanted = {known[ident] for ident in drop if ident in known} - set(chosen)
-            # A ticked figure that cannot be had any more: its tick and its copy stay.
-            lost = len({ident for ident in keep if ident not in every} - set(drop))
-            paths = set(chosen) | unwanted
-            names = names_for(list({**{item["path"]: item for item in shown}, **chosen}.values()))
-            with db:        # what the person did not want stays unticked, also when it is drawn again
-                db.executemany("DELETE FROM left_out WHERE day=? AND path=?", [(day, path) for path in chosen])
-                db.executemany("INSERT OR IGNORE INTO left_out VALUES (?,?)", [(day, path) for path in unwanted])
-            if not real_folder(parent) and not chosen:
-                return "None saved" + (f", {lost} failed" if lost else "")
-            real_folder(folder)
-            rows = db.execute("SELECT name,path,oid FROM saved WHERE day=?", (day,)).fetchall()
-            ours, at_path = {}, {}          # {path: {name: contents}} and {path: names}
-            for name, path, oid in rows:
-                ours.setdefault(path, {}).setdefault(alike(name), []).append(oid)
-                at_path.setdefault(path, set()).add(name)
+            content_of = {figure_id(oid, path): oid for oid, path in db.execute(
+                "SELECT oid,path FROM seen UNION SELECT oid,path FROM history UNION SELECT oid,path FROM saved")}
+            content_of.update({ident: item["oid"] for ident, item in every.items()})
 
-            def others(path):
-                return {name for other in ours if other != path for name in ours[other]}
+            def entry(ident, others):
+                """The drawing of this id. Its file can have been moved, renamed or drawn again since the page was read."""
+                same = [item for item in shown.values() if item["oid"] == content_of.get(ident) and item["id"] not in others]
+                return shown.get(ident) or (same[0] if same else every.get(ident))
 
-            def forget(path, name):
-                """Remove our copy. A file that the owner changed stays, and is theirs from now on."""
-                target = folder / name
-                if away(target):
-                    raise OSError("only in the cloud")      # it cannot be checked now, and stays ours
-                if alike(name) not in others(path) and \
-                        any(read(target, oid) is not None for oid in ours.get(path, {}).get(alike(name), ())):
-                    target.unlink()
-                with db:
-                    db.execute("DELETE FROM saved WHERE day=? AND name=? AND path=?", (day, name, path))
-                ours.get(path, {}).pop(alike(name), None)
-
-            if real_folder(folder):
+            if real_folder(parent) and real_folder(folder):
                 for left in folder.glob(".project-monitor-*.tmp"):     # of a Save that was cut off
                     left.unlink(missing_ok=True)
-            failed, done = lost, 0
-            for path in sorted(unwanted):    # first the unticked, so that their names are free
-                for name in at_path.get(path, ()):
+            for item in filter(None, [entry(ident, keep) for ident in drop]):       # first, so that their names are free
+                for copy in item["copies"]:
                     try:
-                        forget(path, name)
+                        if away(root, copy):
+                            raise OSError("only in the cloud")      # it cannot be compared now, and stays
+                        # What the owner changed or put there stays, and is theirs from now on.
+                        if read(copy, item["oid"]) is not None and not meta(db, f"own/{day}/{copy.name}"):
+                            copy.unlink()
+                        with db:
+                            db.execute("DELETE FROM saved WHERE day=? AND name=? AND oid=?", (day, copy.name, item["oid"]))
                     except OSError:
                         failed += 1
-            for path, item in sorted(chosen.items()):
-                temporary = None
+            for item in [entry(ident, drop) for ident in keep]:
+                if item and not saved_copies(root, item):
+                    write[item["id"]] = item
+                else:
+                    done, failed = done + bool(item), failed + (not item)
+            names = names_for({item["path"]: item for item in [*shown.values(), *write.values()]}.values())
+            for item in sorted(write.values(), key=lambda item: (item["path"], item["at"])):
+                temporary = folder / f".project-monitor-{os.getpid()}.tmp"
                 try:
-                    old = sorted(at_path.get(path, ()))
-                    data = content(root, store, item, day, old[0] if old else None)
+                    data = content(root, store, item, cloud=True)
                     if data is None:
-                        failed += 1
-                        continue
+                        raise ValueError("Not there any more")
                     for made in (parent, folder):
                         if not real_folder(made):
                             made.mkdir()
                             rights(made, folder=True)
                             with db:
                                 meta(db, "made/" + str(made.relative_to(root)), "yes")
-                    mine = ours.setdefault(path, {})
-                    name, there = target_name(folder, old[0] if old else names[path], data, mine, others(path))
-                    row = (day, name, path, item["oid"])
-                    # A file with these bytes that the app did not make stays the owner's.
-                    if not there or any(same(data, oid) for oid in mine.get(alike(name), ())):
-                        # Noted before it is written: after an interruption the file is still known as ours.
-                        with db:
-                            db.execute("INSERT OR IGNORE INTO saved VALUES (?,?,?,?)", row)
-                        mine.setdefault(alike(name), []).append(item["oid"])
-                        if not there:
-                            free = there is None
-                            temporary = folder / f".project-monitor-{os.getpid()}.tmp"
-                            temporary.write_bytes(data)
-                            rights(temporary)
-                            place(temporary, folder / name, free)
-                    done += 1
+                    name, there = target_name(folder, names[item["path"]], item["oid"])
+                    # Noted before it is written: after an interruption the file is still known as ours.
                     with db:
-                        db.execute("DELETE FROM saved WHERE day=? AND path=? AND name=? AND oid<>?",
-                                   (day, path, name, item["oid"]))
-                    for other in set(old) - {name}:
-                        if alike(other) != alike(name):
-                            if not away(folder / other):    # it stays until it can be checked
-                                forget(path, other)
-                        else:                   # the same file under another spelling
-                            with db:
-                                db.execute("DELETE FROM saved WHERE day=? AND name=? AND path=?", (day, other, path))
+                        for other, in db.execute("SELECT name FROM saved WHERE day=?", (day,)).fetchall():
+                            if alike(other) == alike(name):         # a copy that is not there any more
+                                db.execute("DELETE FROM saved WHERE day=? AND name=?", (day, other))
+                        db.execute("INSERT INTO saved VALUES (?,?,?,?)", (day, name, item["path"], item["oid"]))
+                        meta(db, f"own/{day}/{name}", "yes" if there else "")
+                    if not there:
+                        temporary.write_bytes(data)
+                        rights(temporary)
+                        place(temporary, folder / name)
+                    done += 1
                 except (OSError, ValueError):
                     failed += 1
-                    if temporary:
-                        temporary.unlink(missing_ok=True)
+                    temporary.unlink(missing_ok=True)
             for made in (folder, parent):
                 key = "made/" + str(made.relative_to(root))
                 if meta(db, key) and real_folder(made) and not os.listdir(made):
@@ -966,5 +1063,5 @@ def save(root, store, day, keep, drop=()):
     except FAILURES as error:
         if isinstance(error, ValueError) and "ordinary folder" in str(error):
             return str(error) + ". Nothing saved."
-        return "Could not save. Check the free space."
+        return str(Busy()) if locked(error) else "Could not save. Check the free space."
     return (f"{done} saved" if done else "None saved") + (f", {failed} failed" if failed else "")

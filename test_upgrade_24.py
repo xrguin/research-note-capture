@@ -29,7 +29,7 @@ def release_files(revision):
                          capture_output=True, check=True, timeout=60).stdout
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         names = set(archive.namelist())
-        listed = dict.fromkeys(install.V23_FILES + install.FILES_24)
+        listed = dict.fromkeys(install.V23_FILES + install.FILES)
         return {name: archive.read(name) for name in listed if name in names}
 
 
@@ -91,7 +91,7 @@ class UpgradeTo24(unittest.TestCase):
         return bool(name) and Path(name).is_file()
 
     def test_every_release_that_24_accepts(self):
-        self.assertLessEqual({"de3dc1b", "d310a45"}, set(RELEASES))
+        self.assertLessEqual({"de3dc1b", "d310a45", "ace2d53"}, set(RELEASES))
         for revision in RELEASES:
             with self.subTest(revision=revision):
                 home, runtime, _ = self.login(revision)
@@ -102,7 +102,7 @@ class UpgradeTo24(unittest.TestCase):
                 self.assertIsNotNone(install.verify(runtime))
                 self.assertEqual(self.outside_runtime(home), before)
                 self.assertEqual(install.inspect_install(HERE, self.python)[0], "Already current")
-                self.assertFalse(self.has_icon())
+                self.assertEqual(self.has_icon(), revision == "ace2d53")
                 setup.install_launcher(runtime, self.python, self.system, home)
                 self.assertTrue(self.has_icon())
                 self.assertIsNotNone(install.verify(runtime))

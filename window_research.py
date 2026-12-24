@@ -19,10 +19,17 @@ STEP_SECONDS = .012
 TILE_MIN, TILE_HEIGHT, GAP, DAY_WIDTH = 168, 158, 9, 140
 PICTURE_HEIGHT = 100
 STATES = {'changed': 'Changed since', 'gone': 'Deleted since'}
+KEPT = 'kept 7 days unless saved'
 
 
 def count(number, word):
     return f'{number} {word}{"" if number == 1 else "s"}'
+
+
+def chats_of(data):
+    """None stands for a day before the app recorded the folder."""
+    number = data.get('chats', 0)
+    return 'Not recorded' if number is None else count(number, 'chat') if number else 'No chats'
 
 
 def short_day(day, today):
@@ -166,13 +173,13 @@ class FigureTile(tk.Canvas):
         self.create_text(s(31), y, text=style.short(self.label, face, w - s(39), True), font=face,
                          fill=INK if self.ticked else GRAY, anchor='w')
         words = [clock(figure['at'])] if figure.get('at') else []
-        if figure.get('saved'):
-            words.append('Saved')
-        if figure.get('state') in STATES:
-            words.append(STATES[figure['state']])
+        saved, new, state = figure.get('saved'), figure.get('new'), figure.get('state')
+        if new or saved and state == 'changed':
+            state = ''                  # the other drawing of this file has a tile of its own
+        words += [word for word in ('Saved' if saved else 'New drawing' if new else '', STATES.get(state)) if word]
         face = ui.face(11)
         self.create_text(s(31), y + s(19), text=style.short(' · '.join(words), face, w - s(37)), font=face,
-                         fill=WARN[1] if figure.get('state') else GRAY, anchor='w')
+                         fill=WARN[1] if state else GRAY, anchor='w')
 
 
 class ProjectCard(style.Card):
@@ -196,46 +203,49 @@ class ProjectCard(style.Card):
         self.day = day      # a click before the card shows another day still belongs to this one
         if data != self.data:
             self.data = data
-            paths = [figure['path'] for figure in data.get('figures') or ()]
-            for path in [p for p in self.tiles if p not in paths]:
-                tile = self.tiles.pop(path)
+            drawings = [figure['id'] for figure in data.get('figures') or ()]
+            for ident in [i for i in self.tiles if i not in drawings]:
+                tile = self.tiles.pop(ident)
                 self.hide(tile)
                 tile.destroy()
             self.render()
         self.update_ticks()
 
     def label_of(self, figure):
-        """The name, or the path if two figures of the day have the same name."""
-        twice = sum(other.get('name') == figure.get('name') for other in self.data.get('figures') or ()) > 1
-        return figure.get('path' if twice else 'name', '')
+        """The name. With a second figure of that name on the day also the folders in which they differ."""
+        same = [other['path'].split('/') for other in self.data.get('figures') or () if other.get('name') == figure.get('name')]
+        if len(same) < 2:
+            return figure.get('name', '')
+        shared = os.path.commonprefix([path[:-1] for path in same])
+        return '/'.join(figure['path'].split('/')[len(shared):])
 
     def update_ticks(self):
         """The ticks and the two buttons. Nothing else of the card is drawn again."""
         figures = self.data.get('figures') or []
         ticks = self.page.ticks(self.data, self.day)
         for figure in figures:
-            if tile := self.tiles.get(figure['path']):
-                tile.show(figure, self.label_of(figure), ticks[figure['path']])
+            if tile := self.tiles.get(figure['id']):
+                tile.show(figure, self.label_of(figure), ticks[figure['id']])
         chosen = sum(ticks.values())
-        differs = any(ticks[f['path']] != bool(f.get('saved')) for f in figures)
+        differs = any(ticks[f['id']] != bool(f.get('saved')) for f in figures)
         saving = self.page.saving == (self.day, self.data['key'])
         self.save.set(caption=f'Save ({chosen})', pending=saving,
                       enabled=differs and not self.page.app.task and not saving)
         self.folder.set(enabled=any(f.get('saved') for f in figures))
 
-    def make_tile(self, path):
+    def make_tile(self, ident):
         """Make the control of one figure. False if the figure is gone or already has one."""
-        figure = next((f for f in self.data.get('figures') or () if f['path'] == path), None)
-        if not figure or path in self.tiles or path not in self.slots:
+        figure = next((f for f in self.data.get('figures') or () if f['id'] == ident), None)
+        if not figure or ident in self.tiles or ident not in self.slots:
             return False
-        tile = self.tiles[path] = FigureTile(self, self.page, self.toggle, self.open_figure)
-        self.place_tile(path)
-        tile.show(figure, self.label_of(figure), self.page.ticks(self.data, self.day)[path])
+        tile = self.tiles[ident] = FigureTile(self, self.page, self.toggle, self.open_figure)
+        self.place_tile(ident)
+        tile.show(figure, self.label_of(figure), self.page.ticks(self.data, self.day)[ident])
         return True
 
-    def place_tile(self, path):
-        x, y, width = self.slots[path]
-        tile = self.tiles[path]
+    def place_tile(self, ident):
+        x, y, width = self.slots[ident]
+        tile = self.tiles[ident]
         if int(tile['width']) != width:
             tile.configure(width=width)
         self.put(tile, x, y)
@@ -243,13 +253,13 @@ class ProjectCard(style.Card):
     def order(self):
         """The Tab key goes through the figures in their order, then to the buttons."""
         for figure in self.data.get('figures') or ():
-            if tile := self.tiles.get(figure['path']):
+            if tile := self.tiles.get(figure['id']):
                 tk.Misc.lift(tile)
         tk.Misc.lift(self.save)
         tk.Misc.lift(self.folder)
 
     def toggle(self, tile):
-        self.page.toggle(self.data, tile.figure['path'], self.day)
+        self.page.toggle(self.data, tile.figure['id'], self.day)
         self.update_ticks()
 
     def open_figure(self, figure):
@@ -270,7 +280,7 @@ class ProjectCard(style.Card):
         self.draws += 1
         left, right = s(18), width - s(18)
         computers = data.get('computers') or []
-        said = count(data.get('chats', 0), 'chat') if data.get('chats') else 'No chats'
+        said = chats_of(data)
         if computers:
             said += ' · ' + count(len(computers), 'computer')
         y = s(28)
@@ -321,6 +331,8 @@ class ProjectCard(style.Card):
         self.create_line(left, y, right, y, fill=TRACK, tags='draw')
         y += s(18)
         self.text(left, y, 'Figures', 13, True)
+        if not all(figure.get('saved') for figure in figures):
+            self.text(left + ui.face(13, True).measure('Figures') + s(10), y, KEPT, 12, fill=GRAY)
         y += s(18)
         gap = s(GAP)
         columns = max(1, (right - left + gap) // (s(TILE_MIN) + gap))
@@ -328,13 +340,13 @@ class ProjectCard(style.Card):
         for number, figure in enumerate(figures):
             x = left + (number % columns) * (each + gap)
             top = y + (number // columns) * (s(TILE_HEIGHT) + gap)
-            path = figure['path']
-            self.slots[path] = (x, top, each)
-            if path in self.tiles:
-                self.place_tile(path)
+            ident = figure['id']
+            self.slots[ident] = (x, top, each)
+            if ident in self.tiles:
+                self.place_tile(ident)
             else:
                 style.rounded(self, x + s(1), top + s(1), x + each - s(1), top + s(TILE_HEIGHT - 1), s(10), PAPER, EDGE)
-                self.page.later('tile', self, path)
+                self.page.later('tile', self, ident)
         y += math.ceil(len(figures) / columns) * (s(TILE_HEIGHT) + gap) - gap + s(10)
         self.put(self.save, left - s(2), y)
         self.put(self.folder, left + s(116), y)
@@ -358,7 +370,7 @@ class ResearchPage(tk.Frame):
         self.chosen = None                  # The chosen day, None for today.
         self.today, self.days, self.data = None, [], {}
         self.error, self.ticket, self.asking = '', 0, None
-        self.changed, self.saving, self.lacking = {}, None, 0
+        self.changed, self.file_of, self.saving, self.lacking = {}, {}, None, 0
         self.cards, self.buttons, self.pictures = {}, {}, {}
         self.jobs, self.queued, self.stepping, self.top_of = deque(), set(), False, None
 
@@ -412,13 +424,18 @@ class ResearchPage(tk.Frame):
         if ticket != self.ticket:
             return                          # Another day was chosen meanwhile.
         self.asking = None
-        saved, self.saving = self.saving, None
+        running = self.app.task and self.app.asked['action'] == 'save_figures'  # it can still change what is saved
+        saved = self.saving
+        if not running:
+            self.saving = None
         if error:
             self.error = error
         else:
             self.error = ''
             self.today, self.days = data['today'], data.get('days') or []
             self.data[data['day']] = data
+            for project in () if running else data.get('projects') or ():
+                self.settle(project, data['day'])
         self.draw()
         if saved:
             self.tasked()
@@ -442,19 +459,34 @@ class ResearchPage(tk.Frame):
 
     # ---- ticks and saving ----
     def ticks(self, project, day):
-        """For each figure whether it is ticked: the person's choice, else all but those left out at the last Save."""
+        """For each figure whether it is ticked: the person's choice, else whether this drawing is saved."""
         changed = self.changed.get((day, project['key']), {})
-        return {f['path']: changed.get(f['path'], bool(f.get('saved')) or not f.get('left_out'))
-                for f in project.get('figures') or []}
+        return {f['id']: changed.get(f['id'], bool(f.get('saved'))) for f in project.get('figures') or []}
 
-    def toggle(self, project, path, day):
-        self.changed.setdefault((day, project['key']), {})[path] = not self.ticks(project, day)[path]
+    def toggle(self, project, ident, day):
+        self.changed.setdefault((day, project['key']), {})[ident] = not self.ticks(project, day)[ident]
+        self.file_of[ident] = next(f['path'] for f in project['figures'] if f['id'] == ident)
+
+    def settle(self, project, day):
+        """Compare the choices with a new answer. A file that is drawn again between tick and Save keeps its tick: the
+        drawing that had it is not listed any more. And a choice that was carried out is none any more."""
+        changed = self.changed.get((day, project['key']), {})
+        figures = {f['id']: f for f in project.get('figures') or ()}
+        for ident in [i for i, ticked in changed.items() if ticked and i not in figures]:
+            path = self.file_of[ident]
+            later = [f['id'] for f in figures.values() if f['path'] == path and not f.get('saved')]
+            if later:                   # the newest is the last one
+                del changed[ident]
+                changed[later[-1]], self.file_of[later[-1]] = True, path
+        for ident, figure in figures.items():
+            if changed.get(ident) == bool(figure.get('saved')):
+                del changed[ident]
 
     def save(self, card):
         project, day = card.data, card.day
         ticks = self.ticks(project, day)
-        keep = [f['id'] for f in project['figures'] if ticks[f['path']]]
-        drop = [f['id'] for f in project['figures'] if not ticks[f['path']]]
+        keep = [f['id'] for f in project['figures'] if ticks[f['id']]]
+        drop = [f['id'] for f in project['figures'] if f.get('saved') and not ticks[f['id']]]
         if self.app.run(f'Saving figures of {project["name"]}', 'save_figures', key=project['key'], day=day,
                         keep=keep, drop=drop):
             self.saving = (day, project['key'])
@@ -471,8 +503,9 @@ class ResearchPage(tk.Frame):
                     self.data.pop(asked['day'], None)
         if self.app.page == 'research':
             self.ask()
-        elif not error:
-            self.saving = None
+        else:
+            self.saving = self.asking = None
+            self.ticket += 1        # an answer that is still on its way tells what was before the end
         self.tasked()
 
     def tasked(self):
@@ -549,10 +582,9 @@ class ResearchPage(tk.Frame):
             button = self.buttons.get(day)
             if button is None:
                 button = self.buttons[day] = DayButton(self.list.body, self, day)
-            chats = item.get('chats', 0)
-            work = bool(chats or item.get('entries') or item.get('figures'))
+            work = bool(item.get('chats') or item.get('entries') or item.get('figures'))
             button.set(head=short_day(day, self.today), work=work, selected=day == self.day(),
-                       under=count(chats, 'chat') if chats else 'No chats')
+                       under=chats_of(item))
         if order != listed:
             self.buttons = {day: self.buttons[day] for day in listed}
             for button in self.buttons.values():

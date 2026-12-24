@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_extras
 import codex_note
 import conversation_hooks as hooks
 import folder_mode
@@ -25,6 +26,7 @@ import relay_sender as relay
 import test_dual_capture as base
 
 ASK = {"ask": {"waiting": 1}}
+PRINT = print
 
 
 class Request(unittest.TestCase):
@@ -44,6 +46,14 @@ class Request(unittest.TestCase):
         with self.assertRaises(relay.DeliveryError) as missing:
             ask()
         self.assertNotIsInstance(missing.exception, relay.ChoiceRefused)
+
+    @patch.object(relay.http.client, "HTTPSConnection")
+    def test_no_request_can_carry_a_figure(self, connection):
+        with self.assertRaises(relay.DeliveryError):
+            relay.request("https://relay.invalid", "attachment", "f" * 64, {})
+        with self.assertRaises(relay.DeliveryError):
+            relay.request("https://relay.invalid", "auto-chat", "f" * 64, {"question": "x" * 98304})
+        connection.return_value.request.assert_not_called()
 
 
 class Website:
@@ -584,6 +594,27 @@ class Bar(base.DualCapture):
         self.assertEqual(self.shown("minutes", "mode", "site"), (10080, "summary", ""))
 
     # What a person can do
+
+    def test_a_figure_queued_by_version_23_is_dropped_and_never_sent(self):
+        def status(choice):
+            with patch.object(sys, "stdout", io.StringIO()) as out, patch("builtins.print", PRINT):
+                chat_extras.review(self.root, choice)
+            return json.loads(out.getvalue())
+
+        def queue():
+            with sender.workspace(self.root / sender.STATE) as (pub, _):
+                pub.set_control(sender.EXTRA_GRANT, json.dumps([[1, "scope"], {"png": "fictional"}, "digest"]))
+        self.connect("chat")
+        queue()
+        self.assertEqual(status("status"), dict(project="Fictional", queued=True, verified_count=0))
+        self.assertFalse(status("cancel")["queued"])
+        queue()
+        with self.assertRaises(relay.DeliveryError):
+            chat_extras.review(self.root, "latest")
+        self.turn("claude", 1, "Goes to the website", "Its reply")
+        self.assertNotIn("unconfirmed", self.check())
+        self.assertEqual((self.site.chats, status("status")["queued"]), (["Goes to the website"], False))
+        self.assertNotIn("attachment", self.site.log)
 
     def test_send_now(self):
         self.refused("Connect this folder first", "send_now")

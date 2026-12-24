@@ -33,16 +33,21 @@ def fetch_from_icloud():
         names = (sender.STATE.parent, *CONFIG.values(), "research/goal.json", ".research-goal.json", ".research/health")
         with sender.registry_copy() as db:
             roots = [root for root, in db.execute("SELECT root FROM projects")]
-        macos = ctypes.CDLL(None)
-        before = macos.getiopolicy_np(3, 0)     # 3: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, 0: this process
-        macos.setiopolicy_np(3, 0, 2)           # on, also for the programs that start now
-        try:
-            running = [subprocess.Popen(["/usr/bin/find", *(os.path.join(root, name) for name in names), *FETCH],
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                       for root in roots]
-        finally:
-            macos.setiopolicy_np(3, 0, before)
-        end = time.monotonic() + FETCH_SECONDS
+        bring_back([["/usr/bin/find", *(os.path.join(root, name) for name in names), *FETCH] for root in roots])
+
+
+def bring_back(commands):
+    """Start programs that may read what is only in iCloud, and wait at most FETCH_SECONDS for them."""
+    macos = ctypes.CDLL(None)
+    before = macos.getiopolicy_np(3, 0)     # 3: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, 0: this process
+    macos.setiopolicy_np(3, 0, 2)           # on, also for the programs that start now
+    try:
+        running = [subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   for command in commands]
+    finally:
+        macos.setiopolicy_np(3, 0, before)
+    end = time.monotonic() + FETCH_SECONDS
+    with suppress(subprocess.TimeoutExpired):
         for child in running:
             child.wait(max(0, end - time.monotonic()))
 
@@ -291,7 +296,7 @@ def collect_figures():
     """The figures of the day of every folder on Summary or Chat. Nothing here may disturb the sending."""
     try:
         import research_day
-        research_day.collect()
+        research_day.collect(fetch=bring_back if PLATFORM == "darwin" else None)
     except Exception:
         pass
 
