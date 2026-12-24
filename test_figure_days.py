@@ -106,6 +106,11 @@ class Base(unittest.TestCase):
         item, = [item for item in figure_days.of_day(self.root, self.store, day(ago)) if item["path"] == path]
         return item
 
+    def lose_store(self):
+        """The list and the small pictures are gone. The thread that draws them has to be done first."""
+        figure_days.wait_pictures()
+        shutil.rmtree(self.store)
+
     def selected(self, ago=0):
         folder = self.root / "selected_figures" / day(ago)
         return {path.name: path.read_bytes() for path in folder.iterdir()} if folder.is_dir() else None
@@ -364,7 +369,7 @@ class Days(Base):
         with patch.object(figure_days, "COPY_PROJECT", len(png()) * 2 + 8):
             figure_days.collect(self.root, self.store, NOW)
         self.assertEqual(len(list((self.store / "copies").iterdir())), 2)
-        shutil.rmtree(self.store)
+        self.lose_store()
         figure_days.collect(self.root, self.store, NOW)
         self.draw("big.png", 33)
         with patch.object(figure_days, "COPY_FILE", 10):
@@ -506,7 +511,7 @@ class Failures(Base):
             self.assertEqual(figure_days.collect(self.root, self.store, NOW), 1)
         with patch.object(figure_days, "database", side_effect=sqlite3.OperationalError("locked")):
             self.assertEqual(figure_days.collect(self.root, self.store, NOW), 0)
-        shutil.rmtree(self.store)
+        self.lose_store()
         with patch.object(desktop, "git_command", side_effect=ValueError("Install Git")):
             self.assertEqual(figure_days.collect(self.root, self.store, NOW), 0)
             self.assertEqual(self.look(), {})   # an old figure must not pass as new
@@ -603,7 +608,7 @@ class Saving(Base):
 
     def test_a_lost_list_makes_no_duplicate(self):
         self.save(0, "a.png")
-        shutil.rmtree(self.store)
+        self.lose_store()
         self.save(0, "a.png")
         self.assertEqual(self.selected(), {"a.png": png(shade=1)})
 
@@ -1510,7 +1515,7 @@ class Repair(Base):
         tell whose file it is, it only loses its tick when that is taken away."""
         self.draw("a.png", 1)
         self.save(0, "a.png")
-        shutil.rmtree(self.store)
+        self.lose_store()
         self.assertEqual(self.page(), [("a.png", 1, "")])
         self.assertEqual(self.save(0, "a.png"), "1 saved")
         self.assertEqual((self.page(), self.selected()), ([("a.png", 1, "Saved")], {"a.png": png(shade=1)}))
