@@ -152,6 +152,89 @@ class FolderLifecycle(unittest.TestCase):
         self.assertTrue(self.codex.is_symlink())
         self.assertTrue(target.exists())
 
+    def test_a_file_of_somebody_else_in_the_place_of_an_app_that_was_not_chosen(self):
+        theirs = self.root / hooks.CONFIG["antigravity"]
+        self.cli("--hooks", "enable", "--hook-client", "antigravity")
+        with hooks.store(self.root) as db, db:  # an entry of ours is never overlooked
+            db.execute("DELETE FROM controls WHERE key='antigravity'")
+        with sender.registry(), self.assertRaises(ValueError):
+            lifecycle.preflight(self.root)
+        for data in (b"", b'{"hooks": []}', b"// a comment\n{}"):
+            theirs.write_bytes(data)
+            with self.subTest(data=data), sender.registry():
+                lifecycle.preflight(self.root)
+        self.remove()
+        self.assertEqual(theirs.read_bytes(), data)
+
+    def test_every_app_goes_with_the_files_that_it_brought(self):
+        ours = self.root / hooks.CONFIG["antigravity"]
+        self.cli("--hooks", "enable", "--hook-client", "antigravity")
+        changed = {path: path.read_bytes() for path in (self.codex, self.claude, ours, self.instructions)}
+        with patch.object(hooks.agy_hooks, "discard", side_effect=OSError), self.assertRaises(OSError):
+            self.remove()
+        self.assertEqual({path: path.read_bytes() for path in changed}, changed)
+        # The last step fails, and every file comes back.
+        with workspace(self.state) as (pub, host), lifecycle.local_hooks(self.root) as db:
+            changes, _ = lifecycle.changes_for(self.root, pub, host, db, False)
+        self.assertIn((ours, changed[ours], None), changes)
+        with self.assertRaises(FileNotFoundError):
+            lifecycle.apply_changes([*changes, (self.root / "gone", b"old", b"new")])
+        self.assertEqual({path: path.read_bytes() for path in changed}, changed)
+        self.remove()
+        self.assertFalse(ours.parent.exists())
+        with sender.registry():
+            self.assertTrue(lifecycle.restore(self.root, "codex,antigravity"))
+        # Beside the entry of somebody else only ours goes.
+        ours.parent.mkdir()
+        ours.write_bytes(b'{"other": {}}')
+        self.cli("--hooks", "enable", "--hook-client", "codex,antigravity")
+        self.assertIn(b"--receive-hook antigravity", ours.read_bytes())
+        with sender.registry() as db:
+            sender.register(db, "Fictional", self.root, True)
+        self.remove(purge=True)
+        self.assertEqual(ours.read_bytes(), b'{"other": {}}')
+
+    def test_a_folder_of_version_23_stays_as_it_is_and_can_be_removed(self):
+        """The upgrade puts the app at the same place. The folder keeps the helper from before Antigravity."""
+        from lifecycle_install import FILES
+        from test_upgrade_24 import HERE, release_files
+        run, root = self.home / "run", self.home / "older"
+        subprocess.run([*desktop.git_command()[0], "init", "-q", "--template=", str(root)], env=desktop.git_command()[1], check=True)
+
+        def version(files):
+            for name, data in files.items():
+                (run / name).parent.mkdir(parents=True, exist_ok=True)
+                (run / name).write_bytes(data)
+
+        def cli(*args):
+            return subprocess.run([sys.executable, "-I", "-B", str(run / "install_capture.py"), *args],
+                                  cwd=root, capture_output=True, check=True).stdout
+
+        def everything():
+            return {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and path.suffix != ".sqlite"}
+        version(release_files("de3dc1b"))
+        cli("--install", "--project", "Older", "--claude")
+        cli("--hooks", "enable")
+        before, status = everything(), json.loads(cli("--hooks", "status"))
+        version({name: (HERE / name).read_bytes() for name in FILES})
+        after = json.loads(cli("--hooks", "status"))
+        self.assertFalse(after.pop("antigravity")["configured"])
+        self.assertEqual(after, status)
+        self.assertTrue(all(one["configured"] and not one["command_changed"] for one in after.values()))
+        cli("--hooks", "enable")
+        self.assertEqual(everything(), before)
+        self.root, self.state = root, root / sender.STATE
+        with sender.registry() as db:
+            sender.register(db, "Older", root, True)
+        helper = root / installer.FOLDER / "codex_note.py"
+        original = helper.read_bytes()
+        helper.write_bytes(original + b"# Changed by hand\n")
+        with sender.registry(), self.assertRaises(ValueError):
+            lifecycle.preflight(root, purge=True)
+        helper.write_bytes(original)
+        self.remove(purge=True)
+        self.assertFalse((root / installer.FOLDER).exists())
+
     def test_reused_rule_retained_and_restorable(self):
         original = self.instructions.read_bytes()
         with workspace(self.state) as (pub, _):

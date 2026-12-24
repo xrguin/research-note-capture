@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfoNotFoundError
 FILES = ("codex_note.py", "single_user.py", "DRAFTING_RULE.md", "labpilot/__init__.py",
          "labpilot/engine.py", "labpilot/notes.py", "labpilot/render.py", "labpilot/localgit.py")
 SHARED = ("github_sender.py", "relay_sender.py", "labpilot/note_transport.py", "conversation_hooks.py",
-          "chat_extras.py", "desktop_support.py")
+          "chat_extras.py", "desktop_support.py", "agy_hooks.py")
 FOLDER = ".project-monitor"
 MANIFEST = "installed-sha256.json"
 SOURCE = None if Path(__file__).name == "__main__.py" else Path(__file__).resolve().parent
@@ -507,13 +507,13 @@ if __name__ == "__main__":
     mode.add_argument("--hooks", choices=("preview", "enable", "status", "latest", "disable"),
                       help="manage optional, project-local recording of submitted prompts and replies")
     mode.add_argument("--receive-hook", nargs=2, help=argparse.SUPPRESS)
-    mode.add_argument("--attach-to-chat", metavar="claude|codex|latest|NUMBER|status|cancel",
+    mode.add_argument("--attach-to-chat", metavar="APP|latest|NUMBER|status|cancel",
                       help="privately select a PNG or references for a verified chat, or check/cancel")
-    mode.add_argument("--archive-exchange", metavar="claude|codex|latest|NUMBER|status|cancel",
+    mode.add_argument("--archive-exchange", metavar="APP|latest|NUMBER|status|cancel",
                       help="privately review one hook exchange for a future delivery, or check/cancel it")
     mode.add_argument("--auto-archive", choices=("enable","disable","status"),
                       help="manage local consent for future automatic exchanges in this paired folder")
-    parser.add_argument("--hook-client", choices=("claude", "codex"), help="limit --hooks to one client")
+    parser.add_argument("--hook-client", metavar="APPS", help="limit --hooks to these of claude,codex,antigravity")
     mode.add_argument("--sender-status", action="store_true", help="offline counts across all registered projects")
     mode.add_argument("--stop-sharing", dest="sharing", action="store_const", const="stop",
                       help="stop this folder's uploads locally, keeping capture and registration")
@@ -616,6 +616,9 @@ if __name__ == "__main__":
         if args.archive_exchange is not None:
             parser.exit(1, "Archive review stopped. Check local consent, pairing, pending work and selection.\n")
         if args.receive_hook:
+            if args.receive_hook[0] == "antigravity":
+                print("{}")  # the app expects an answer, whatever is wrong with the event or the store
+                parser.exit()
             parser.exit(1, "Local capture skipped. Check project hook status.\n")
         if args.hooks:
             parser.exit(1, "Hook setup or access stopped. Check the installation, recording state, "

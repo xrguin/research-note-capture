@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import sys
 import subprocess
+import time
 
 import codex_note
 from labpilot import notes
@@ -24,15 +25,21 @@ CHAT_GRANT = "archive/v1/approved"
 CHAT_EPOCH = "archive/v1/registration"
 AUTO_GRANT = "archive/v2/local-consent"
 AUTO_WINDOW = "archive/v2/active-window"
+STAMPS = "archive/v2/stamps"  # a consent, and the stamp of each period in which the website allowed its chats
+CHOICE = "choice/v1"  # what this computer chose for the folder, and whether the website knows it
+SEEN = "website/v1"  # whether the website lets the folder send, and its interval
 FIELDS = ("method", "evidence", "limits", "finding", "next", "decision")
 DISCUSSION = ("question", "idea")
 STATE = Path(".project-monitor/.research-notes")
 ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
+WAIT = 30  # seconds that a person's choice and the next page of a pass wait for the registry
 
 
-@contextmanager
-def registry(create=False):
-    """Serialize registrations, removals and sends, including across processes."""
+class SenderBusy(sqlite3.OperationalError):
+    """Another program works with the registry. Nothing was changed."""
+
+
+def registry_path(create=False):
     folder = Path.home() / ".project-monitor-sender"
     path = folder / "registry.sqlite"
     if folder.resolve() != folder or path.is_symlink():
@@ -40,20 +47,35 @@ def registry(create=False):
     if create:
         folder.mkdir(mode=0o700, exist_ok=True)
     if not folder.exists():
-        yield None
-        return
+        return None
     from desktop_support import check_owner
     if not folder.is_dir() or not check_owner(folder, private=True):
         raise ValueError("Insecure sender registry")
-    if not path.exists():
+    if not path.exists() or not create and not path.stat().st_size:  # its first save was cut off
         if not create:
-            yield None
-            return
+            return None
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     if not path.is_file() or path.stat().st_nlink != 1 or not check_owner(path, private=True):
         raise ValueError("Unsafe registry file")
-    with closing(sqlite3.connect(path, timeout=0)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    return path
+
+
+@contextmanager
+def registry(create=False, wait=0):
+    """Serialize registrations, removals and sends, including across processes."""
+    path = registry_path(create)
+    if path is None:
+        yield None
+        return
+    with closing(sqlite3.connect(path, timeout=wait)) as db, db:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked":
+                raise
+            raise SenderBusy("Sender busy") from None
+        # The window looks into this file at any time. A save waits for such a short look.
+        db.execute("PRAGMA busy_timeout=5000")
         if create:
             db.execute("CREATE TABLE IF NOT EXISTS sender(id TEXT PRIMARY KEY)")
             if db.execute("SELECT COUNT(*) FROM sender").fetchone() == (0,):
@@ -63,6 +85,19 @@ def registry(create=False):
                 label TEXT NOT NULL, origin TEXT UNIQUE NOT NULL, baseline TEXT NOT NULL,
                 discussion INTEGER NOT NULL CHECK(discussion IN (0,1)))""")
         yield db
+
+
+@contextmanager
+def registry_copy():
+    """What the registry held after its last save, also while a sending pass works with it. For looking only."""
+    path = registry_path()
+    if path is None:
+        yield None
+        return
+    with closing(sqlite3.connect(":memory:")) as copy:
+        with closing(sqlite3.connect(path, timeout=5)) as db:
+            db.backup(copy)
+        yield copy
 
 
 def sender_id(db):
@@ -89,10 +124,52 @@ def check_identity(pub, label, origin):
         raise ValueError("Registration changed")
 
 
-def ready(pub, host, label, origin, *, allow_unbound=False):
-    codex_note._ready(pub, host, allow_unbound=allow_unbound)
+def ready(pub, host, label, origin, *, allow_unbound=False, allow_paused=False):
+    """allow_paused is for a folder that is off: it can be connected, and it can send its last chats."""
+    if allow_paused and pub.control("paused") == "yes":
+        check_folder(pub, allow_unbound=allow_unbound)
+        if pub.control(codex_note.ENROLLMENT) != "enabled":
+            raise ValueError("Workspace unavailable")
+    else:
+        codex_note._ready(pub, host, allow_unbound=allow_unbound)
     host.require(pub.author)
     check_identity(pub, label, origin)
+
+
+def joinable(pub, host, account, row):
+    """A folder can be connected while it sends and while it is off, but not while only its sharing is stopped."""
+    ready(pub, host, row[2], row[3], allow_paused=True)
+    if sharing_stopped(pub, account, row) and pub.control("paused") != "yes":
+        raise ValueError("Sharing stopped")
+
+
+def choice(pub):
+    """The mode and the interval that a person chose on this computer, or None in a folder from an earlier version."""
+    saved = pub.control(CHOICE)
+    return json.loads(saved) if saved else None
+
+
+def finish_save(pub, host):
+    """Finish a note whose program was ended while it saved. An entry that still waits afterwards is an error."""
+    cut = {slot for slot, in pub.db.execute("SELECT slot FROM queue WHERE accepted=0")}
+    if cut:
+        # The caller holds the folder lock, so only a computer that lost power can have left these behind.
+        for name in ("index.lock", "HEAD.lock", "refs/heads/main.lock"):
+            lock = pub.repo.path / name
+            if lock.exists() and abs(time.time() - lock.stat().st_mtime) > 60:
+                lock.unlink()
+        now = codex_note._now()
+        pub.sync(now)
+        host.collect(pub.repo, now)
+        pub.reconcile(host)
+        if pub.pending():
+            raise ValueError("Unfinished entry")
+    # The note helper writes the reference last. Without it a note is never sent, and never updated again.
+    saved = pub.db.execute("SELECT slot,max(rev) FROM queue WHERE accepted=1 GROUP BY slot").fetchall()
+    for slot, rev in saved:
+        if (codex_note.REF.fullmatch(f"{slot}/r{rev}") and not pub.control(slot)
+                and (slot in cut or pub.control("codex/" + slot) is None)):
+            pub.set_control("codex/" + slot, str(rev))
 
 
 def registration(account, alias, discussion, stopped):
@@ -180,31 +257,45 @@ def fingerprint(fields):
     return hashlib.sha256(encode(fields).encode()).hexdigest()
 
 
+def present_notes(pub, host):
+    """The baseline of a connection. Of the notes that exist now, only later changes are sent."""
+    finish_save(pub, host)
+    return encode({slot: [rev, fingerprint(current(pub, host, slot, rev)[1])] for slot, rev in slots(pub)})
+
+
+def start_afresh(db, root):
+    """Notes from before a first connection stay on this computer, also after an attempt that was cancelled."""
+    with workspace(root / STATE, lock_timeout=3) as (pub, host):
+        db.execute("UPDATE projects SET baseline=? WHERE root=?", (present_notes(pub, host), str(root)))
+
+
 def register(db, alias, root, discussion=False):
     existing = available(db, alias, root)
-    with workspace(root / STATE) as (pub, host):
-        codex_note._ready(pub, host)
+    with workspace(root / STATE, lock_timeout=3) as (pub, host):
+        paused = pub.control("paused") == "yes"
+        if not paused:
+            codex_note._ready(pub, host)
         if existing:
             label, origin, mode = db.execute("SELECT label,origin,discussion FROM projects WHERE alias=?",
                                              (alias,)).fetchone()
             if mode != discussion:
                 raise ValueError("Unregister before changing the sharing mode")
-            ready(pub, host, label, origin)
+            ready(pub, host, label, origin, allow_paused=True)
             return
         # Enrollment never backfills existing research. Re-enrolling is forward-only too.
-        baseline = {slot: [rev, fingerprint(current(pub, host, slot, rev)[1])] for slot, rev in slots(pub)}
+        baseline = present_notes(pub, host)
         origin = pub.control(ORIGIN)
         if origin is None:
             origin = secrets.token_hex(12)  # A public namespace, never a credential.
             pub.set_control(ORIGIN, origin)
-        ready(pub, host, pub.project, origin)
+        ready(pub, host, pub.project, origin, allow_paused=True)
         previous = pub.control(REGISTRATION)
-        stopped = False
+        stopped = paused  # a folder that is off stays off when it is connected
         if previous is not None:
             prior = json.loads(previous)
             if not isinstance(prior, list) or len(prior) not in (3, 4) or prior[3:] not in ([], ["stopped"]):
                 raise ValueError("Invalid earlier registration")
-            stopped = len(prior) == 4
+            stopped = stopped or len(prior) == 4
         pub.set_control(AUTO_GRANT, "")
         pub.set_control(AUTO_WINDOW, "")
         pub.set_control(EXTRA_GRANT, "")
@@ -212,7 +303,7 @@ def register(db, alias, root, discussion=False):
         pub.set_control(CHAT_EPOCH, secrets.token_hex(16))
         pub.set_control(REGISTRATION, registration(sender_id(db), alias, int(discussion), stopped))
         db.execute("INSERT INTO projects VALUES (?,?,?,?,?,?)",
-                   (alias, str(root), pub.project, origin, encode(baseline), int(discussion)))
+                   (alias, str(root), pub.project, origin, baseline, int(discussion)))
 
 
 def verify_legacy_folder(db, root, pub):
@@ -276,26 +367,21 @@ def change(pub, host, prefix, baseline, slot, rev, discussion, standard_only=Fal
     return key, f"incoming/v1/{account}/{alias}/{origin}/{ref}.json", raw, [number, signature, blob_id(raw)]
 
 
-def process(account, row, inbox, *, standard_only=False, source_for=None):
+def process(account, row, inbox, *, standard_only=False, source_for=None, allow_paused=False):
+    """Upload the notes that wait. Only short looks lock the folder, so its hooks and notes go on meanwhile."""
     alias, folder, label, origin, encoded, discussion = row
     prefix = account, alias, origin
     baseline = json.loads(encoded)
     if not isinstance(baseline, dict):
         raise ValueError("Invalid enrollment")
     result = dict(pending=0, verified=0, blocked=0, discussion=bool(discussion))
-    with workspace(Path(folder) / STATE, allow_unbound=inbox is None) as (pub, host):
-        stopped = sharing_stopped(pub, account, row)
-        if stopped:
+    items = []
+    with workspace(Path(folder) / STATE, lock_timeout=3, allow_unbound=inbox is None) as (pub, host):
+        if sharing_stopped(pub, account, row):
             result["sharing_stopped"] = True
             if inbox is not None:
                 return {"sharing_stopped": True}
-
-        def check_registration():
-            ready(pub, host, label, origin, allow_unbound=inbox is None)
-            if sharing_stopped(pub, account, row) != stopped:
-                raise ValueError("Registration changed")
-
-        check_registration()
+        ready(pub, host, label, origin, allow_unbound=inbox is None, allow_paused=allow_paused)
         if not check_folder(pub, allow_unbound=inbox is None):
             result["update_required"] = True
         for slot, rev in list(slots(pub)):
@@ -304,42 +390,46 @@ def process(account, row, inbox, *, standard_only=False, source_for=None):
             except ERRORS:
                 result["blocked"] += 1
                 continue
-            if item is None:
-                continue
-            result["pending"] += 1
-            if inbox is None or result.get("unconfirmed"):
-                continue
-            key, path, raw, mark = item
+            if item is not None:
+                result["pending"] += 1
+                items.append((slot, rev, item))
+    if inbox is None:
+        return result
+    for slot, rev, item in items:
+        key, path, raw, mark = item
 
-            def guard():
-                check_registration()
-                if change(pub, host, prefix, baseline, slot, rev, discussion, standard_only) != item:
+        def look(step=None):
+            """The folder still allows this upload, and the note is the one that was read. Then take the step."""
+            with workspace(Path(folder) / STATE, lock_timeout=3) as (pub, host):
+                ready(pub, host, label, origin, allow_paused=allow_paused)
+                if (sharing_stopped(pub, account, row) or
+                        change(pub, host, prefix, baseline, slot, rev, discussion, standard_only) != item):
                     raise ValueError("Stale note")
+                return step(pub) if step else None
 
-            def before_create():
-                guard()
-                # Persist uncertainty before dispatch so even a lost reply can be reconciled.
-                if standard_only:
-                    # Do not expand an already-dispatched investigation on a later settings change.
-                    pub.set_control(key + "/standard", "1")
-                pub.set_control(key, encode(mark + ["pending"]))
+        def dispatch(pub):
+            # Persist uncertainty before dispatch so even a lost reply can be reconciled.
+            if standard_only:
+                # Do not expand an already-dispatched investigation on a later settings change.
+                pub.set_control(key + "/standard", "1")
+            pub.set_control(key, encode(mark + ["pending"]))
 
-            try:
-                # The optional relay envelope never changes the GitHub bytes or their receipt.
-                options = {}
-                if source_for and not standard_only and discussion and slot not in baseline:
-                    if "question" in json.loads(raw).get("fields", {}):
-                        source = source_for(pub, slot, rev)
-                        if source:
-                            options["source"] = source
-                if inbox.deliver(path, raw, guard, before_create, **options) != mark[2]:
-                    raise DeliveryError("Unconfirmed transfer")
-                guard()
-                pub.set_control(key, encode(mark + ["verified"]))
-                result["verified"] += 1
-                result["pending"] -= 1
-            except ERRORS:
-                result["unconfirmed"] = True
+        try:
+            # The optional relay envelope never changes the GitHub bytes or their receipt.
+            options = {}
+            if source_for and not standard_only and discussion and slot not in baseline:
+                if "question" in json.loads(raw).get("fields", {}):
+                    source = source_for(look, slot, rev)
+                    if source:
+                        options["source"] = source
+            if inbox.deliver(path, raw, look, lambda: look(dispatch), **options) != mark[2]:
+                raise DeliveryError("Unconfirmed transfer")
+            look(lambda pub: pub.set_control(key, encode(mark + ["verified"])))
+            result["verified"] += 1
+            result["pending"] -= 1
+        except ERRORS:
+            result["unconfirmed"] = True
+            break
     return result
 
 

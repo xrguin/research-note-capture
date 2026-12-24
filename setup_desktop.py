@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -18,8 +19,10 @@ from zoneinfo import ZoneInfo
 
 
 TITLE = "Project Monitor"
-REQUIRED_FILES = ("dashboard.py", "index.html", "style.css", "app.js",
-                  "gui_actions.py", "install_capture.py", "desktop_support.py", "chrome_launch.py")
+REQUIRED_FILES = ("dashboard.py", "window.py", "window_dialogs.py", "window_research.py", "window_style.py", "live_feed.py",
+                  "figures.py", "figure_days.py", "research_day.py", "exchange.py", "folder_mode.py",
+                  "daily_line.py", "agy_hooks.py", "gui_actions.py", "install_capture.py", "desktop_support.py")
+LOST_CLICKS = "Clicks may get lost with this Python. Install the current Python from python.org."
 
 
 class SetupError(ValueError):
@@ -90,6 +93,23 @@ def check_tk():
     tkinter.Tcl().eval("info patchlevel")
 
 
+def window_report(system):
+    """On macOS, name the Python of the window. An old Tk is reported and never blocks an installation."""
+    if system != "mac":
+        return []
+    # The service makes this choice at every start. Asked in its own process, so that Setup
+    # does not load the service into itself.
+    code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import dashboard; "
+            "print(json.dumps(dashboard.window_python()))")
+    try:
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(Path(__file__).resolve().parent)],
+                                capture_output=True, check=True, timeout=30, stdin=subprocess.DEVNULL)
+        python, old = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ["Window: the installed Pythons could not be checked."]
+    return [f"Window: {python}"] + ([LOST_CLICKS] if old else [])
+
+
 def check_secret_service():
     import gi
     gi.require_version("Secret", "1")
@@ -127,11 +147,8 @@ def prerequisites(root, python, system):
     minimum = (3, 13) if system == "windows" else (3, 11)
     if sys.version_info < minimum:
         local.append(f"Use native Python {minimum[0]}.{minimum[1]} or newer.")
-    from chrome_launch import chrome_executable
     import desktop_support
     checks = [
-        (local, lambda: chrome_executable(system),
-         "Google Chrome stable was not found in a standard location. Ask before installing approved software."),
         (local, check_tk, "Tk unavailable. Use approved Python with Tk (Ubuntu package python3-tk)."),
         (local, lambda: ZoneInfo("America/Indiana/Indianapolis"),
          "Time zone data unavailable. Use approved Python with time zone data (Windows dependency tzdata)."),
@@ -414,6 +431,8 @@ def main(argv=None):
             print("Required:", message)
         for message in delivery:
             print("Delivery:", message)
+        for message in window_report(system):
+            print(message)
         if local or args.check and delivery:
             return 1
         if args.check:
@@ -434,7 +453,7 @@ def main(argv=None):
             cleanup_assets.record_env()
         print(f"Launcher ready: {launcher}")
         if delivery:
-            print("Opening the local dashboard. Resolve delivery prerequisites in this same Python before connecting.")
+            print("Opening Project Monitor. Resolve delivery prerequisites in this same Python before connecting.")
         spawn_dashboard(root, python, system)
         return 0
     except (SetupError, OSError, ValueError, subprocess.SubprocessError) as error:

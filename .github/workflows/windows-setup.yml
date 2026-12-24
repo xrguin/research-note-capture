@@ -6,8 +6,6 @@ on:
       - test/windows-setup-pm15
     paths:
       - '*.py'
-      - 'app.js'
-      - 'index.html'
       - 'SOURCE_SETUP.md'
       - 'labpilot/*.py'
       - 'requirements-desktop.txt'
@@ -18,7 +16,7 @@ permissions:
 jobs:
   windows-setup:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +37,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B test_legacy_clone.py --stage
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123","14255a10511f5de6b90cebb6ce380281acde7b55","1540ac03e73032243b1dede5325ff3196a3c2f7b","108c339c2b636205a6b722bc4369ff45adfef8aa")) {
+          foreach ($rev in @("51957ad4554da556e59664088d9adfd349d96aa6","2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123","14255a10511f5de6b90cebb6ce380281acde7b55","1540ac03e73032243b1dede5325ff3196a3c2f7b","108c339c2b636205a6b722bc4369ff45adfef8aa","de3dc1b3d2d41b0c1051dafb5c736af8ce10b298")) {
             $zip = $rev.Substring(0,7) + ".zip"
             git archive --format=zip --output=$zip $rev
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -57,6 +55,14 @@ jobs:
           $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
           & $python -VV
           & $python -I -B test_windows_setup.py -v NativeWindows.test_private_directory_descriptor
+      - name: Open the window and use it with fictional data
+        shell: pwsh
+        run: |
+          $python = Join-Path $env:RUNNER_TEMP '.project-monitor-env\Scripts\python.exe'
+          foreach ($test in @('test_window.py', 'test_window_research.py', 'test_service.py', 'test_figures.py', 'test_figure_days.py')) {
+            & $python -I -B $test -v
+            if ($LASTEXITCODE) { throw "$test failed on Windows." }
+          }
       - name: Verify installation, recording and delivery under a temporary standard login
         shell: powershell
         run: |
@@ -71,8 +77,17 @@ jobs:
             $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
             $out = Join-Path $env:RUNNER_TEMP 'pm-test-output.txt'
             $err = Join-Path $env:RUNNER_TEMP 'pm-test-error.txt'
-            foreach ($test in @('test_windows_setup.py', 'test_chat_rules.py', 'test_chat_queue.py')) {
-              $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList "-I -B $test -v" -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            # A test login inherits the temporary folder of the runner. Give each test its own.
+            $login = Join-Path $env:RUNNER_TEMP 'pm_test_login.py'
+            Set-Content -LiteralPath $login -Encoding ascii -Value @(
+              'import runpy, sys, tempfile',
+              'from win32com.shell import shell, shellcon',
+              'tempfile.tempdir = shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, 0, 0)',
+              'sys.argv = sys.argv[1:]',
+              'sys.path.insert(0, "")',
+              'runpy.run_path(sys.argv[0], run_name="__main__")')
+            foreach ($test in @('test_windows_setup.py', 'test_chat_rules.py', 'test_chat_queue.py', 'test_folder_mode.py', 'test_daily_line.py', 'test_agy_hooks.py', 'test_live_feed.py', 'test_research_day.py', 'test_exchange.py', 'test_cleanup_assets.py', 'test_setup_end.py')) {
+              $proc = Start-Process -FilePath $python -Credential $credential -LoadUserProfile -WorkingDirectory $env:GITHUB_WORKSPACE -ArgumentList "-I -B `"$login`" $test -v" -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
               Get-Content -LiteralPath $out,$err
               if ($proc.ExitCode -ne 0) { throw "$test failed on Windows." }
             }
@@ -83,7 +98,7 @@ jobs:
 
   ubuntu-setup:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -96,21 +111,21 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: ${{ matrix.python }}
-      - name: Check release and exercise four previous desktop versions
+      - name: Check release and exercise previous desktop versions
         shell: bash
         run: |
           set -eu
           umask 077
           export HOME="$(mktemp -d)" PM_TEST_ARCHIVES="$RUNNER_TEMP"
           unset XDG_CONFIG_HOME XDG_DATA_HOME
-          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123 14255a10511f5de6b90cebb6ce380281acde7b55 1540ac03e73032243b1dede5325ff3196a3c2f7b 108c339c2b636205a6b722bc4369ff45adfef8aa; do
+          for rev in 51957ad4554da556e59664088d9adfd349d96aa6 2b1ade43c81ebb4d12dd7c32a1d0a8185cec9123 14255a10511f5de6b90cebb6ce380281acde7b55 1540ac03e73032243b1dede5325ff3196a3c2f7b 108c339c2b636205a6b722bc4369ff45adfef8aa de3dc1b3d2d41b0c1051dafb5c736af8ce10b298; do
             git archive --format=zip --output="$PM_TEST_ARCHIVES/${rev:0:7}.zip" "$rev"
           done
           python -I -B release_lint.py
           python -I -B test_windows_silent.py -v
-          python -I -B test_tab_session.py -v
           python -I -B test_release.py -v
           python -I -B test_release.py --native-upgrade
+          python -I -B test_upgrade_24.py -v
           python -I -B test_upgrade_prune.py -v
           python -I -B test_legacy_clone.py --stage
           python -I -B test_legacy_clone.py --verify
@@ -127,6 +142,18 @@ jobs:
           python -I -B test_dual_capture.py -v
           python -I -B test_chat_rules.py -v
           python -I -B test_chat_queue.py -v
+          python -I -B test_folder_mode.py -v
+          python -I -B test_daily_line.py -v
+          python -I -B test_agy_hooks.py -v
           python -I -B test_lifecycle_folder.py -v
           python -I -B test_cli_diagnostics.py -v
-          python -I -B check_loopback.py
+          python -I -B test_service.py -v
+          python -I -B test_live_feed.py -v
+          python -I -B test_figures.py -v
+          python -I -B test_figure_days.py -v
+          python -I -B test_research_day.py -v
+          python -I -B test_exchange.py -v
+          python -I -B test_cleanup_assets.py -v
+          python -I -B test_setup_end.py -v
+          xvfb-run -a python -I -B test_window.py -v
+          xvfb-run -a python -I -B test_window_research.py -v

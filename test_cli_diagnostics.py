@@ -59,7 +59,7 @@ class CliDiagnostics(unittest.TestCase):
         message = self.failure(("--hooks", "preview"),
                                "Review --preview-update and update the installed pause guard first.\n")
         self.assertTrue(message.startswith("PM-HOOK-PREVIEW: "))
-        self.assertIn("Manage → Update helper", message)
+        self.assertIn("Update the helper", message)
 
     def test_transport_errors_remain_private_and_stage_specific(self):
         args = ("--hooks", "enable")

@@ -157,6 +157,26 @@ class Launchers(unittest.TestCase):
             (self.root / name).touch()
         setup.validate_checkout(self.root)
 
+    def test_setup_needs_no_chrome(self):
+        with patch.dict(sys.modules, {"chrome_launch": None}), patch.object(setup, "check_git"), \
+                patch.object(setup, "check_tk"):
+            local, delivery = setup.prerequisites(self.root, Path(sys.executable), "mac")
+        self.assertFalse([line for line in local + delivery if "Chrome" in line])
+
+    def test_setup_names_the_python_of_the_window_on_macos_only(self):
+        for old, more in ((False, []), (True, [setup.LOST_CLICKS])):
+            answer = json.dumps(["/Fictional/python3.14", old]).encode()
+            with patch.object(setup.subprocess, "run") as run:
+                run.return_value.stdout = answer
+                self.assertEqual(setup.window_report("mac"), ["Window: /Fictional/python3.14"] + more)
+        with patch.object(setup.subprocess, "run", side_effect=AssertionError("Not asked elsewhere")):
+            self.assertEqual(setup.window_report("windows") + setup.window_report("ubuntu"), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "The choice of a Python is for macOS")
+    def test_the_service_answers_which_python(self):
+        line = setup.window_report("mac")[0]
+        self.assertTrue(Path(line.removeprefix("Window: ")).is_file(), line)
+
     def test_local_dashboard_with_missing_delivery_dependencies(self):
         for check, result in [(True, 1), (False, 0)]:
             with (patch.object(Path, "home", return_value=self.base),

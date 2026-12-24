@@ -1,6 +1,5 @@
 """Local capture removal and explicit restoration, under the sender registry lock."""
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,10 +18,6 @@ from single_user import file_identity, workspace
 
 REMOVED = "desktop/removed-v1"
 PREEXISTING_RULE = "desktop/preexisting-rule"
-PREVIOUS_LOCALGIT = {
-    7652: "a4036a430544091e2dff1aabf686057c3557b5c35cbb37c68eadecb31b9468fa",  # PM-15
-    8442: "92bd11b34e611ca1dae35b2eddb2570170d8edf298e5570e5e5795544fd252e7",  # PM-18 to 20.1
-}
 
 
 def require(condition):
@@ -135,10 +130,21 @@ def rule_changes(root, preserve_preexisting=True, created_claude=False):
     return changes
 
 
+def calls_us(root, path):
+    """Does this file call the hook of this folder? It can be somebody else's, so also a link, damaged or missing."""
+    try:
+        return path.is_file() and hooks.pin(root).encode() in path.read_bytes()
+    except OSError:
+        return False
+
+
 def hook_changes(root, db):
     changes = []
     for client, name in hooks.CONFIG.items():
         path = root / name
+        previous = hooks.configured(db, client) if db is not None else None
+        if client == "antigravity" and not previous and not calls_us(root, path):
+            continue  # not chosen in this folder. What is there belongs to somebody else
         if present(path.parent):
             checked(path.parent, directory=True)
         if not present(path):
@@ -147,12 +153,11 @@ def hook_changes(root, db):
         old = path.read_bytes()
         config = json.loads(old, object_pairs_hook=codex_note._unique)
         require(isinstance(config, dict) and isinstance(config.get("hooks", {}), dict))
-        previous = hooks.configured(db, client) if db is not None else None
         if "--receive-hook" not in json.dumps(config):
             continue
         _, _, new, _ = hooks.settings(root, client, False, previous)
         # A modified group or another event using the receiver is not ours to delete.
-        require("--receive-hook" not in new.decode())
+        require(new is None or "--receive-hook" not in new.decode())
         changes.append((path, old, new))
     return changes
 
@@ -176,26 +181,12 @@ def purge_inventory(root, pub, host):
     # Opening the exclusive workspace lock may create its transient journal.
     # SQLite owns this file and must remove it when the lock closes.
     inventory.pop(state / "lock.sqlite-journal", None)
-    files = installer.payload()
-    # Older releases installed the same seven other files but a different local Git
-    # helper. Recognize just those exact previously released bytes, and verify
-    # the original receipt against the entire resulting payload below.
-    name = "labpilot/localgit.py"
-    path = folder / name
-    require(path in inventory and stat.S_ISREG(inventory[path].st_mode))
-    with path.open("rb") as stream:
-        installed = stream.read(max(len(files[name]), *PREVIOUS_LOCALGIT) + 1)
-    if installed != files[name]:
-        require(hashlib.sha256(installed).hexdigest() == PREVIOUS_LOCALGIT.get(len(installed)))
-        files[name] = installed
-    files[installer.MANIFEST] = installer.hashes(files)
-    files[".gitignore"] = b"*\n"
-    for name, data in files.items():
-        path = folder / name
-        require(path in inventory and path.is_file())
-        with path.open("rb") as stream:
-            require(stream.read(len(data) + 1) == data)
-    expected = {folder / name for name in files} | {folder / "labpilot", state}
+    # The helper can be from an earlier version. Its own receipt tells whether its files are unchanged.
+    names = (*installer.FILES, installer.MANIFEST, ".gitignore")
+    require(all(folder / name in inventory and (folder / name).is_file() for name in names))
+    files = {name: (folder / name).read_bytes() for name in names}
+    require(files.pop(".gitignore") == b"*\n" and files.pop(installer.MANIFEST) == installer.hashes(files))
+    expected = {folder / name for name in names} | {folder / "labpilot", state}
     expected.update(state / name for name in ("profile.json", ".gitignore", "lock.sqlite", "publisher.sqlite",
                                                "host.sqlite", ".lab-notes", ".lab-notes/outbox"))
     require(expected <= set(inventory) and (state / ".gitignore").read_bytes() in (b"*\n", b"*\r\n"))
@@ -248,28 +239,15 @@ def preflight(root: Path, purge=False):
         changes_for(root, pub, host, db, purge)
 
 
-def replace_or_delete(path, old, new):
-    if new is None:
-        checked(path)
-        require(path.read_bytes() == old)
-        path.unlink()
-    else:
-        installer.replace_checked(path, old, new)
-
-
 def apply_changes(changes):
     done = []
     try:
         for path, old, new in changes:
-            replace_or_delete(path, old, new)
+            hooks.put(path, old, new, installer.replace_checked)
             done.append((path, old, new))
     except BaseException:
         for path, old, new in reversed(done):
-            if new is None:
-                with path.open("xb") as stream:
-                    stream.write(old)
-            else:
-                installer.replace_checked(path, new, old)
+            hooks.put(path, new, old, installer.replace_checked)
         raise
 
 
@@ -315,7 +293,7 @@ def cleanup(root: Path, purge=False, *, recheck=None):
 
 def restore(root: Path, clients):
     """Explicit Add of a previously removed folder; preserve its original local history."""
-    require(clients in ("codex", "claude", "claude,codex", "none"))
+    require(clients in (*hooks.CLIENTS, "none"))
     with local_workspace(root) as (pub, host):
         if pub.control(REMOVED) != "yes":
             return False

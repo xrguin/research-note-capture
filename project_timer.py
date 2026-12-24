@@ -106,6 +106,12 @@ def check_timer_ready(scope):
 
 
 def tick(scope, *, basic_only=False, require_desktop=False):
+    if not basic_only:
+        try:  # save the daily sentences first, so that this pass can send them
+            import daily_line
+            daily_line.save_all()
+        except Exception:
+            pass
     results = relay.send_basic_once(scope) if basic_only else relay.send_once(scope=scope, require_desktop=require_desktop)
     require(scope[2] in results)
     # An optional status report can fail after a successful upload. Report the
@@ -218,8 +224,7 @@ def ensure_sender(db, scope, *, basic_only=False):
     def verify():
         require(project in relay.timer_projects(db, anchor))
         with sender.workspace(Path(project[1]) / sender.STATE, lock_timeout=3) as (pub, host):
-            sender.ready(pub, host, project[2], project[3])
-            require(not sender.sharing_stopped(pub, account, project))
+            sender.joinable(pub, host, account, project)
 
     verify()
     reuse = False
@@ -240,6 +245,24 @@ def enable():
         require(single_route() == scope)
     activate(units("project-monitor-send", HERE / "project_timer.py", scope), recheck)
     return scope[2]
+
+
+def exchange_statuses():
+    """The status of the day for the other computers. Nothing here may disturb the sending."""
+    try:
+        import exchange
+        exchange.after_check()
+    except Exception:
+        pass
+
+
+def collect_figures():
+    """The figures of the day of every folder on Summary or Chat. Nothing here may disturb the sending."""
+    try:
+        import research_day
+        research_day.collect()
+    except Exception:
+        pass
 
 
 def main():
@@ -272,7 +295,12 @@ def main():
             stage(units("project-monitor-send", HERE / "project_timer.py", scope))
             print("Verified registration. Timer files ready. No systemctl command run.")
         else:
-            tick(scope, basic_only=args.tick_basic, require_desktop=PLATFORM in ("darwin", "win32"))
+            try:
+                tick(scope, basic_only=args.tick_basic, require_desktop=PLATFORM in ("darwin", "win32"))
+            finally:
+                if args.tick:
+                    exchange_statuses()
+                    collect_figures()
     except sender.ERRORS:
         parser.exit(1, "Timer operation failed. Check the paired route, Setup enrollment and user units.\n")
 

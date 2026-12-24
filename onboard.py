@@ -150,11 +150,11 @@ def local(root, label, action):
             if current["codex"]["configured"]:
                 print("Already configured. Verify a new turn in the client before relying on it.")
                 return
-            if current["claude"]["configured"]:
+            if any(item["configured"] for item in current.values()):
                 raise ValueError("Another client is configured. Review the existing installation first.")
-        confirm("RECORD", "Install local Codex hooks in this folder only. Eligible future prompts and final "
-                "replies are saved as plaintext. No new upload permission or background job. "
-                "Existing sharing settings, if any, remain in effect.")
+        confirm("RECORD", "Install local Codex hooks in this folder only. The times of future prompts and final "
+                "replies are saved, and their text only while chats are shared, until the website has it. "
+                "No new upload permission or background job. Existing sharing settings, if any, remain in effect.")
         if not installed:
             run(root, "--install", "--project", label)
         run(root, "--hooks", "preview", "--hook-client", "codex")
@@ -171,7 +171,7 @@ def connect(root, alias, origin, authorize_chats):
     relay.validate(origin)
     check_delivery()
     hooks = checked_hooks(root)
-    if not hooks["codex"]["configured"] or hooks["codex"]["blocked"] or hooks["claude"]["configured"]:
+    if [name for name, item in hooks.items() if item["configured"]] != ["codex"] or hooks["codex"]["blocked"]:
         raise ValueError("Expected active Codex-only hooks. Check the current client configuration.")
     if not hooks["codex"]["answers"]:
         raise ValueError("Verify one harmless new local turn first.")

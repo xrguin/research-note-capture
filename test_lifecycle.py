@@ -40,6 +40,7 @@ class Integration(unittest.TestCase):
         git,env=gui.desktop.git_command()
         subprocess.run([*git,"init","-q","--template=","."],cwd=root,env=env,check=True)
         gui.perform("add",root,alias=root.name.replace(" ","-"),clients="codex")
+        gui.perform("mode",root,mode="summary")
 
     def review(self):
         return lc.snapshot(gui.list_folders())
@@ -60,7 +61,8 @@ class Integration(unittest.TestCase):
             self.assertEqual(len(self.review()),2)
             with sender.registry() as db:
                 sender.register(db,"My-project",self.folder,True)
-            self.assertFalse(any(r["stopped"] for r in gui.list_folders()))
+            # A folder that comes back is off again, the other one goes on.
+            self.assertEqual({r["alias"]:r["mode"] for r in gui.list_folders()},{"My-project":"off","Other":"summary"})
             with patch.object(setup,"native_platform",return_value="mac"),patch("lifecycle_install.setup.native_platform",return_value="mac"):
                 runtime=installer.install(self.source,self.py)
                 app=setup.install_launcher(runtime,self.py,"mac",self.home)

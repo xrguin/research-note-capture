@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import sys
 import time
 
@@ -32,19 +33,34 @@ def release_lock():
     parent.mkdir(mode=0o700, exist_ok=True)
     install.private_directory(parent, "local app folder")
     lock = parent/".upgrading"
-    try:
-        lock.mkdir(mode=0o700)
-    except FileExistsError:
-        raise setup.SetupError("PM-BUSY: Another setup is active or needs review. Keep its files.") from None
+    busy = setup.SetupError("PM-BUSY: Another setup is active or needs review. Keep its files.")
+    # The owner file is locked as long as its Setup lives, however it ends. A marker that was left is kept and
+    # taken over, so that of two Setups only the one with the lock goes on.
+    if os.path.lexists(lock):
+        owner = install.take_marker(lock)
+    else:
+        try:
+            lock.mkdir(mode=0o700)
+        except FileExistsError:
+            raise busy from None
+        owner = install.try_lock(lock/"owner")
+    if owner is None:
+        raise busy
     identity = lock.lstat()
     try:
         yield lock
     finally:
         if os.path.samestat(lock.lstat(), identity):
+            if os.name == "nt":
+                owner.close()       # Windows does not delete an open file
+            install.clear_marker(lock)
+            owner.close()
             try:
                 lock.rmdir()
             except OSError:
                 raise setup.SetupError("PM-BUSY: The setup folder contains unexpected files. Keep them for review.") from None
+        else:
+            owner.close()
 
 
 def validate_runtime(source, python, instance):
@@ -54,9 +70,9 @@ def validate_runtime(source, python, instance):
         raise setup.SetupError("PM-VERIFY: The runtime or launcher changed. Previous copies retained.")
 
 
-def await_chrome(runtime, python, system, lock, instance):
-    # The installed server writes a one-use local receipt only after the new
-    # page authenticates, loads its folder list and enables Add Project.
+def await_window(runtime, python, system, lock, instance):
+    # The installed service writes a one-use local receipt only after the new
+    # window has drawn its first folder list and says it is ready.
     probe = secrets.token_hex(24)
     path = lock/probe
     setup.spawn_dashboard(runtime, python, system, probe=probe)
@@ -68,7 +84,7 @@ def await_chrome(runtime, python, system, lock, instance):
         if time.monotonic() >= deadline:
             break
         time.sleep(.15)
-    raise setup.SetupError("PM-CHROME: No ready signal from the new dashboard. Old copies retained. Retry the same Setup prompt.")
+    raise setup.SetupError("PM-WINDOW: No ready signal from the new window. Old copies retained. Retry the same Setup prompt.")
 
 
 def apply_release(source, revision, python, system, *, new_env=False):
@@ -90,14 +106,16 @@ def apply_release(source, revision, python, system, *, new_env=False):
         assets.record(source, python)
         if new_env:
             assets.record_env()
-        print("Checking the new Chrome window. Wait for setup to finish.", flush=True)
-        await_chrome(runtime, python, system, lock, instance)
+        for line in setup.window_report(system):
+            print(line)
+        print("Checking the new Project Monitor window. Wait for setup to finish.", flush=True)
+        await_window(runtime, python, system, lock, instance)
         verify_source(source, revision)
         validate_runtime(source, python, instance)
         reasons = {}
         removed, retained = assets.prune_upgrades(source, reasons=reasons)
         validate_runtime(source, python, instance)
-        print("Already current. Verified runtime, launcher and Chrome ·", revision[:12])
+        print("Already current. Verified runtime, launcher and window ·", revision[:12])
         print("Removed verified obsolete copies:", len(removed))
         for name in removed:
             print("Removed:", name)
@@ -106,7 +124,7 @@ def apply_release(source, revision, python, system, *, new_env=False):
                 print("Retained:", name, "-", reasons.get(name, "could not verify safe removal"))
             print("PM-RETAINED: Installation verified. Cleanup incomplete. Preserve the remaining files.")
             return 2
-    print("PM-READY: Local controls · 23 verified. Upgrade cleanup complete.")
+    print("PM-READY: Project Monitor 24 verified. Upgrade cleanup complete.")
     return 0
 
 
@@ -116,6 +134,12 @@ def main(argv=None):
     parser.add_argument("revision", help="Full revision supplied by the Setup page")
     parser.add_argument("--new-private-env", action="store_true", help="Register a newly created dedicated Mac environment.")
     args = parser.parse_args(argv)
+    # A closed terminal or the time limit of an agent must still free the lock and undo a half swap.
+    def ended(*_):
+        raise SystemExit(1)
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), ended)
     try:
         if not sys.flags.isolated or not sys.flags.dont_write_bytecode:
             raise setup.SetupError("Use the approved interpreter with -I -B.")

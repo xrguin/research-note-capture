@@ -21,7 +21,8 @@ from single_user import WorkspaceBusy, _now, check_folder, record_draft, workspa
 STATE = ROOT / ".research-notes"
 ENROLLMENT = "codex-notes-v1"
 EVENTS = ("question", "discussion", "result", "failure", "decision", "direction", "correction", "evidence")
-CHAT = re.compile("[a-z][a-z0-9-]{0,23}")
+LABEL = re.compile("(claude|codex|antigravity)-[0-9a-f]{16}")
+CHAT = re.compile("[a-z][a-z0-9-]{0,23}|" + LABEL.pattern)
 LOCK_WAIT = 5
 REF = re.compile(r"(\d{4}-\d{2}-\d{2})/(CX-[a-f0-9]{20})/r([1-9][0-9]{0,8})")
 OPEN = {"method": "No test yet.", "evidence": "No observations yet.",
@@ -35,20 +36,23 @@ class CaptureConflict(ValueError):
 def conversation_label(agent=None):
     """Use only process-provided IDs. Missing or ambiguous IDs cannot establish ownership."""
     ids = {"claude": os.environ.get("CLAUDE_CODE_SESSION_ID"),
-           "codex": os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")}
+           "codex": os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID"),
+           "antigravity": os.environ.get("ANTIGRAVITY_CONVERSATION_ID")}
     if agent in (None, "detect"):
         available = [name for name, value in ids.items() if value]
         if not available and agent is None:
             return None  # Backwards-compatible CLI use outside an agent.
         if len(available) != 1:
-            raise CaptureConflict("Missing or ambiguous session. Use --auto-chat claude or --auto-chat codex.")
+            raise CaptureConflict("Missing or ambiguous session. Use --auto-chat claude, codex or antigravity.")
         agent = available[0]
+    if agent == "antigravity" and os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") not in (None, "", ids[agent]):
+        raise CaptureConflict("Only the main chat saves notes.")
     return session_label(STATE, agent, ids.get(agent))
 
 
 def session_label(state, agent, native):
     """Give a native hook and the corresponding structured notes the same local label."""
-    if (agent not in ("claude", "codex") or not isinstance(native, str)
+    if (agent not in ("claude", "codex", "antigravity") or not isinstance(native, str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", native)):
         raise CaptureConflict("Agent session ID unavailable. Check this client's shell support.")
     # Never propagate the native ID to the note, helper output or any sender field.
@@ -237,7 +241,7 @@ def main():
     parser.add_argument("--update", metavar="DATE/ID/rN")
     labels = parser.add_mutually_exclusive_group()
     labels.add_argument("--chat", help="manual label for continuing older investigations")
-    labels.add_argument("--auto-chat", choices=("detect", "claude", "codex"),
+    labels.add_argument("--auto-chat", choices=("detect", "claude", "codex", "antigravity"),
                         help="require a local session label for status or a capture")
     parser.add_argument("--check", action="store_true", help="validate a proposed note without saving")
     parser.add_argument("--summary", action="store_true", help="show local capture counts with status")
@@ -259,7 +263,7 @@ def main():
         if args.action in EVENTS or args.auto_chat:
             if chat is None:
                 chat = conversation_label(args.auto_chat)
-            elif re.fullmatch(r"(?:claude|codex)-[0-9a-f]{16}", chat):
+            elif LABEL.fullmatch(chat):
                 raise CaptureConflict("Use --auto-chat for an automatic label, never copy one.")
         if args.action in EVENTS:
             stream = io.BytesIO(sys.stdin.buffer.read(notes.MAX_BYTES + 1))

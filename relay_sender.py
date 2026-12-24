@@ -83,6 +83,18 @@ class ChatThrottled(DeliveryError):
     """The relay refused the write before acquiring the device lease."""
 
 
+class ChoiceRefused(DeliveryError):
+    """The website answered. 404: it does not know this request. 409: it has newer settings."""
+
+    def __init__(self, status):
+        super().__init__("Folder choice refused")
+        self.status = status
+
+
+class LinkRefused(DeliveryError):
+    """The website refuses a note that names its chat."""
+
+
 class DesktopSenderConflict(DeliveryError):
     pass
 
@@ -96,7 +108,7 @@ def request(origin, action, secret, data, before=None):
     try:
         host = validate(origin).removeprefix("https://")
         require(action in ("check", "enroll", "upload", "settings", "ack", "chat-check", "chat",
-                           "auto-check", "auto-chat", "chat-status",
+                           "auto-check", "auto-chat", "chat-status", "folder-choice",
                            "attachment", "pair-status", "connect-project", "allow-future-discussion"))
         require(re.fullmatch("[0-9a-f]{48}" if action in ("enroll","pair-status") else "[0-9a-f]{64}", secret))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -106,7 +118,8 @@ def request(origin, action, secret, data, before=None):
             if (not paths.capath and paths.openssl_cafile_env not in os.environ and
                     paths.openssl_capath_env not in os.environ):
                 context.load_verify_locations(cafile="/etc/ssl/cert.pem")
-        connection = http.client.HTTPSConnection(host, timeout=60, context=context)
+        # A person waits for the answer to a choice.
+        connection = http.client.HTTPSConnection(host, timeout=10 if action == "folder-choice" else 60, context=context)
         connection.debuglevel = 0
         body = encode(data).encode("utf-8")
         require(len(body) <= (720000 if action == "attachment" else 98304))
@@ -123,6 +136,10 @@ def request(origin, action, secret, data, before=None):
         if action == "auto-chat" and response.status != 200:
             raise ChatRejected({400:"invalid_upload", 403:"access_denied", 409:"upload_conflict",
                                 413:"relay_limit"}.get(response.status, "relay_error"))
+        if action == "folder-choice" and response.status != 200:
+            raise ChoiceRefused(response.status)
+        if action == "upload" and response.status == 400 and data.get("source"):
+            raise LinkRefused("Note link refused")
         require(response.status == 200)
         limit = 32768 if action == "settings" else 1024
         raw = response.read(limit + 1)
@@ -130,7 +147,7 @@ def request(origin, action, secret, data, before=None):
         result = json.loads(raw, object_pairs_hook=codex_note._unique)
         require(isinstance(result, dict))
         return result
-    except (ChatThrottled, ChatRejected):
+    except (ChatThrottled, ChatRejected, ChoiceRefused, LinkRefused):
         raise
     except Exception:
         raise DeliveryError("Relay request unavailable or unconfirmed") from None
@@ -273,7 +290,13 @@ class Relay:
         envelope = {"path": path, "content": data.decode("utf-8"), "version": self.version}
         if source:
             envelope["source"] = source
-        result = request(self.origin, "upload", token, envelope, before_create)
+        try:
+            result = request(self.origin, "upload", token, envelope, before_create)
+        except LinkRefused:
+            if source["client"] != "antigravity":
+                raise
+            del envelope["source"]  # an older website that came back does not know the app
+            result = request(self.origin, "upload", token, envelope, before_create)
         require(result == {"sha": expected, "path": path})
         guard()
         return expected
@@ -294,6 +317,21 @@ def policies(response, account):
                 1 <= item["minutes"] <= 10080 and 1 <= item["version"] < 2**53)
         result[name] = item
     return result
+
+
+def paired(db):
+    """The website that this login is bound to, and the name of its key. None without a finished pairing."""
+    if db is None or not table_exists(db, "relay") or not table_exists(db, "destination"):
+        return None
+    row = db.execute("SELECT origin,fingerprint FROM relay WHERE id=1 AND confirmed=1").fetchone()
+    pin = [(encode(destination(row[0], sender.sender_id(db))),)] if row else None
+    return row if row and db.execute("SELECT pin FROM destination").fetchall() == pin else None
+
+
+def linked(db, project):
+    """That website, if this folder is connected with it."""
+    found = paired(db) if project else None
+    return found if found and joined(db, project, found[0], sender.sender_id(db)) else None
 
 
 def scoped_project(db, scope):
@@ -402,12 +440,22 @@ def timer_projects(db, scope):
                       if row[-1] == timer_identity(row[:-1], origin, account, fingerprint)]
 
 
-def acknowledge(db, project, policy, origin, token):
-    """Confirm just the settings version. Never count a check-in as a delivery."""
+def elapsed(last, seconds):
+    """Is it time again? Also after the clock of the computer was set back behind the last time."""
+    return not 0 <= time.time() - last < seconds
+
+
+def acknowledge(db, project, policy, origin, token, *, off=True):
+    """Confirm just the settings version. Never count a check-in as a delivery. off: also for a folder that is off."""
     name, folder, label, workspace, _, consent = project
-    with sender.workspace(Path(folder) / sender.STATE) as (pub, host):
-        require(not sender.sharing_stopped(pub, sender.sender_id(db), project))
     require(policy and policy["project"] == name and policy["workspace"] == workspace)
+    with sender.workspace(Path(folder) / sender.STATE, lock_timeout=3) as (pub, host):
+        stopped, paused = sender.sharing_stopped(pub, sender.sender_id(db), project), pub.control("paused") == "yes"
+        require(off and paused or not (stopped or paused))
+        chosen, seen = sender.choice(pub), encode([policy["enabled"], policy["minutes"]])
+        if pub.control(sender.SEEN) != seen:
+            pub.set_control(sender.SEEN, seen)
+    minutes = (chosen or {}).get("minutes") or policy["minutes"]
     db.execute("CREATE TABLE IF NOT EXISTS relay_schedule (workspace TEXT PRIMARY KEY, "
                "version INTEGER NOT NULL, last_pass INTEGER NOT NULL)")
     version = policy["version"]
@@ -418,8 +466,8 @@ def acknowledge(db, project, policy, origin, token):
     ack = dict(project=name, workspace=workspace, version=version, effective=int(discussion))
     require(request(origin, "ack", token, ack) == {"version": version})
     db.execute("INSERT OR REPLACE INTO relay_schedule VALUES (?,?,?)", (workspace, version, last))
-    return dict(enabled=bool(policy["enabled"]), minutes=policy["minutes"], discussion=discussion,
-                version=version, due=last == 0 or time.time() >= last + 60 * policy["minutes"])
+    return dict(enabled=bool(policy["enabled"]), minutes=minutes, discussion=discussion,
+                version=version, due=elapsed(last, 60 * minutes))
 
 
 def send_basic_once(scope):
@@ -448,14 +496,20 @@ def send_basic_once(scope):
         return {name: info}
 
 
-def send_once(*, settings_only=False, scope=None, require_desktop=False):
-    """One outbound check. A local launcher controls whether and when this runs."""
+def send_once(*, settings_only=False, scope=None, require_desktop=False, only=None, allow_paused=False):
+    """One outbound check. A local launcher controls whether and when this runs.
+
+    only is the root of one folder that is due at once. allow_paused lets it send the last chats
+    after its recording was stopped.
+    """
+    import conversation_hooks as hooks
+    import folder_mode
     results = {}
     drains = []
     # Existing desktop services have a four-minute timeout. Leave headroom
     # for an in-flight HTTPS request and persist unfinished work across ticks.
-    deadline = time.monotonic() + 165 if scope is not None else float("inf")
-    with sender.registry() as db:
+    deadline = time.monotonic() + 165 if scope is not None or only is not None else float("inf")
+    with sender.registry(wait=sender.WAIT) as db:
         require(db is not None)
         account = sender.sender_id(db)
         if require_desktop:
@@ -463,32 +517,51 @@ def send_once(*, settings_only=False, scope=None, require_desktop=False):
         if scope is not None:
             projects = timer_projects(db, scope)
         else:
-            projects = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects ORDER BY alias")
-        # The registry lock excludes local stop/resume changes until the pass ends.
+            projects = db.execute("SELECT alias,root,label,origin,baseline,discussion FROM projects "
+                                  "WHERE ? IS NULL OR root=? ORDER BY alias", (only and str(only),) * 2)
+        # A change of the bar does not wait for this pass. Every step below looks at the folder again.
         # Closed folders do not check in. An entirely stopped login needs no secret.
-        active = []
+        # A folder that is off sends only its choice, until the website knows it.
+        active, untold = [], []
         for project in projects:
             try:
-                with sender.workspace(Path(project[1]) / sender.STATE) as (pub, _):
-                    if sender.sharing_stopped(pub, account, project):
+                with sender.workspace(Path(project[1]) / sender.STATE, lock_timeout=3) as (pub, host):
+                    off = sender.sharing_stopped(pub, account, project)
+                    if pub.control("paused") == "yes":
+                        off = off or not allow_paused
+                    else:
+                        sender.finish_save(pub, host)
+                    hooks.sweep(Path(project[1]))
+                    if off:
                         results[project[0]] = {"sharing_stopped": True}
                     else:
                         active.append(project)
+                    now = folder_mode.Status(pub, db, project)
+                    now.close(pub)
+                    if now.untold and not allow_paused:
+                        untold.append((project, now.untold))
             except sender.ERRORS:
                 results[project[0]] = {"unavailable": True}
+        if not active and not untold:
+            return results
+        found = paired(db)
+        require(found)
+        origin, fingerprint = found
+        token = keyring(origin, account, fingerprint)
+        for project, mode in untold:
+            try:
+                folder_mode.tell(db, project, origin, token, mode)
+            except ChoiceRefused:
+                continue  # only this folder
+            except sender.ERRORS:
+                break  # no answer. The next check tries again
         if not active:
             return results
-        row = db.execute("SELECT origin,fingerprint FROM relay WHERE id=1 AND confirmed=1").fetchone()
-        require(row)
-        origin, fingerprint = row
-        pin = encode(destination(origin, account))
-        require(db.execute("SELECT pin FROM destination").fetchall() == [(pin,)])
-        token = keyring(origin, account, fingerprint)
         routes = policies(request(origin, "settings", token, {}), account)
         for project in active:
             name, workspace = project[0], project[3]
             try:
-                info = acknowledge(db, project, routes.get(name), origin, token)
+                info = acknowledge(db, project, routes.get(name), origin, token, off=allow_paused)
             except sender.ERRORS:
                 results[name] = {"unavailable": True}
                 continue
@@ -496,7 +569,7 @@ def send_once(*, settings_only=False, scope=None, require_desktop=False):
             results[name] = info
             try:
                 automatic = sync_automatic(project, account, origin, token, version,
-                                           discussion and info["enabled"])
+                                           discussion and info["enabled"], allow_paused=allow_paused)
                 if automatic:
                     info["automatic"] = "ready"
             except sender.ERRORS:
@@ -507,19 +580,27 @@ def send_once(*, settings_only=False, scope=None, require_desktop=False):
             # Poll and pin the chat queue before touching any summary. A summary
             # retry never moves the chat deadline, even for an empty pass.
             if automatic:
-                plan_chats(db, drains, project, account, origin, token, info)
-            if not info["due"]:
+                plan_chats(db, drains, project, account, origin, token, info, due=only is not None,
+                           allow_paused=allow_paused)
+            if not info["due"] and only is None:
                 continue
             summary_clear = False
             try:
                 inbox = Relay(origin, account, fingerprint, version)
-                def source_for(pub, slot, rev):
+                def source_for(look, slot, rev):
                     try:
-                        return source_link(pub, project, slot, rev, automatic, origin, token, version)
+                        source = look(lambda pub: source_link(pub, project, slot, rev, automatic))
+                        if source and not automatic:
+                            state = request(origin, "chat-check", token,
+                                            dict(project=name, workspace=workspace, version=version))
+                            if state != dict(archive=1, version=version):
+                                return None
+                        return source
                     except sender.ERRORS:
                         # An optional thread link cannot change the signed summary.
                         return None
-                stats = sender.process(account, project, inbox, standard_only=not discussion, source_for=source_for)
+                stats = sender.process(account, project, inbox, standard_only=not discussion, source_for=source_for,
+                                       allow_paused=allow_paused)
                 stats.pop("discussion")
                 info.update(stats)
                 summary_clear = not (stats["blocked"] or stats.get("unconfirmed") or stats.get("pending"))
@@ -559,11 +640,11 @@ def thread_id(workspace, chat):
     return _sha(encode(["thread-v1", workspace, chat]))[:32]
 
 
-def source_link(pub, project, slot, rev, automatic, origin, token, version):
+def source_link(pub, project, slot, rev, automatic):
     """Only an attributed summary and its own consented hook thread can be linked."""
     import conversation_hooks as hooks
     label, _ = codex_note._assignment(pub, slot, rev)
-    if not label or not re.fullmatch(r"(claude|codex)-[0-9a-f]{16}", label):
+    if not label or not codex_note.LABEL.fullmatch(label):
         return None
     client = label.split("-")[0]
     workspace = project[3]
@@ -571,6 +652,9 @@ def source_link(pub, project, slot, rev, automatic, origin, token, version):
     # No reads of questions, answers, other clients or transcript files.
     approved = pub.control("archive/v1/thread/" + thread) == hooks.enrollment(pub)
     if not (approved or automatic):
+        return None
+    # A website that does not know Antigravity yet refuses the link, and with it this note and all behind it.
+    if client == "antigravity" and not (approved or pub.control(TAKEN + client)):
         return None
     with hooks.store(Path(project[1])) as history:
         if not hooks.configured(history, client):
@@ -584,10 +668,6 @@ def source_link(pub, project, slot, rev, automatic, origin, token, version):
                     "AND julianday(t.asked)>=julianday(?/1000.0,'unixepoch') LIMIT 1",
                     (client, label, hooks.enrollment(pub), int(pub.control(sender.AUTO_WINDOW)))).fetchone():
                 return None
-    if not automatic:
-        state = request(origin, "chat-check", token, dict(project=project[0], workspace=workspace, version=version))
-        if state != dict(archive=1, version=version):
-            return None
     return dict(client=client, thread=thread)
 
 
@@ -611,11 +691,11 @@ class ChatTooLarge(ChatBlocked):
     """A sealed chat above a size limit. It stays on the desktop."""
 
 
-def exchange(pub, host, account, project, origin, selection, *, automatic=None):
+def exchange(pub, host, account, project, origin, selection, *, automatic=None, allow_paused=False):
     """Resolve only the chosen complete turn, with both locks held by the caller."""
     import conversation_hooks as hooks
     alias, folder, label, workspace, _, discussion = project
-    sender.ready(pub, host, label, workspace)
+    sender.ready(pub, host, label, workspace, allow_paused=allow_paused)
     require(discussion == 1 and not sender.sharing_stopped(pub, account, project))
     root = Path(folder)
     require(hooks.project(root) == pub.root)
@@ -674,6 +754,7 @@ def chat_payload(workspace, alias, thread, item, client, asked, answered, questi
 
 def review_exchange(root, choice):
     """Offline. Never hold a project or registry lock while waiting for a human."""
+    import conversation_hooks as hooks
     def review(approved=None):
         with sender.registry() as db:
             require(db is not None)
@@ -697,7 +778,7 @@ def review_exchange(root, choice):
                 origin, = db.execute("SELECT origin FROM relay WHERE confirmed=1").fetchone()
                 require(db.execute("SELECT pin FROM destination").fetchall() ==
                         [(encode(destination(origin, account)),)])
-                selection = choice if choice in ("latest", "claude", "codex") else int(choice)
+                selection = choice if choice in ("latest", *hooks.CONFIG) else int(choice)
                 grant, data, expected = exchange(pub, host, account, project, origin, selection)
                 require(not pub.control("archive/v1/receipt/" + data["item"]))
                 if approved is None:
@@ -754,23 +835,31 @@ def deliver_exchange(project, account, origin, token, version):
         return "verified"
 
 
-def auto_identity(pub, host, account, project, origin):
+def auto_identity(pub, host, account, project, origin, *, allow_paused=False):
     import conversation_hooks as hooks
-    alias, folder, label, workspace, _, discussion = project
-    sender.ready(pub, host, label, workspace)
+    _, folder, label, workspace, _, discussion = project
+    sender.ready(pub, host, label, workspace, allow_paused=allow_paused)
     require(discussion == 1 and not sender.sharing_stopped(pub, account, project))
     root = Path(folder)
     require(hooks.project(root) == pub.root)
     with hooks.store(root) as db:
-        clients = {c: hooks.configured(db, c) for c in hooks.CONFIG if hooks.configured(db, c)}
-        require(clients and all(hooks.installed(root, c, cmd, from_timer=True) for c, cmd in clients.items()))
+        return consent_identity(pub, db, account, project, origin)
+
+
+def consent_identity(pub, history, account, project, origin):
+    """What a chat consent is given for. Another website, folder, registration, pause or app ends it."""
+    import conversation_hooks as hooks
+    alias, folder, _, workspace, _, _ = project
+    clients = {c: hooks.configured(history, c) for c in hooks.CONFIG if hooks.configured(history, c)}
+    require(clients and all(hooks.installed(Path(folder), c, cmd, from_timer=True) for c, cmd in clients.items()))
     return hooks.fingerprint(origin, account, alias, workspace, folder, hooks.enrollment(pub),
-                             pub.control("pause-epoch"), clients), sorted(clients)
+                             pub.control("pause-epoch"), clients), list(clients)
 
 
 def automatic_consent(root, choice):
     """One local decision, never made by a remote switch. No network or transcript reads."""
     import conversation_hooks as hooks
+    import folder_mode
     require(choice in ("enable", "disable", "status"))
 
     def apply(confirmation=None):
@@ -824,6 +913,7 @@ def automatic_consent(root, choice):
                 require(confirmation == (identity, existing))
                 pub.set_control(sender.AUTO_WINDOW, "")
                 pub.set_control(sender.AUTO_GRANT, identity+"/"+secrets.token_hex(16))
+                folder_mode.remember(folder_mode.Switches(pub.db), "chat")
                 print("Local consent saved. Wait for settings synchronization before starting new chats.")
 
     proposal = apply()
@@ -839,33 +929,69 @@ def auto_policy(project, origin, token, version):
     return policy["since"]
 
 
-def sync_automatic(project, account, origin, token, version, enabled):
-    with sender.workspace(Path(project[1]) / sender.STATE) as (pub, host):
-        grant = pub.control(sender.AUTO_GRANT)
-        if not grant:
+def consent_stamps(pub):
+    """One stamp for each period in which the website allowed chats under the present consent, the open one last."""
+    import conversation_hooks as hooks
+    grant, present = pub.control(sender.AUTO_GRANT), hooks.automatic_stamp(pub)
+    first, *stamps = json.loads(pub.control(sender.STAMPS) or "[null]")
+    return [s for s in stamps if grant and first == grant and s != present] + ([present] if present else [])
+
+
+def opened():
+    """Since when chats count by the clock of this computer, for a message that waited in Antigravity."""
+    import conversation_hooks as hooks
+    return hooks.OPENED, datetime.now(timezone.utc).isoformat()
+
+
+def set_window(pub, window):
+    """Open or close the period in which chats count. The stamp of one that ends is kept, its chats can still wait."""
+    if window != pub.control(sender.AUTO_WINDOW):
+        stamps = encode([pub.control(sender.AUTO_GRANT), *consent_stamps(pub)])
+        with pub.db:
+            pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
+                               [(sender.AUTO_WINDOW, window), (sender.STAMPS, stamps), opened()])
+
+
+def sync_automatic(project, account, origin, token, version, enabled, *, allow_paused=False):
+    """Ask the website since when chats count. The folder is free for its hooks while the request runs."""
+    @contextmanager
+    def consent():
+        with sender.workspace(Path(project[1]) / sender.STATE, lock_timeout=3) as (pub, host):
+            grant = pub.control(sender.AUTO_GRANT)
+            if grant and not enabled:
+                set_window(pub, "")
+            elif grant and not pub.control(sender.AUTO_WINDOW) and (sender.choice(pub) or {}).get("mode") != "chat":
+                pass  # Only Chat chosen with the bar opens a period. A consent of version 23 waits for a person.
+            elif grant:
+                identity, _ = auto_identity(pub, host, account, project, origin, allow_paused=allow_paused)
+                if grant.startswith(identity+"/"):
+                    yield pub, grant
+                    return
+                # Pause and hook changes invalidate the prior consent scope.
+                # Retire its obsolete window without blocking unrelated summaries.
+                # A new local opt-in must create a new grant.
+                with pub.db:
+                    pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?, '')",
+                                       [(sender.AUTO_GRANT,), (sender.AUTO_WINDOW,)])
+            yield pub, None
+
+    with consent() as (_, before):
+        pass
+    if not before:
+        return False
+    since = auto_policy(project, origin, token, version)
+    with consent() as (pub, grant):
+        if grant != before:
             return False
-        if not enabled:
-            pub.set_control(sender.AUTO_WINDOW, "")
-            return False
-        identity, _ = auto_identity(pub, host, account, project, origin)
-        if not grant.startswith(identity+"/"):
-            # Pause and hook changes invalidate the prior consent scope.
-            # Retire its obsolete window without blocking unrelated summaries.
-            # A new local opt-in must create a new grant.
-            with pub.db:
-                pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?, '')",
-                                   [(sender.AUTO_GRANT,), (sender.AUTO_WINDOW,)])
-            return False
-        since = auto_policy(project, origin, token, version)
-        window = str(since) if since else ""
-        if window != pub.control(sender.AUTO_WINDOW):
-            pub.set_control(sender.AUTO_WINDOW, window)
+        set_window(pub, str(since) if since else "")
         return bool(since)
 
 
 CHAT_PAGE = 5
 BOUNDARY = "auto-delivery-boundary"
 LAST_REQUEST = "auto-last-send-request"
+TAKEN = "archive/v2/taken/"  # the last chat of an app that the website has
+REFUSED = "archive/v2/refused/"  # the website has refused every chat of this app since
 ASIDE, CONFLICT = "auto-aside/", "auto-conflict/"
 CONFLICT_PASSES = 3
 # On the website the desktop's own reasons stand for a client that stops at such a chat.
@@ -897,21 +1023,23 @@ def decide_set_aside(db, stamp, seq, *, retry):
 class ChatDrain:
     """One project's due, consent-bound snapshot. Never enumerate native logs."""
 
-    def __init__(self, project, account, origin, token, info, last):
+    def __init__(self, project, account, origin, token, info, last, allow_paused=False):
         self.project, self.account, self.origin, self.token = project, account, origin, token
+        self.allow_paused = allow_paused
         self.root = Path(project[1])
         self.info, self.last, self.version = info, last, info["version"]
         self.cursor = 0
-        self.conflicts = False
+        self.conflicts = self.unknown = False
         self.stage = "local_check"
         self.stamp = None
         self.request_id = None
 
     @contextmanager
-    def local(self):
+    def local(self, allow_paused=False):
         import conversation_hooks as hooks
         with sender.workspace(self.root / sender.STATE, lock_timeout=3) as (pub, host):
-            identity, _ = auto_identity(pub, host, self.account, self.project, self.origin)
+            identity, _ = auto_identity(pub, host, self.account, self.project, self.origin,
+                                        allow_paused=allow_paused or self.allow_paused)
             require((pub.control(sender.AUTO_GRANT) or "").startswith(identity+"/"))
             stamp = hooks.automatic_stamp(pub)
             require(stamp and not pub.control(sender.CHAT_GRANT))
@@ -991,7 +1119,17 @@ class ChatDrain:
     def refused(self, key, reason):
         """The website answered, and the answer concerns this chat only."""
         import conversation_hooks as hooks
+        if reason == "invalid_upload" and self.first:
+            # An older website does not know the app. Its chats wait, and each check asks again with another one.
+            self.unknown = True
+            with self.local() as (pub, _), hooks.store(self.root) as db, db:
+                pub.set_control(REFUSED + "antigravity", "yes")
+                db.execute("INSERT OR REPLACE INTO controls SELECT key,value FROM controls WHERE key=?", (key,))
+            return
         if reason in ("invalid_upload", "relay_limit"):
+            if reason == "invalid_upload":
+                with self.local() as (pub, _):
+                    pub.set_control(TAKEN + "antigravity", "")  # if an older website came back, the next ones wait
             return self.set_aside(key, reason)
         require(reason == "upload_conflict")
         tries = CONFLICT + self.stamp + "/" + key[len(self.prefix):]
@@ -1046,12 +1184,16 @@ class ChatDrain:
         import conversation_hooks as hooks
         self.stage = "local_check"
         seq = int(key[len(self.prefix):])
-        def checked(pub, host):
-            return exchange(pub, host, self.account, self.project, self.origin, seq, automatic=self.stamp)
+        def checked(pub, host, allow_paused=False):
+            return exchange(pub, host, self.account, self.project, self.origin, seq, automatic=self.stamp,
+                            allow_paused=allow_paused or self.allow_paused)
 
-        def retire():
+        def retire(sent=False):
+            """The chat leaves the queue. Once the website has it, its words leave this computer in the same step."""
             with hooks.store(self.root) as db, db:
                 require(db.execute("DELETE FROM controls WHERE key=?", (key,)).rowcount == 1)
+                if sent:
+                    hooks.forget(db, [(seq,)])
 
         with self.local() as (pub, host):
             try:
@@ -1064,12 +1206,15 @@ class ChatDrain:
             if int(datetime.fromisoformat(data["asked"].replace("Z","+00:00")).timestamp()*1000) < self.since:
                 retire()
                 return
+            self.first = data["client"] == "antigravity" and not pub.control(TAKEN + data["client"])
+            if self.first and self.unknown:
+                return
             item = data["item"]
             receipt = pub.control("archive/v1/receipt/"+item)
             if receipt is not None:
                 if receipt != expected:
                     raise ChatBlocked("receipt_conflict")
-                retire()
+                retire(sent=True)
                 return
 
         # Let hooks record while HTTPS is in flight. Reopen the workspace
@@ -1084,17 +1229,19 @@ class ChatDrain:
         self.stage = "receipt_mismatch"
         require(result == {"item": item, "digest": expected})
         self.stage = "save_receipt"
-        with self.local() as (pub, host):
-            require(checked(pub, host)[0] == grant)
+        # The website has the chat, also if recording was stopped meanwhile.
+        with self.local(allow_paused=True) as (pub, host):
+            require(checked(pub, host, allow_paused=True)[0] == grant)
             with pub.db:
                 pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)", [
                     ("archive/v1/receipt/"+item, expected), ("archive/v2/receipt/"+item, expected),
-                    ("archive/v1/last", item)])
-            retire()
+                    ("archive/v1/last", item), (TAKEN + data["client"], item), (REFUSED + data["client"], "")])
+            retire(sent=True)
             self.info["auto_verified"] += 1
 
     def page(self, scope, deadline):
-        with sender.registry() as db:
+        import conversation_hooks as hooks
+        with sender.registry(wait=sender.WAIT) as db:
             self.pinned(db, scope)
             # snapshot and each dispatch recheck the workspace and consent.
             self.stage = "local_check"
@@ -1113,19 +1260,22 @@ class ChatDrain:
                 self.cursor = rowid
             self.stage = "local_check"
             more = bool(self.snapshot())
+            if not more:
+                with self.local():
+                    hooks.sweep(self.root)
             self.settle(more)
             return more
 
     def delay(self, scope, reason):
         self.info["unconfirmed"] = True
         with suppress(*sender.ERRORS):
-            with sender.registry() as db:
+            with sender.registry(wait=sender.WAIT) as db:
                 self.pinned(db, scope)
                 self.snapshot()
                 self.report("delayed", reason=reason)
 
 
-def plan_chats(db, drains, project, account, origin, token, info):
+def plan_chats(db, drains, project, account, origin, token, info, *, due=False, allow_paused=False):
     try:
         # Seed from the existing deadline once, preserving any in-flight
         # boundary across upgrades. Manual requests never reset this clock.
@@ -1136,8 +1286,8 @@ def plan_chats(db, drains, project, account, origin, token, info):
                    "FROM relay_schedule WHERE workspace=?", (workspace,))
         last, = db.execute("SELECT last_pass FROM relay_chat_schedule WHERE workspace=?", (workspace,)).fetchone()
         now = int(time.time())
-        start = last == 0 or now >= last + 60 * info["minutes"]
-        task = ChatDrain(project, account, origin, token, info, now if start else last)
+        start = due or elapsed(last, 60 * info["minutes"])
+        task = ChatDrain(project, account, origin, token, info, now if start else last, allow_paused)
         more = bool(task.snapshot(start))
         if start:
             db.execute("UPDATE relay_chat_schedule SET last_pass=? WHERE workspace=?", (now, workspace))
@@ -1169,6 +1319,7 @@ def drain_chats(drains, scope, deadline):
             try:
                 if task.page(scope, deadline):
                     drains.append(task)
+                    time.sleep(.15)  # a choice of a person that waits for the registry goes first
             except ChatThrottled:
                 # Shared device budget resets at the next UTC minute. Never
                 # sleep with a project or registry locked. Bound repeated 429s.
@@ -1231,8 +1382,7 @@ def _connect_route(origin, token, row, join_timer, match_github=False, *, accoun
         root = Path(row[1])
         with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
             def guard():
-                sender.ready(pub, host, row[2], row[3])
-                require(not sender.sharing_stopped(pub, account, row))
+                sender.joinable(pub, host, account, row)
             guard()
             registration["github_fingerprint"] = github_fingerprint(root)
             guard()
@@ -1296,12 +1446,11 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
             import project_timer
             project_timer.check_basic_sender(scope)
         with sender.workspace(root / sender.STATE, lock_timeout=3) as (pub, host):
-            sender.ready(pub, host, project[2], project[3])
-            require(not sender.sharing_stopped(pub, account, project))
+            sender.joinable(pub, host, account, project)
             if setup_basic is not None:
                 require(basic_workspace(pub, host, account, project))
         return account, project
-    with sender.registry() as db:
+    with sender.registry(wait=sender.WAIT) as db:
         account, row = lookup(db)
         table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay'").fetchone()
         paired = table and db.execute("SELECT 1 FROM relay").fetchone()
@@ -1333,7 +1482,7 @@ def connect_project(root, origin, *, join_timer=False, match_github=False, setup
         # otherwise rejects a newer remote permission and a still-basic desktop.
         allow_future_discussion(root, origin, setup_target=(account, row), start_hourly=join_timer)
         row = (*row[:5], 1)
-    with sender.registry() as db:
+    with sender.registry(wait=sender.WAIT) as db:
         require(lookup(db) == (account, row))
         preflight(db)
         require(db.execute("SELECT pin FROM destination").fetchall() == [(encode(destination(origin, account)),)])
@@ -1501,8 +1650,10 @@ def allow_future_discussion(root, origin, *, setup_target=None, start_hourly=Fal
 
 def follow_chat_settings(root, origin, alias, clients):
     """Explicit per-folder Setup grant. Sync only this policy. No enrollment, send or timer."""
+    import folder_mode
     validate(origin)
-    require(clients in ("claude", "codex", "claude,codex"))
+    import conversation_hooks as hooks
+    require(clients in hooks.CLIENTS)
     with sender.registry() as db:
         require(db is not None)
         account = sender.sender_id(db)
@@ -1530,6 +1681,7 @@ def follow_chat_settings(root, origin, alias, clients):
                 grant = identity+"/"+secrets.token_hex(16)
             with pub.db:
                 pub.db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
-                                   [(sender.AUTO_GRANT, grant), (sender.AUTO_WINDOW, str(since) if since else "")])
+                                   [(sender.AUTO_GRANT, grant), (sender.AUTO_WINDOW, str(since) if since else ""), opened()])
+                folder_mode.remember(folder_mode.Switches(pub.db), "chat")
             print(json.dumps(dict(project=alias, clients=installed, consent=True,
                                   synchronized=bool(since), version=version)))

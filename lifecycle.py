@@ -1,8 +1,10 @@
-"""Local removal. No outbound requests or server-side edits."""
+"""Local removal. The only request tells the website that the folders are off. It deletes nothing there."""
+from contextlib import suppress
 import os
 import cleanup_history as history
 import cleanup_assets as assets
 import cleanup_local as local
+import folder_mode
 from pathlib import Path
 import re
 import secrets
@@ -80,6 +82,18 @@ def stop(root, row, db, *, purge=False):
         pub.pause(True)
 
 
+def goodbye(db, projects):
+    """Tell the website that these folders are off now. Without its answer the removal goes on."""
+    with suppress(*sender.ERRORS):
+        for project in projects:
+            found = relay.linked(db, project)
+            if found:
+                with sender.workspace(Path(project[1])/sender.STATE,lock_timeout=3) as (pub,_), pub.db:
+                    folder_mode.remember(folder_mode.Switches(pub.db),"off")
+                token = relay.keyring(found[0],sender.sender_id(db),found[1])
+                folder_mode.tell(db,project,found[0],token,"off")
+
+
 def selection(root, expected, whole):
     require((whole and root is None) or (not whole and isinstance(root,Path)), "Invalid folder scope.")
     rows = gui.list_folders()
@@ -152,6 +166,7 @@ def remove(root, *, expected, purge=False, clear=False, whole=False, approval=No
                     require(selected[path][1]==encode(file_identity(Path(path))),"Selected folder changed.")
                 history.remember(Path(path))
                 stop(Path(path), registered.get(path), db, purge=purge)
+            goodbye(db, [registered[path] for path in sorted(targets) if path in registered])
             # A failed cleanup leaves the project stopped and the registration available for repair.
             for path in sorted(targets):
                 folder.cleanup(Path(path), purge=False)
@@ -175,7 +190,7 @@ def remove(root, *, expected, purge=False, clear=False, whole=False, approval=No
                     require(pairing(db)==review["pairing"],CHANGED)
                     clear_pairing(db)
             except Exception:
-                raise gui.GuiError("Monitoring stopped. Credential removal is unconfirmed. Check the login keychain and retry uninstall.") from None
+                raise gui.GuiError("Stopped. The key of this computer may still be in the keychain. Uninstall again.") from None
         if purge:
             # Recheck after stopping the jobs and hooks, before the first permanent deletion.
             def recheck(path):
@@ -196,8 +211,8 @@ def remove(root, *, expected, purge=False, clear=False, whole=False, approval=No
                 private.rmdir()
             else:
                 require(all(p.name in kept for p in private.iterdir()),CHANGED)
-            message = "Project Monitor was uninstalled for this login. Your research files and website history are unchanged."
+            message = "Uninstalled. Your files stay."
             if kept:
-                message += " Kept for manual review: " + ", ".join(kept)
+                message += " Please check: " + ", ".join(kept)
             return message
-        return "Project removed. Monitoring stopped for this folder. Your research files and website history are unchanged."
+        return "Removed. Your files stay."

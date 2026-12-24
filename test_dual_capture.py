@@ -12,11 +12,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conversation_hooks as hooks
+import daily_line
 import desktop_support as desktop
 import github_sender as sender
 import gui_actions as gui
@@ -24,8 +26,25 @@ import lifecycle
 import relay_sender as relay
 
 
+CHAT = "00000000-0000-4000-8000-000000000001"
 CROSS_SESSION = ('<cross-session-message from="local_11111111-2222-4333-8444-555555555555" '
                  'from-name="Fictional session">\nA research note.\n</cross-session-message>')
+
+
+def step(number, kind, content=None, **fields):
+    """One line of a transcript of Antigravity."""
+    made = {"step_index": number, "source": "MODEL", "type": kind, "status": "DONE",
+            "created_at": f"2026-12-23T21:{number // 60:02}:{number % 60:02}Z", "content": content, **fields}
+    return {key: value for key, value in made.items() if value is not None}
+
+
+def asked(number, text, **fields):
+    return step(number, "USER_INPUT", f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                "IGNORED-METADATA\n</ADDITIONAL_METADATA>", **fields)
+
+
+def said(number, text, **fields):
+    return step(number, "PLANNER_RESPONSE", text, **{"thinking": "IGNORED-THINKING", **fields})
 
 
 def runs_here():
@@ -50,6 +69,8 @@ def main():
 
 @unittest.skipUnless(runs_here(), "Needs a standard Windows login")
 class DualCapture(unittest.TestCase):
+    APPS = "claude,codex,antigravity"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="pm-dual-capture-")
         self.addCleanup(tmp.cleanup)
@@ -71,11 +92,12 @@ class DualCapture(unittest.TestCase):
         self.instructions = self.root / "AGENTS.md"
         self.instructions.write_text("# User instructions\n", encoding="utf-8")
         self.other_hook = {"hooks": [{"type": "command", "command": "fictional-other-hook"}]}
-        self.original_config = {"hooks": {hooks.STOP: [self.other_hook]}, "custom": True}
-        for relative in hooks.CONFIG.values():
+        shared = {"hooks": {hooks.STOP: [self.other_hook]}, "custom": True}
+        self.original_config = {"claude": shared, "codex": shared, "antigravity": {"other": {"Stop": self.other_hook["hooks"]}}}
+        for client, relative in hooks.CONFIG.items():
             path = self.root / relative
             path.parent.mkdir()
-            path.write_text(json.dumps(self.original_config), encoding="utf-8")
+            path.write_text(json.dumps(self.original_config[client]), encoding="utf-8")
         # These are fictional native files. Neither client need be installed or signed in.
         self.transcripts = {}
         for client, folder in (("codex", ".codex/sessions"), ("claude", ".claude/projects")):
@@ -84,14 +106,17 @@ class DualCapture(unittest.TestCase):
             path.write_text(json.dumps({"role": "user", "content": "OLD-NATIVE-HISTORY"}) + "\n",
                             encoding="utf-8")
             self.transcripts[client] = path
-        gui.perform("add", self.root, alias="Fictional", clients="claude,codex")
+        self.steps = {}
+        gui.perform("add", self.root, alias="Fictional", clients=self.APPS)
+        gui.perform("mode", self.root, mode="summary")
         self.commands = {}
-        for client, relative in hooks.CONFIG.items():
-            settings = json.loads((self.root / relative).read_bytes())
+        for client in self.APPS.split(","):
+            settings = json.loads((self.root / hooks.CONFIG[client]).read_bytes())
             self.commands[client] = {}
             for event in (hooks.PROMPT, hooks.STOP):
-                commands = [entry["command"] for group in settings["hooks"][event] for entry in group["hooks"]
-                            if "--receive-hook" in entry["command"]]
+                entries = [entry for group in settings["hooks"][event] for entry in group["hooks"]] if "hooks" in settings else (
+                    settings["project-monitor"]["PreInvocation" if event == hooks.PROMPT else "Stop"])
+                commands = [entry["command"] for entry in entries if "--receive-hook" in entry["command"]]
                 self.assertEqual(len(commands), 1)
                 self.commands[client][event] = shlex.split(commands[0])
 
@@ -102,25 +127,47 @@ class DualCapture(unittest.TestCase):
     def emit(self, client, event, number, text, *, execute_in=None, ok=True, **fields):
         """Simulate the hook delivery contract, without any client trust operation."""
         body = {"hook_event_name": event, "session_id": "fictional-session-" + client,
-                "cwd": str(self.root), "transcript_path": str(self.transcripts[client]),
+                "cwd": str(self.root), "transcript_path": str(self.transcripts.get(client)),
                 "assistant_thinking": "IGNORED-INTERNAL-THINKING",
                 "tool_output": "IGNORED-TOOL-OUTPUT", "tool_input": "IGNORED-TOOL-INPUT",
                 "messages": [{"role": "assistant", "content": "IGNORED-INTERMEDIATE-REPLY"}]}
         if client == "codex":
             body["turn_id"] = f"fictional-turn-{number}"
         body["prompt" if event == hooks.PROMPT else "last_assistant_message"] = text
+        if client == "antigravity":
+            body = self.native(event, text, fields.get("conversationId") or CHAT)
         body.update(fields)
         result = subprocess.run(self.commands[client][event], cwd=execute_in or self.root,
                                 input=json.dumps(body).encode(), capture_output=True, timeout=20)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr.decode())
-            if event == hooks.STOP:
+            if client == "antigravity" and event == hooks.PROMPT:
+                self.assertIn(json.loads(result.stdout), ({}, {"injectSteps": [{"systemMessage": {
+                    "systemMessage": daily_line.ASK}}]}))
+            elif event == hooks.STOP:
                 self.assertEqual(json.loads(result.stdout), {})
-            else:
-                self.assertEqual(result.stdout, b"")
+            elif result.stdout:  # nothing but the request for the daily sentence
+                self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], daily_line.ASK)
         else:
             self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b"IGNORED-", result.stdout + result.stderr)
+        return result.stdout
+
+    def native(self, event, text, chat=CHAT, **fields):
+        """An event of Antigravity. The words of the exchange stand in its transcript, where a text goes first."""
+        path = self.home / ".gemini/antigravity/brain" / chat / ".system_generated/logs/transcript_full.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        steps, now = self.steps.setdefault(chat, []), datetime.now(timezone.utc).isoformat()
+        if text is not None:
+            steps.append((asked if event == hooks.PROMPT else said)(len(steps), text, created_at=now))
+        path.write_text("".join(json.dumps(one) + "\n" for one in steps), encoding="utf-8")
+        body = {"conversationId": chat, "rootConversationId": chat, "cwd": str(self.root),
+                "workspacePaths": [str(self.root)], "transcriptPath": str(path)}
+        if event == hooks.PROMPT:
+            return {**body, "hookEventName": "PreInvocation", "invocationNum": 0, "initialNumSteps": len(steps),
+                    "lastUserInput": text, **fields}
+        return {**body, "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "error": "", "executionNum": 0,
+                "fullyIdle": True, "continuationActive": False, **fields}
 
     def turn(self, client, number, prompt, answer, **fields):
         self.emit(client, hooks.PROMPT, number, prompt, **fields)
@@ -132,31 +179,44 @@ class DualCapture(unittest.TestCase):
 
     def test_installed_dual_hooks_capture_current_prompt_and_final_reply(self):
         status, = gui.list_folders()
-        self.assertEqual(status["clients"], "claude,codex")
+        self.assertEqual(status["clients"], self.APPS)
         self.assertFalse(status["connected"])
         self.assertFalse(status["chats"])
         self.assertFalse((self.home / ".project-monitor-sender").exists())
         self.assertEqual(self.rows(), [])
-        for client in ("codex", "claude"):
+        for client in ("codex", "claude", "antigravity"):
             self.emit(client, hooks.PROMPT, 1, "Question for " + client)
-        for client in ("claude", "codex"):
+        for client in ("claude", "antigravity", "codex"):
             self.emit(client, hooks.STOP, 1, "Final answer from " + client)
-        self.assertEqual(gui.observed_clients(self.root, "claude,codex"), ["claude", "codex"])
+        # On Summary only the times are kept.
+        self.assertEqual(self.rows(), [("codex", "", None), ("claude", "", None), ("antigravity", "", None)])
+        with hooks.store(self.root) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM turns WHERE asked<answered").fetchone(), (3,))
+        self.assertEqual(gui.observed_clients(self.root, self.APPS), ["claude", "codex", "antigravity"])
         with hooks.store(self.root) as db:
             db.execute("DELETE FROM controls WHERE key GLOB 'setup-start/*'")
             db.commit()
-        self.assertEqual(gui.observed_clients(self.root, "claude,codex"), [])
-        self.assertEqual(self.rows(), [(client, "Question for " + client, "Final answer from " + client)
-                                       for client in ("codex", "claude")])
+        self.assertEqual(gui.observed_clients(self.root, self.APPS), [])
         with hooks.store(self.root) as db:
             identities = db.execute("SELECT chat,turn FROM turns ORDER BY seq").fetchall()
             self.assertRegex(identities[0][0], r"^codex-[0-9a-f]{16}$")
             self.assertRegex(identities[0][1], r"^[0-9a-f]{64}$")
             self.assertRegex(identities[1][0], r"^claude-[0-9a-f]{16}$")
             self.assertIsNone(identities[1][1])
+            self.assertRegex(identities[2][0], r"^antigravity-[0-9a-f]{16}$")
+            self.assertRegex(identities[2][1], r"^0@2")  # where the exchange begins in the transcript
         for relative in (*hooks.CONFIG.values(), hooks.DB):
             self.git(self.root, "check-ignore", "-q", "--", relative)
         self.assertFalse((self.other / ".project-monitor").exists())
+        # On Chat, once the website has confirmed it, also the words.
+        self.connect_mock()
+        self.consent()
+        for client in ("codex", "claude", "antigravity"):
+            self.emit(client, hooks.PROMPT, 2, "Question for " + client)
+        for client in ("claude", "antigravity", "codex"):
+            self.emit(client, hooks.STOP, 2, "Final answer from " + client)
+        self.assertEqual(self.rows()[3:], [(client, "Question for " + client, "Final answer from " + client)
+                                           for client in ("codex", "claude", "antigravity")])
 
     def test_wrong_root_and_subagent_payloads_never_capture(self):
         # Subfolders of the project are recorded since version 23. See test_chat_rules.
@@ -171,7 +231,9 @@ class DualCapture(unittest.TestCase):
         self.assertEqual(self.rows(), [])
 
     def test_private_markers_machine_notices_and_standalone_replies(self):
-        for client in ("codex", "claude"):
+        self.connect_mock()
+        self.consent()
+        for client in ("codex", "claude", "antigravity"):
             with self.subTest(client=client):
                 self.emit(client, hooks.STOP, 1, "Unmatched answer")
                 self.turn(client, 2, "[private] Fictional question", "Reply to private question")
@@ -182,10 +244,16 @@ class DualCapture(unittest.TestCase):
         recorded = self.rows()
         for client in ("codex", "claude"):
             self.assertEqual([(q, a) for source, q, a in recorded if source == client],
-                             [(None, None), (None, None), ("Normal question", None), (None, None),
+                             [(None, None), (None, None), ("", None), (None, None),
                               ("Fictional public question", "Fictional public answer")])
+        # Whether a person wrote a message is known in Antigravity only with the reply.
+        self.assertEqual([(q, a) for source, q, a in recorded if source == "antigravity"],
+                         [(None, None), (None, None), ("", None), ("", None),
+                          ("Fictional public question", "Fictional public answer")])
 
     def test_cross_session_filter_only_excludes_whole_claude_machine_prompts(self):
+        self.connect_mock()
+        self.consent()
         second = CROSS_SESSION.replace("555555555555", "666666666666").replace(
             "Fictional session", "Another fictional session")
         skipped = [CROSS_SESSION, " \n" + CROSS_SESSION + "\t\n" + second + "\n", CROSS_SESSION + second]
@@ -227,7 +295,7 @@ class DualCapture(unittest.TestCase):
                          ("codex", CROSS_SESSION, "Response to a quoted format")])
         self.assertEqual(self.rows(), expected)
 
-    def connect_mock(self, setup=False, share=True):
+    def connect_mock(self, setup=False):
         """Use the GUI's actual local pairing and consent logic with an in-memory relay."""
         versions = {}
         def request(origin, action, token, data, before=None):
@@ -246,6 +314,10 @@ class DualCapture(unittest.TestCase):
                      "version": 1, "enabled": 1, "detail": 1, "minutes": 60}]}
             if action == "ack":
                 return {"version": data["version"]}
+            if action == "folder-choice":
+                self.assertEqual(set(data), {"project", "workspace", "version", "mode", "minutes"})
+                versions.setdefault("choices", []).append((data["mode"], data["minutes"]))
+                return {k: data[k] for k in ("version", "mode", "minutes")} | {"enabled": 1}
             self.fail("Unexpected mock-relay operation: " + action)
         with patch.object(relay, "request", side_effect=request), \
                 patch.object(relay, "keyring", return_value="b" * 64), \
@@ -254,34 +326,38 @@ class DualCapture(unittest.TestCase):
                 patch("desktop_jobs.check_sender"), patch("project_timer.ensure_sender"), patch("builtins.print"):
             if setup:
                 return gui.perform("setup", self.other, alias="Other", clients="claude,codex",
-                                   origin=gui.ORIGIN, match=False, share=share,
-                                   pairing=lambda _: None, cancel=threading.Event())
+                                   origin=gui.ORIGIN, match=False, pairing=lambda _: None, cancel=threading.Event())
             gui.perform("connect", self.root, origin=gui.ORIGIN, pairing=lambda _: None, cancel=threading.Event())
-        gui.perform("share", self.root, clients="claude,codex")
+        gui.perform("share", self.root, clients=self.APPS)
 
-    def check_setup(self, share):
-        self.assertEqual(gui.suggestions(self.other)["detected"], "claude,codex")
-        self.connect_mock(setup=True, share=share)
+    def consent(self):
+        """The website confirms automatic sharing from this moment on. Only then are words kept."""
+        with sender.registry() as db:
+            self.account = sender.sender_id(db)
+            self.project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
+        self.since = int(datetime.now(timezone.utc).timestamp() * 1000)
+        with patch.object(relay, "auto_policy", return_value=self.since):
+            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
+
+    def test_setup_connects_a_folder_that_stays_off(self):
+        with patch.multiple(gui, sys=SimpleNamespace(platform="linux"), shutil=SimpleNamespace(which=lambda name: None)):
+            # What this computer has does not count.
+            self.assertEqual(gui.suggestions(self.other)["detected"], "claude,codex")
+            (self.home / ".gemini/antigravity").mkdir(parents=True)
+            self.assertEqual(gui.suggestions(self.other)["detected"], "claude,codex,antigravity")
+        self.connect_mock(setup=True)
         rows = {row["path"]: row for row in gui.list_folders()}
         self.assertFalse(rows[str(self.root)]["connected"])
         row = rows[str(self.other)]
-        self.assertTrue(row["connected"])
-        self.assertEqual(row["chats"], share)
-        self.assertEqual(bool(row.get("reviewFolder")), share)
-        self.assertEqual(row["clients"], "claude,codex")
+        self.assertEqual((row["connected"], row["mode"], row["chats"], row["clients"]),
+                         (True, "off", False, "claude,codex"))
+        self.assertEqual(row["modes"], ["off", "summary", "chat"])
         self.assertEqual(gui.suggestions(self.other)["alias"], "Other")
-
-    def test_setup_summaries(self):
-        self.check_setup(False)
-
-    def test_setup_with_local_opt_in(self):
-        self.check_setup(True)
 
     def test_setup_rejects_extra_path_and_nonboolean_consent(self):
         import dashboard
         session = dashboard.Session(gui, lambda: self.other)
-        data = dict(action="setup", key="pick", clients="codex", alias="Other",
-                    share=False, match=False, confirmed=True)
+        data = dict(action="setup", key="pick", clients="codex", alias="Other", match=False, confirmed=True)
         for invalid in (dict(data, path=str(self.root)), dict(data, share=1), dict(data, confirmed=False),
                         {k: v for k, v in data.items() if k != "match"}):
             session.pick = ("pick", self.other, self.other.stat())
@@ -292,10 +368,11 @@ class DualCapture(unittest.TestCase):
         self.assertFalse((self.other / ".project-monitor").exists())
 
     def test_only_post_consent_completed_turns_are_eligible(self):
-        for client in ("codex", "claude"):
+        clients = "codex", "claude", "antigravity"
+        for client in clients:
             self.turn(client, 1, "Before connection", "Older answer")
         self.connect_mock()
-        for client in ("codex", "claude"):
+        for client in clients:
             self.turn(client, 2, "After consent but before synchronization", "Unarmed answer")
             self.emit(client, hooks.PROMPT, 3, "Prompt before synchronization")
         with sender.registry() as db:
@@ -304,7 +381,7 @@ class DualCapture(unittest.TestCase):
         since = int(datetime.now(timezone.utc).timestamp() * 1000)
         with patch.object(relay, "auto_policy", return_value=since):
             self.assertTrue(relay.sync_automatic(project, account, gui.ORIGIN, "fictional", 1, True))
-        for client in ("codex", "claude"):
+        for client in clients:
             self.emit(client, hooks.STOP, 3, "Reply after synchronization")
             self.turn(client, 4, "Future " + client + " question", "Future " + client + " answer")
         with sender.workspace(self.root / sender.STATE) as (pub, host):
@@ -313,7 +390,7 @@ class DualCapture(unittest.TestCase):
             with hooks.store(self.root) as db:
                 keys = db.execute("SELECT key FROM controls WHERE key GLOB ? ORDER BY key", (prefix + "*",)).fetchall()
                 sequences = db.execute("SELECT seq FROM turns").fetchall()
-            self.assertEqual(len(keys), 2)
+            self.assertEqual(len(keys), 3)
             eligible = {int(key[len(prefix):]) for key, in keys}
             payloads = []
             for seq, in sequences:
@@ -324,7 +401,19 @@ class DualCapture(unittest.TestCase):
                     with self.assertRaises(relay.ChatBlocked):
                         relay.exchange(pub, host, account, project, gui.ORIGIN, seq, automatic=stamp)
             self.assertCountEqual(payloads, [(c, "Future " + c + " question", "Future " + c + " answer")
-                                            for c in ("codex", "claude")])
+                                            for c in clients])
+
+    def test_a_consent_is_given_for_the_apps_in_any_order(self):
+        """Version 23 knew two of them the other way round, and what a person allowed there stays valid."""
+        self.connect_mock()
+        with sender.registry() as db:
+            account = sender.sender_id(db)
+            project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
+        with sender.workspace(self.root / sender.STATE) as (pub, _), hooks.store(self.root) as db:
+            commands = {client: hooks.configured(db, client) for client in reversed(hooks.CONFIG)}
+            identity = hooks.fingerprint(gui.ORIGIN, account, project[0], project[3], project[1], hooks.enrollment(pub),
+                                         pub.control("pause-epoch"), commands)
+            self.assertEqual(relay.consent_identity(pub, db, account, project, gui.ORIGIN), (identity, list(hooks.CONFIG)))
 
     def test_sealed_legacy_cross_session_prompt_retires_after_integrity_check(self):
         self.connect_mock()
@@ -397,13 +486,14 @@ class DualCapture(unittest.TestCase):
         with sender.workspace(self.root / sender.STATE) as (pub, host):
             registration = hooks.enrollment(pub)
             chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
+            # Version 23 kept the words of every chat. This one has a manual grant.
             with patch.object(hooks, "cross_session_prompt", return_value=False):
                 with hooks.store(self.root) as db, db:
-                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.PROMPT, "prompt": CROSS_SESSION},
-                                 pub.control("pause-epoch"), registration)
-                    hooks.record(db, "claude", chat, {"hook_event_name": hooks.STOP,
-                                                     "last_assistant_message": "Legacy response"},
-                                 pub.control("pause-epoch"), registration)
+                    now = datetime.now(timezone.utc).isoformat()
+                    seq = db.execute("INSERT INTO turns(client,chat,asked,question,answered,reply,epoch) "
+                                     "VALUES ('claude',?,?,?,?,?,?)", (chat, now, CROSS_SESSION, now, "Legacy response",
+                                                                       pub.control("pause-epoch"))).lastrowid
+                    db.execute("INSERT INTO controls VALUES (?,?)", ("registration/" + str(seq), registration))
                 grant, _, _ = relay.exchange(pub, host, account, project, gui.ORIGIN, "latest")
             pending = relay.encode(grant)
             pub.set_control(sender.CHAT_GRANT, pending)
@@ -437,15 +527,15 @@ class DualCapture(unittest.TestCase):
             self.assertEqual(dict(pub.db.execute("SELECT key,value FROM controls")), controls_before)
         self.assertEqual(self.rows(), [("claude", CROSS_SESSION, "Legacy response")])
 
-    def test_remove_retires_both_hooks_preserves_project_and_stops_stale_commands(self):
-        for client in ("codex", "claude"):
+    def test_remove_retires_all_hooks_preserves_project_and_stops_stale_commands(self):
+        for client in hooks.CONFIG:
             self.turn(client, 1, "Keep question", "Keep answer")
         saved = self.rows()
         gui.perform("remove", self.root, expected=lifecycle.snapshot(gui.list_folders()))
         self.assertEqual(gui.list_folders(), [])
-        for relative in hooks.CONFIG.values():
-            self.assertEqual(json.loads((self.root / relative).read_bytes()), self.original_config)
-        for client in ("codex", "claude"):
+        for client, relative in hooks.CONFIG.items():
+            self.assertEqual(json.loads((self.root / relative).read_bytes()), self.original_config[client])
+        for client in hooks.CONFIG:
             self.turn(client, 2, "After removal", "After removal answer")
         self.assertEqual(self.rows(), saved)
         self.assertEqual(self.instructions.read_text(), "# User instructions\n")

@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conversation_hooks as hooks
+import github_sender as sender
 import test_dual_capture as base
 
 PROMPT, STOP = hooks.PROMPT, hooks.STOP
@@ -95,7 +96,12 @@ class HumanText(unittest.TestCase):
 
 
 class Recording(base.DualCapture):
-    """Shares the fixture of the capture tests, not their cases."""
+    """Shares the fixture of the capture tests, not their cases. The folder sends chats, so words are kept."""
+
+    def setUp(self):
+        super().setUp()
+        self.connect_mock()
+        self.consent()
 
     def pairs(self, client=None):
         return [(q, a) for c, q, a in self.rows() if client in (None, c)]
@@ -173,24 +179,28 @@ class Recording(base.DualCapture):
     def test_questions_an_earlier_client_left_open_close_at_the_first_event(self):
         chat = hooks.session_label(hooks.project(self.root), "claude", "fictional-session-claude")
 
+        with sender.workspace(self.root / sender.STATE) as (pub, host):
+            epoch = pub.control("pause-epoch")
+
         def earlier(*questions):
             with hooks.store(self.root) as db, db:
-                epoch = db.execute("SELECT value FROM controls WHERE key='pause-epoch'").fetchone()
-                epoch = epoch[0] if epoch else None
                 db.execute("DELETE FROM controls WHERE key=?", ("chat-v23/" + chat,))
                 for question in questions:
-                    db.execute("INSERT INTO turns(client,chat,asked,question,epoch) VALUES ('claude',?,?,?,"
-                               "(SELECT value FROM controls WHERE key='pause-epoch'))",
-                               (chat, "2026-12-20T00:00:00+00:00", question))
+                    db.execute("INSERT INTO turns(client,chat,asked,question,epoch) VALUES ('claude',?,?,?,?)",
+                               (chat, "2026-12-20T00:00:00+00:00", question, epoch))
         # Replies that the earlier client lost, and a notice it stored without text, then a new turn.
         self.turn("claude", 1, "Recorded before", "Recorded reply")
         earlier("Lost reply one", None, "Lost reply two")
         self.turn("claude", 2, "Asked after the update", "New reply")
         self.assertEqual(self.answered()[1:], [("Asked after the update", "New reply")])
-        # A question that was running during the update keeps its reply.
+        # The reply to a question that was running during the update answers it. No consent covers
+        # this one, so its reply is not kept, and its question only until a person clears old texts.
         earlier("Lost reply three", "Running during the update")
         self.emit("claude", STOP, 3, "Reply after the update")
-        self.assertEqual(self.answered()[2:], [("Running during the update", "Reply after the update")])
+        self.assertEqual(self.pairs()[-2:], [("Lost reply three", None), ("Running during the update", None)])
+        with hooks.store(self.root) as db:
+            answered = [when for when, in db.execute("SELECT answered FROM turns ORDER BY seq DESC LIMIT 2")]
+        self.assertEqual([bool(when) for when in answered], [True, False])
 
     def test_an_interrupted_question_joins_the_next_reply(self):
         for client in ("claude", "codex"):

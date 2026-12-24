@@ -1,6 +1,7 @@
 """One chat that cannot be sent never holds back the next. Real queue, fictional chats, fake website."""
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 import sys
 import time
 import unittest
@@ -20,19 +21,11 @@ class Queue(base.DualCapture):
     def setUp(self):
         super().setUp()
         self.connect_mock()
-        with sender.registry() as db:
-            self.account = sender.sender_id(db)
-            self.project, = db.execute("SELECT " + gui.FIELDS + " FROM projects").fetchall()
         self.consent()
         self.passes = 0
         self.site = {}      # question → reason of a refusal, or an exception to raise
         self.received = []  # what the fake website stored
-
-    def consent(self):
-        """The website confirms automatic sharing from this moment on."""
-        self.since = int(datetime.now(timezone.utc).timestamp() * 1000)
-        with patch.object(relay, "auto_policy", return_value=self.since):
-            self.assertTrue(relay.sync_automatic(self.project, self.account, gui.ORIGIN, "fictional", 1, True))
+        self.offered = []
 
     def chats(self, *numbers):
         for n in numbers:
@@ -64,6 +57,7 @@ class Queue(base.DualCapture):
                 return {"version": 1}
             self.assertEqual(action, "auto-chat")
             before()
+            self.offered.append(data["question"])
             refusal = next((r for text, r in self.site.items() if text in data["question"]), None)
             if isinstance(refusal, Exception):
                 raise refusal
@@ -111,6 +105,71 @@ class Queue(base.DualCapture):
         for new_pass in (False, True):
             self.assertEqual(self.send(new_pass), ["Question 1", "Question 3"])
             self.assertEqual(self.states[-1], ("blocked", "invalid_upload", 0))
+
+    def test_chats_of_antigravity_wait_for_a_website_that_knows_it(self):
+        self.site = {"Fictional": "invalid_upload"}
+        for n in range(1, 8):
+            self.turn("antigravity", n, f"Fictional {n}", "Answer")
+        self.chats(8, 9)
+        for check in (1, 2):  # one of them asks, and never the same one twice in a row
+            self.assertEqual(self.send(), ["Question 8", "Question 9"])
+            self.assertEqual(self.offered.pop(0), f"Fictional {check}")
+            self.assertEqual(self.states[-1], ("waiting", None, 7))
+            self.assertNotIn("Fictional 3", self.offered)
+            self.offered.clear()
+        self.assertEqual((self.aside(), gui.list_folders()[0]["waiting"]), ([], 7))
+        # Leaving Chat asks as for every chat that waits.
+        self.assertEqual(gui.perform("mode", self.root, mode="summary"), {"ask": {"waiting": 7}})
+        self.site = {"Fictional 5": "invalid_upload"}
+        self.assertEqual(sorted(self.send())[:6], [f"Fictional {n}" for n in (1, 2, 3, 4, 6, 7)])
+        # It takes the app now, so the refusal concerns this one chat.
+        self.assertEqual([reason for _, reason in self.aside()], ["invalid_upload"])
+
+    def test_an_older_website_that_came_back_holds_nothing_else_back(self):
+        self.turn("antigravity", 1, "Fictional 1", "Answer")
+        self.assertEqual(self.send(), ["Fictional 1"])
+        self.site = {"Fictional": "invalid_upload"}
+        for n in range(2, 6):
+            self.turn("antigravity", n, f"Fictional {n}", "Answer")
+        self.chats(8, 9)
+        self.assertEqual(self.send(), ["Fictional 1", "Question 8", "Question 9"])
+        self.send()
+        self.assertEqual(([reason for _, reason in self.aside()], gui.list_folders()[0]["waiting"]), (["invalid_upload"], 3))
+        self.site = {}
+        self.assertEqual(sorted(self.send()[3:]), ["Fictional 3", "Fictional 4", "Fictional 5"])
+        # A note goes without its link then. That of another app is refused as before.
+        offered = []
+
+        def request(origin, action, token, data, before=None):
+            offered.append(data.get("source", {}).get("client"))
+            if data.get("source"):
+                raise relay.LinkRefused("Fictional")
+            return dict(sha=relay.blob_id(data["content"].encode()), path=data["path"])
+        inbox = relay.Relay(gui.ORIGIN, self.account, "0" * 64, 1)
+        path = f"inbox/v1/{self.account}/fictional/2026-12-23/CX-0123456789abcdef0123.md"
+        with patch.multiple(relay, request=request, keyring=lambda *_: "fictional", PATH=re.compile(".*")):
+            inbox.deliver(path, b"Fictional", lambda: None, None, source=dict(client="antigravity", thread="0" * 32))
+            with self.assertRaises(relay.LinkRefused):
+                inbox.deliver(path, b"Fictional", lambda: None, None, source=dict(client="claude", thread="0" * 32))
+        self.assertEqual(offered, ["antigravity", None, "claude"])
+
+    def test_a_note_of_antigravity_has_no_link_before_the_website_took_a_chat(self):
+        """The website refuses a note with a link that it does not know, and every note behind it."""
+        self.site = {"Fictional": "invalid_upload"}
+        self.turn("antigravity", 1, "Fictional 1", "Answer")
+        self.turn("claude", 1, "Question 1", "Answer 1")
+        self.send()
+        def links():
+            found = {}
+            with sender.workspace(self.root / sender.STATE) as (pub, host), hooks.store(self.root) as db:
+                for client, chat in db.execute("SELECT DISTINCT client,chat FROM turns").fetchall():
+                    with patch.object(relay.codex_note, "_assignment", return_value=(chat, None)):
+                        found[client] = bool(relay.source_link(pub, self.project, None, None, True))
+            return found
+        self.assertEqual(links(), {"antigravity": False, "claude": True})
+        self.site = {}
+        self.send()
+        self.assertEqual(links(), {"antigravity": True, "claude": True})
 
     def test_more_than_one_page_of_refused_chats_holds_nothing_back(self):
         self.site = {"Refused": "invalid_upload"}
@@ -284,7 +343,7 @@ class Queue(base.DualCapture):
                     return state
                 time.sleep(.02)
             self.fail("The action did not finish")
-        self.assertIn("next regular send", finish(good)["message"])
+        self.assertIn("next sending", finish(good)["message"])
         self.assertEqual(self.aside(), [])
         self.assertIn("no longer in the list", finish(dict(good, action="keep_chat"))["error"])
 

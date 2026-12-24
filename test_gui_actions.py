@@ -1,7 +1,9 @@
 """GUI actions using fictional isolated projects and mock relay transport."""
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -10,8 +12,11 @@ from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import conversation_hooks as hooks
+import folder_mode
 import gui_actions as gui
 import github_sender as sender
+from install_capture import FOLDER, MANIFEST, hashes, replace_checked
 import relay_sender as relay
 
 ORIGIN = gui.ORIGIN
@@ -54,6 +59,108 @@ class GuiActions(unittest.TestCase):
         gui.perform("forget", self.root)
         self.assertEqual(gui.list_folders(), [])
         self.assertTrue((self.root / sender.STATE).is_dir())
+
+    def files(self):
+        return {name: (self.root / name).read_bytes() for name in hooks.CONFIG.values() if (self.root / name).exists()}
+
+    def test_every_choice_of_apps_and_the_change_between_them(self):
+        self.assertEqual(hooks.CLIENTS, ("claude", "codex", "antigravity", "claude,codex", "claude,antigravity",
+                                         "codex,antigravity", "claude,codex,antigravity"))
+        self.add("claude,codex,antigravity")
+        self.assertEqual(gui.list_folders()[0]["clients"], "claude,codex,antigravity")
+        for clients in hooks.CLIENTS:
+            with self.subTest(clients=clients):
+                self.assertEqual(gui.perform("apps", self.root, clients=clients) and gui.list_folders()[0]["clients"], clients)
+                ours = [client for client, name in hooks.CONFIG.items() if b"--receive-hook" in self.files().get(name, b"")]
+                self.assertEqual(",".join(ours), clients)
+                self.assertEqual((self.root / ".agents").exists(), "antigravity" in clients)
+        before = self.files()
+        for wrong in ("", "codex,claude", "claude,claude", "cursor", None):
+            with self.assertRaisesRegex(gui.GuiError, "^Choose at least one app"):
+                gui.perform("apps", self.root, clients=wrong)
+        self.assertEqual(self.files(), before)
+
+    def test_the_third_app_records_only_when_it_is_named(self):
+        self.add("codex")
+        gui.cli(self.root, "--hooks", "enable")
+        self.assertEqual((gui.client_flags(self.root), (self.root / ".agents").exists()), ("claude,codex", False))
+        gui.cli(self.root, "--hooks", "enable", "--hook-client", "antigravity")
+        self.assertEqual(gui.client_flags(self.root), "claude,codex,antigravity")
+        entry = json.loads(self.files()[hooks.CONFIG["antigravity"]])["project-monitor"]
+        self.assertEqual(list(entry), ["PreInvocation", "Stop"])
+        for (one,) in entry.values():
+            # The way back to version 23 knows our command by this end.
+            self.assertRegex(one["command"], r"install_capture\.py[\"']? --receive-hook antigravity [0-9a-f]{64}$")
+        for wrong in ("codex,claude", "cursor", ""):
+            with self.subTest(wrong=wrong), self.assertRaises(gui.GuiError):
+                gui.cli(self.root, "--hooks", "disable", "--hook-client", wrong)
+        gui.cli(self.root, "--hooks", "disable")
+        self.assertEqual((gui.client_flags(self.root), (self.root / ".agents").exists()), ("", False))
+
+    def test_a_file_that_git_tracks_is_refused_with_its_name(self):
+        command, env = gui.desktop.git_command()
+        for client, name in hooks.CONFIG.items():
+            with self.subTest(client=client):
+                root = self.home / client
+                self.make_git(root)
+                (root / name).parent.mkdir()
+                (root / name).write_text("{}")
+                subprocess.run([*command, "add", name], cwd=root, env=env, check=True)
+                with self.assertRaisesRegex(gui.GuiError, ": Git tracks " + re.escape(name) + "$"):
+                    gui.perform("add", root, alias="Fictional-" + client, clients=client)
+                self.assertEqual((root / name).read_text(), "{}")
+
+    def test_a_new_app_that_is_refused_changes_nothing(self):
+        self.add("claude,codex")
+        (self.root / ".agents").mkdir()
+        (self.root / ".agents/hooks.json").write_text("// a comment\n{}")
+        before = self.files()
+        with self.assertRaises(gui.GuiError):
+            gui.perform("apps", self.root, clients="claude,antigravity")
+        self.assertEqual((self.files(), gui.client_flags(self.root)), (before, "claude,codex"))
+
+    def test_a_change_that_was_ended_halfway_can_be_repeated(self):
+        self.add("claude,antigravity")
+        path = self.root / hooks.CONFIG["antigravity"]
+        entry = path.read_bytes()
+        gui.perform("apps", self.root, clients="claude")
+        path.parent.mkdir()
+        path.write_bytes(entry)  # the program was ended before its store knew of it
+        gui.perform("apps", self.root, clients="claude,antigravity")
+        self.assertEqual((path.read_bytes(), gui.client_flags(self.root)), (entry, "claude,antigravity"))
+        gui.perform("apps", self.root, clients="claude")
+        self.assertFalse(path.parent.exists())
+
+    def test_the_third_app_brings_a_helper_that_knows_it(self):
+        self.add("claude")
+        folder = self.root / FOLDER
+        files = {name: (folder / name).read_bytes() for name in json.loads((folder / MANIFEST).read_text())}
+        older = files | {"codex_note.py": b"# an older version\n"}
+        (folder / "codex_note.py").write_bytes(older["codex_note.py"])
+        (folder / MANIFEST).write_bytes(hashes(older))
+        gui.perform("apps", self.root, clients="claude,codex")
+        self.assertEqual((folder / "codex_note.py").read_bytes(), older["codex_note.py"])  # as before
+        gui.perform("apps", self.root, clients="claude,antigravity")
+        self.assertEqual((folder / "codex_note.py").read_bytes(), files["codex_note.py"])
+
+    def test_a_change_of_the_hooks_that_fails_leaves_every_file_as_it_was(self):
+        self.add("claude")
+        gui.cli(self.root, "--hooks", "disable")
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex/hooks.json").write_text('{"mine": true}')
+        put = hooks.put
+
+        def full(path, *rest):
+            if path.parent.name == ".agents":
+                raise OSError
+            put(path, *rest)
+        for mode, broken in (("enable", patch.object(hooks, "begin", side_effect=OSError)), ("disable", patch.object(hooks, "put", full))):
+            before = self.files()
+            with self.subTest(mode=mode), broken, self.assertRaises(OSError):
+                hooks.manage(self.root, mode, "claude,codex,antigravity", replace_checked)
+            self.assertEqual((self.files(), (self.root / ".agents").exists()), (before, mode == "disable"))
+            if mode == "enable":
+                hooks.manage(self.root, mode, "claude,codex,antigravity", replace_checked)
 
     def test_reject_subfolder_and_changed_selected_root(self):
         sub = self.root / "nested"
@@ -112,6 +219,9 @@ class GuiActions(unittest.TestCase):
                      "version": 1, "enabled": 1, "detail": 0, "minutes": 60}]}
             if action == "ack":
                 return {"version": data["version"]}
+            if action == "folder-choice":
+                self.assertEqual((data["mode"], data["minutes"]), ("off", 60))
+                return {k: data[k] for k in ("version", "mode", "minutes")} | {"enabled": 1}
             raise AssertionError("Unexpected mocked action")
         from project_timer import ensure_sender
         with patch.object(relay, "request", side_effect=request), \
@@ -129,7 +239,10 @@ class GuiActions(unittest.TestCase):
         self.assertNotIn(code, invitations[0])
         row, = gui.list_folders()
         self.assertTrue(row["connected"])
-        self.assertFalse(row["chats"])
+        self.assertEqual((row["mode"], row["modes"], row["chats"]), ("off", ["off", "summary", "chat"], False))
+        # Chats are a choice of their own, after the connection.
+        with patch.object(folder_mode, "announce"):
+            gui.perform("mode", self.root, mode="summary")
         with self.assertRaises(gui.GuiError):
             gui.perform("share", self.root, clients="claude")
         with self.assertRaises(gui.GuiError):
@@ -179,7 +292,7 @@ class GuiActions(unittest.TestCase):
         self.assertTrue(status["paused"])
         self.assertTrue(status["stopped"])
         self.assertFalse(status["clients"])
-        self.assertIn("Git project unavailable", status["issue"])
+        self.assertEqual((status["issue"], status["modes"]), ("Git folder not found", ["off"]))
         (self.root / "former-git").rename(self.root / ".git")
         with self.assertRaises(gui.GuiError):
             gui.perform("resume", self.root)
@@ -194,7 +307,7 @@ class GuiActions(unittest.TestCase):
             db.execute("INSERT INTO relay VALUES (1,?,?,0)", (ORIGIN, "c" * 64))
         before = (self.home / ".project-monitor-sender/registry.sqlite").read_bytes()
         with patch.object(relay, "request") as request, patch.object(relay, "keyring") as vault:
-            with self.assertRaisesRegex(gui.GuiError, "Previous pairing is unconfirmed"):
+            with self.assertRaisesRegex(gui.GuiError, "pairing is not confirmed"):
                 gui.perform("connect", self.root, origin=ORIGIN, pairing=lambda value: None, cancel=threading.Event())
             request.assert_not_called()
             vault.assert_not_called()

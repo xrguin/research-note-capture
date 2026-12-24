@@ -33,7 +33,7 @@ class CloneVerification(unittest.TestCase):
                 repo = home/"fixture"
                 repo.mkdir(mode=0o700)
                 git(repo,"init","-q","--template=","-b",assets.BRANCH)
-                for name in (".gitignore", ".gitattributes", "setup_release.py", "app.js", "index.html"):
+                for name in (".gitignore", ".gitattributes", "setup_release.py", "window.py", "dashboard.py"):
                     shutil.copyfile(HERE/name, repo/name)
                 git(repo,"add",".")
                 git(repo,"commit","-qm","sample")
@@ -109,7 +109,7 @@ class ReleaseTests(unittest.TestCase):
     def test_no_ack_or_wrong_instance_preserves_previous_copies(self):
         self.probe.side_effect = None
         with patch.object(release, "READY_TIMEOUT", 0), patch.object(assets, "prune_upgrades") as prune:
-            with self.assertRaisesRegex(setup.SetupError, "PM-CHROME"):
+            with self.assertRaisesRegex(setup.SetupError, "PM-WINDOW"):
                 self.run_setup()
             prune.assert_not_called()
         self.assertFalse((assets.gui()/".upgrading").exists())
@@ -117,7 +117,7 @@ class ReleaseTests(unittest.TestCase):
         with release.release_lock() as lock, patch.object(setup, "__file__", str(root/"setup_desktop.py")):
             setup.confirm_ready("0"*32, "0"*48)
             setup.confirm_ready("0"*32, "../unverified")
-            self.assertFalse(list(lock.iterdir()))
+            self.assertEqual([p.name for p in lock.iterdir()], ["owner"])
         self.assertNotIn("PM-READY:", self.out.getvalue())
 
     def test_changed_source_or_missing_launcher_prevents_cleanup(self):
@@ -157,7 +157,7 @@ class ReleaseTests(unittest.TestCase):
         replacement = dict(original, instance="b"*32)
         (stage/install.RECEIPT).write_text(json.dumps(replacement))
         rename = Path.rename
-        locked = [runtime/"gui_actions.py", stage/"index.html", stage.parent]
+        locked = [runtime/"gui_actions.py", stage/"window.py", stage.parent]
         for block in [*locked, None]:
             with self.subTest(block=block):
                 moved = []
@@ -194,7 +194,7 @@ def native_upgrade():
     import zipfile
     system = setup.native_platform()
     python = Path(sys.executable)
-    for version in ("51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339"):
+    for version in ("51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b"):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             home = Path(tmp).resolve()/"Fictional Login"
             home.mkdir(mode=0o700)
@@ -208,10 +208,10 @@ def native_upgrade():
             for folder in (runtime.parent, runtime, runtime/"labpilot"):
                 folder.mkdir(mode=0o700)
             with zipfile.ZipFile(Path(os.environ["PM_TEST_ARCHIVES"])/(version+".zip")) as archive:
-                for name in install.FILES:
+                for name in install.V23_FILES:
                     setup.write_exclusive(runtime/name, archive.read(name))
             previous = dict(instance="0"*32, python=str(python),
-                            files={name:install.digest(runtime/name) for name in install.FILES})
+                            files={name:install.digest(runtime/name) for name in install.V23_FILES})
             setup.write_exclusive(runtime/install.RECEIPT, json.dumps(previous).encode())
             setup.install_launcher(runtime, python, system, home)
             assert install.inspect_install(HERE, python)[0] == "Verified upgrade from "+version

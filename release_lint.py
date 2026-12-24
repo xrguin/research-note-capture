@@ -1,7 +1,6 @@
-"""Offline release checks for the website's single desktop entry point."""
+"""Offline release checks for the installed runtime and its window."""
 import ast
 from pathlib import Path
-import subprocess
 import sys
 
 BASE = Path(__file__).resolve().parent
@@ -14,21 +13,37 @@ def require(valid, message):
     if not valid:
         raise SystemExit("Release lint failed. " + message)
 
+def imports(path):
+    """The top names that one file imports, anywhere in it."""
+    for node in ast.walk(ast.parse(path.read_bytes())):
+        if isinstance(node, ast.Import):
+            yield from (name.name.split(".")[0] for name in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            yield node.module.split(".")[0]
+
 def lint():
     # Compile each Python file without leaving bytecode in the verified checkout.
     for path in [*BASE.glob("*.py"), *(BASE/"labpilot").glob("*.py")]:
         compile(path.read_bytes(), path.name, "exec")
     require(all((BASE/name).is_file() for name in install.FILES), "Incomplete runtime.")
+    require(not any((BASE/name).exists() for name in install.REMOVED_IN_24), "The page of version 23 is still here.")
     require({v for v in install.PREVIOUS.values()} <= {v[:7] for v in assets.KNOWN}, "Missing historical revision.")
-    page = (BASE/"index.html").read_text(encoding="utf-8")
-    require("Local controls · 23" in page and 'id="add"' in page and "Add Project" in page,
-            "Missing version or project control.")
+    # An installation holds only the listed files, so every local import must be listed.
+    for name in install.FILES:
+        if name.endswith(".py"):
+            missing = {module + ".py" for module in imports(BASE/name)
+                       if (BASE/(module + ".py")).is_file()} - set(install.FILES)
+            require(not missing, name + " imports a file that is not installed: " + ", ".join(sorted(missing)))
+    # The window runs alone, possibly with another Python.
+    window = [name for name in install.FILES if name.startswith("window")]
+    for path in (BASE/name for name in window):
+        foreign = set(imports(path)) - set(sys.stdlib_module_names) - {name[:-3] for name in window}
+        require(not foreign, path.name + " must use only the standard library: " + ", ".join(sorted(foreign)))
+    window = (BASE/"window.py").read_text(encoding="utf-8")
+    require("setupProbe" in window and "'ready'" in window, "The window does not acknowledge Setup.")
     guide = (BASE/"SOURCE_SETUP.md").read_text(encoding="utf-8")
-    for label in ("setup_release.py", "PM-READY", "PM-RETAINED", "Local controls · 23"):
+    for label in ("setup_release.py", "PM-READY", "PM-RETAINED", "PM-WINDOW", "Project Monitor 24"):
         require(label in guide, "Missing setup instruction " + label)
-    script = (BASE/"app.js").read_text(encoding="utf-8")
-    for action in ("pagehide", "attach_document", "detach_document", "setupProbe", "action:'ready'"):
-        require(action in script, "Missing local session signal " + action)
     # Narrow guardrails complement the dynamic failure-injection tests.
     tree = ast.parse((BASE/"setup_release.py").read_bytes())
     forbidden = {"rmtree", "kill", "killpg", "system", "terminate", "uninstall"}
@@ -36,7 +51,6 @@ def lint():
         if isinstance(node, ast.Call):
             require(getattr(node.func, "attr", "") not in forbidden, "Unsafe operation in setup driver.")
     require(release.READY_TIMEOUT > 0, "No window verification.")
-    subprocess.run(["node", "--check", str(BASE/"app.js")], check=True)
     print("PASS desktop release lint")
 
 if __name__ == "__main__":

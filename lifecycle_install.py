@@ -12,13 +12,23 @@ import re
 import sqlite3
 
 import desktop_support as desktop
-import install_capture as capture
 import setup_desktop as setup
 
-PRE_CLEAN_FILES = tuple(dict.fromkeys((*capture.FILES, *capture.SHARED, *setup.REQUIRED_FILES,
-    "project_timer.py", "desktop_jobs.py", "setup_desktop.py", "lifecycle.py",
-    "lifecycle_folder.py", "lifecycle_jobs.py", "lifecycle_install.py")))
-FILES = PRE_CLEAN_FILES + ("cleanup_assets.py", "cleanup_history.py", "cleanup_local.py")
+# The runtime of version 23, spelled out because installed copies must keep matching it.
+V23_FILES = (
+    "codex_note.py", "single_user.py", "DRAFTING_RULE.md", "labpilot/__init__.py", "labpilot/engine.py",
+    "labpilot/notes.py", "labpilot/render.py", "labpilot/localgit.py", "github_sender.py", "relay_sender.py",
+    "labpilot/note_transport.py", "conversation_hooks.py", "chat_extras.py", "desktop_support.py",
+    "dashboard.py", "index.html", "style.css", "app.js", "gui_actions.py", "install_capture.py",
+    "chrome_launch.py", "project_timer.py", "desktop_jobs.py", "setup_desktop.py", "lifecycle.py",
+    "lifecycle_folder.py", "lifecycle_jobs.py", "lifecycle_install.py",
+    "cleanup_assets.py", "cleanup_history.py", "cleanup_local.py")
+REMOVED_IN_24 = ("index.html", "style.css", "app.js", "chrome_launch.py")
+FILES = tuple(p for p in V23_FILES if p not in REMOVED_IN_24) + (
+    "folder_mode.py", "live_feed.py", "figures.py", "figure_days.py", "research_day.py", "exchange.py",
+    "daily_line.py", "agy_hooks.py",
+    "window.py", "window_dialogs.py", "window_research.py", "window_style.py")
+PRE_CLEAN_FILES = V23_FILES[:-3]
 RECEIPT = "installed.json"
 
 
@@ -33,6 +43,84 @@ def private_directory(path, label):
     check(desktop.check_owner(path,private=True),
           f"PM-ACCESS: Could not verify ownership and private permissions for the {label}. "
           "Use the original login. Keep existing files and security settings.")
+
+
+def try_lock(path, mode="a+b"):
+    """The open lock file, or None if another process holds it. The system frees it when its owner ends."""
+    stream = open(path, mode)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        stream.close()
+        return None
+    return stream
+
+
+def setup_running():
+    """True while the Setup marker counts. A marker whose Setup no longer runs does not.
+
+    A marker without an owner file, as version 23 makes it, always counts.
+    """
+    marker = location().parent / ".upgrading"
+    owner = marker / "owner"
+    if not os.path.lexists(marker):
+        return False
+    if owner.is_symlink() or not owner.is_file():
+        return True
+    try:
+        stream = try_lock(owner, "r+b")
+    except OSError:
+        return True
+    if stream is None:
+        return True
+    stream.close()
+    return False
+
+
+def _ready_or_owner(name):
+    return name == "owner" or bool(re.fullmatch("[a-f0-9]{48}", name))
+
+
+def take_marker(marker):
+    """The lock of a marker whose Setup is gone, now held by this process. None if the marker counts."""
+    owner = marker / "owner"
+    try:
+        if owner.is_symlink() or not owner.is_file() or not all(_ready_or_owner(p.name) for p in marker.iterdir()):
+            return None
+        stream = try_lock(owner, "r+b")
+        if stream and not os.path.samestat(os.fstat(stream.fileno()), owner.lstat()):
+            stream.close()
+            return None
+    except OSError:
+        return None
+    return stream
+
+
+def clear_marker(marker):
+    """Remove what a Setup itself puts in its marker: the owner file and a ready receipt."""
+    private_directory(marker, "setup folder")
+    for path in marker.iterdir():
+        if _ready_or_owner(path.name):
+            path.unlink()
+
+
+def remove_stale_marker():
+    """For the window at its start: Uninstall refuses the app folder while a marker is left in it."""
+    marker = location().parent / ".upgrading"
+    stream = take_marker(marker) if os.path.lexists(marker) else None
+    if stream is None:
+        return
+    with stream:
+        if os.name == "nt":
+            stream.close()      # Windows does not delete an open file
+        clear_marker(marker)
+        marker.rmdir()
 
 
 def location():
@@ -69,6 +157,7 @@ def manifest(root):
 # Exact file maps from the published desktop releases. Receipt contents
 # alone cannot authorize an upgrade. The launcher paths did not change.
 PREVIOUS = {
+    "520a4833b0a114dadeb3e2d8478cebfaebf686c6b475ce46c1df5386c0803a71": "de3dc1b",
     "f69a0c8b8fe0908d862c0194b445c161e0bff0fc28cf227d2ef74336737e2fcb": "108c339",
     "d20560adb0061fb54da6b29d1f1c7a8d060d507a58ccafab7cfc04630f324d6e": "1540ac0",
     "1537103cecfb96de24cb96af7450e389da8d2e522bdf5d4f802c5849d8e6af33": "14255a1",
@@ -175,8 +264,13 @@ def identify(target, verified):
     if not os.path.lexists(target):
         return "fresh", None
     private_directory(target,"existing runtime directory")
-    if os.path.lexists(target/"cleanup_history.py"):
+    # The newest file of each file list tells which list an installation has.
+    if os.path.lexists(target/"window.py"):
         previous = manifest(target)
+        if previous["files"] == verified:
+            return "current", previous
+    elif os.path.lexists(target/"cleanup_history.py"):
+        previous = _read_manifest(target, V23_FILES)
         if previous["files"] == verified:
             return "current", previous
     elif os.path.lexists(target/"chrome_launch.py"):
@@ -276,7 +370,7 @@ def _promote(stage,target,previous,backup, *, direct=False, python=None):
             with gui_actions.index():
                 _swap_verified(stage, target, previous, backup)
     except (sqlite3.Error,PermissionError) as e:
-        raise setup.SetupError("Close the other dashboard only if it is busy. Let active delivery finish and retry Setup.") from e
+        raise setup.SetupError("Close an open Project Monitor only if it is busy. Let active delivery finish and retry Setup.") from e
 
 
 def _replace_in_directory(stage, target, previous, backup):
@@ -284,9 +378,10 @@ def _replace_in_directory(stage, target, previous, backup):
 
     Leave that directory in place. Withdraw the old receipt before changing
     any code and publish the new receipt last. Never force a locked file.
+    The two versions may have different file lists.
     """
-    check(set(previous["files"]) == set(FILES))
-    check(manifest(target) == previous)
+    old = tuple(previous["files"])
+    check(_read_manifest(target, old) == previous)
     replacement = manifest(stage)
     verify_launcher(target, previous)
     rollback = target.parent / ("rollback-" + secrets.token_hex(12))
@@ -295,11 +390,11 @@ def _replace_in_directory(stage, target, previous, backup):
     saved, placed = [], []
     try:
         (backup/"labpilot").mkdir(mode=0o700)
-        for name in (RECEIPT, *FILES):
+        for name in (RECEIPT, *old):
             check(not os.path.lexists(backup/name))
             (target/name).rename(backup/name)
             saved.append(name)
-        check(manifest(backup) == previous)
+        check(_read_manifest(backup, old) == previous)
         for name in (*FILES, RECEIPT):
             check(not os.path.lexists(target/name))
             (stage/name).rename(target/name)
@@ -320,7 +415,7 @@ def _replace_in_directory(stage, target, previous, backup):
         for name in reversed(saved):
             check(not os.path.lexists(target/name))
             (backup/name).rename(target/name)
-        check(manifest(target) == previous)
+        check(_read_manifest(target, old) == previous)
         if (backup/"labpilot").exists():
             (backup/"labpilot").rmdir()
         backup.rmdir()
@@ -336,7 +431,7 @@ def _swap_verified(stage, target, previous, backup):
     except PermissionError as exc:
         if (setup.native_platform() == "windows" and getattr(exc, "winerror", None) == 32
                 and PREVIOUS.get(map_digest(previous["files"])) in (
-                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339")):
+                    "51957ad", "2b1ade4", "14255a1", "1540ac0", "108c339", "de3dc1b")):
             return _replace_in_directory(stage, target, previous, backup)
         raise
     try:

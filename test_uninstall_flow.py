@@ -28,6 +28,9 @@ class UninstallFlow(unittest.TestCase):
             py=env/"bin/python"
             subprocess.run([sys.executable,"-I","-B","-m","venv","--without-pip",str(env)],check=True)
             env.chmod(0o700)
+            pi=env/"bin/\U0001d70bthon"
+            if not pi.is_symlink():
+                pi.symlink_to("python")     # as Python 3.14 makes it
             subprocess.run([str(py),"-I","-B","-c",CHILD,str(SOURCE),str(home)],
                            env=dict(os.environ,HOME=str(home)),cwd=home,check=True,timeout=90)
             self.assertEqual(sorted(p.name for p in home.iterdir()),["Desktop","Example"])
@@ -71,6 +74,7 @@ root.mkdir()
 cmd,env=gui.desktop.git_command()
 subprocess.run([*cmd,"init","-q","--template=","."],cwd=root,env=env,check=True)
 gui.perform("add",root,alias="Example",clients="codex")
+gui.perform("mode",root,mode="summary")
 body=dict(title="Fictional test",question="Progress?",idea="Example",next="Check")
 subprocess.run([sys.executable,"-I","-B",str(root/".project-monitor/codex_note.py"),
                 "question","--chat","fictional"],cwd=root,input=json.dumps(body).encode(),capture_output=True,check=True)

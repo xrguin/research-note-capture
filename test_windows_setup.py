@@ -93,10 +93,10 @@ class ProjectSetup(unittest.TestCase):
         import gui_actions as gui
         class ReachedPairing(Exception):
             pass
-        for label, clients, share in (("Ordinary", "codex", True),
-                                      ("New Study", "claude,codex", True),
-                                      ("Fictional-项目", "codex", True),
-                                      ("Trial", "claude", False)):
+        for label, clients in (("Ordinary", "codex"),
+                               ("New Study", "claude,codex"),
+                               ("Fictional-项目", "codex"),
+                               ("Trial", "claude")):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp).resolve()
                 root=home/label
@@ -120,7 +120,7 @@ class ProjectSetup(unittest.TestCase):
                                        cwd=root,env=env,check=True)
                     self.assertTrue(gui.suggestions(root)["alias"])
                     with self.assertRaises(ReachedPairing):
-                        gui.perform("setup",root,alias="Fictional",clients=clients,share=share,match=False,
+                        gui.perform("setup",root,alias="Fictional",clients=clients,match=False,
                                     origin=gui.ORIGIN,pairing=lambda _:None,cancel=threading.Event())
                     stop.assert_called_once()
                     self.assertEqual(gui.client_flags(root),clients)
@@ -128,11 +128,11 @@ class ProjectSetup(unittest.TestCase):
                     self.assertFalse((home/"other-project").exists())
 
     def test_local_and_connected_choices(self):
-        # Exercise the native project helper, synthetic pairing, and chat consent.
+        # Exercise the native project helper and synthetic pairing. Both leave the folder off.
         from test_dual_capture import DualCapture
         import gui_actions as gui
         import subprocess
-        for mode in ("local", "chats", "summaries"):
+        for mode in ("local", "connected"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp).resolve()
                 self.other=home/"Fictional Project"
@@ -146,11 +146,11 @@ class ProjectSetup(unittest.TestCase):
                             gui.perform("add",self.other,alias="Other",clients="claude,codex")
                         self.assertFalse((home/".project-monitor-sender").exists())
                     else:
-                        DualCapture.connect_mock(self,setup=True,share=mode=="chats")
+                        DualCapture.connect_mock(self,setup=True)
                     row,=gui.list_folders()
                     self.assertEqual(row["clients"],"claude,codex")
                     self.assertEqual(bool(row["connected"]),mode!="local")
-                    self.assertEqual(bool(row["chats"]),mode=="chats")
+                    self.assertEqual((row["mode"],row["chats"]),("off",False))
 
 
 @unittest.skipUnless(sys.platform=="win32","Requires native Windows and pywin32")
@@ -187,8 +187,8 @@ class NativeWindows(unittest.TestCase):
                          "Requires archived desktop releases on a disposable runner")
     def test_native_releases(self):
         import subprocess
-        for script, mode in (("test_tab_session.py", "-v"), ("test_release.py", "-v"),
-                             ("test_release.py", "--native-upgrade"), ("test_legacy_clone.py", "--verify")):
+        for script, mode in (("test_release.py", "-v"), ("test_release.py", "--native-upgrade"),
+                             ("test_upgrade_24.py", "-v"), ("test_legacy_clone.py", "--verify")):
             subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
                            env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
 
@@ -230,7 +230,7 @@ class NativeWindows(unittest.TestCase):
                     setup.check_windows_launcher(python)
                     self.assertEqual(installer.inspect_install(SOURCE,python)[0],"New installation")
                     self.assertEqual(parent.exists(),retry)
-                    # Run the same entry point as a copied setup prompt. Chrome
+                    # Run the same entry point as a copied setup prompt. The window
                     # is never opened and the shortcut goes to a temporary desktop.
                     self.assertEqual(setup.main(["--check"]),0)
                     self.assertEqual(setup.main([]),0)

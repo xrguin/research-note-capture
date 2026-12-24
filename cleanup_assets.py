@@ -26,6 +26,7 @@ LEGACY_CRLF = {
     ".gitignore": "623c9a2bc3a3163d4c13fcb28c511d53a69d6b1502f9409ded814ef3a9f3afc6",
 }
 KNOWN = {
+    "de3dc1b3d2d41b0c1051dafb5c736af8ce10b298",
     "108c339c2b636205a6b722bc4369ff45adfef8aa",
     "1540ac03e73032243b1dede5325ff3196a3c2f7b",
     "14255a10511f5de6b90cebb6ce380281acde7b55",
@@ -80,7 +81,8 @@ def tree(root, permit, *, links=False):
                 if rel == "lib64":
                     check(os.readlink(child) == "lib")
                 else:
-                    check(re.fullmatch(r"bin/python(?:3(?:\.\d+)?)?", rel) and
+                    # Python 3.14 also makes a link with the letter pi in its name.
+                    check(re.fullmatch(r"bin/(?:python(?:3(?:\.\d+)?)?|\U0001d70bthon)", rel) and
                           child.resolve(strict=True) == Path(sys._base_executable).resolve(strict=True))
             else:
                 folder = setup.ordinary_path(child, directory=True)
