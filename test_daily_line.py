@@ -495,6 +495,7 @@ class Days(unittest.TestCase):
 
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
         self.db.execute("CREATE TABLE controls(key TEXT PRIMARY KEY, value TEXT)")
         self.db.execute("CREATE TABLE turns(seq INTEGER PRIMARY KEY, chat TEXT, question TEXT, asked TEXT, answered TEXT)")
         self.db.execute("INSERT INTO controls VALUES (?,'2026-01-01')", (daily_line.LEFT_OFF,))

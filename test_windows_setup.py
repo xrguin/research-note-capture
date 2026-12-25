@@ -189,8 +189,9 @@ class NativeWindows(unittest.TestCase):
         import subprocess
         for script, mode in (("test_release.py", "-v"), ("test_release.py", "--native-upgrade"),
                              ("test_upgrade_24.py", "-v"), ("test_legacy_clone.py", "--verify")):
-            subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
-                           env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
+            with self.subTest(script=script, mode=mode):
+                subprocess.run([sys.executable, "-I", "-B", str(SOURCE/script), mode],
+                               env=dict(os.environ, PM_TEST_ARCHIVES=str(SOURCE)), check=True, timeout=120)
 
     def test_windowless_scheduled_interpreter(self):
         import json

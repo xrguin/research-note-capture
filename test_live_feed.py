@@ -98,7 +98,10 @@ class LiveData(Base):
         super().setUp()
         now = datetime.now(figures.ZONE)
         if now.hour < 4:
-            self.skipTest("The fictional times of this test need a day that has lasted four hours")
+            # The fictional times need a day that has lasted four hours. Further east it is noon of the same day.
+            noon = patch.object(figures, "ZONE", timezone(now.utcoffset() + timedelta(hours=12 - now.hour)))
+            noon.start()
+            self.addCleanup(noon.stop)
 
     def test_folders_chats_and_spans(self):
         root = self.project()

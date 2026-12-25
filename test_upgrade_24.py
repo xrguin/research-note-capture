@@ -68,7 +68,7 @@ class UpgradeTo24(unittest.TestCase):
         with patch.object(earlier, "windows_desktop", return_value=desk, create=True):
             earlier.install_launcher(runtime, self.python, self.system, home)      # its own shortcut, without an icon
         with gui.index(create=True) as db:
-            db.execute("INSERT INTO selected VALUES ('/fictional/folder','Fictional','[1, 2]')")
+            db.execute("INSERT INTO selected VALUES (?,'Fictional','[1, 2]')", (str(Path(HERE.anchor)/"fictional/folder"),))
         return home, runtime, receipt
 
     def outside_runtime(self, home):

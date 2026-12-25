@@ -82,6 +82,8 @@ class Base(unittest.TestCase):
         target.write_bytes(png(shade=shade) if data is None else data)
         if ago:                 # a figure of today keeps the time it was written
             os.utime(target, (noon(ago),) * 2)
+        elif os.name == "nt":
+            time.sleep(.02)     # the clock of Windows moves in steps of 16 ms: the next figure is a later one
         return target
 
     def commit(self, ago=0, root=None, when=None):
