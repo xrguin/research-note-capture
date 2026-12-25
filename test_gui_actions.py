@@ -120,16 +120,19 @@ class GuiActions(unittest.TestCase):
         self.assertEqual((self.files(), gui.client_flags(self.root)), (before, "claude,codex"))
 
     def test_a_change_that_was_ended_halfway_can_be_repeated(self):
-        self.add("claude,antigravity")
-        path = self.root / hooks.CONFIG["antigravity"]
-        entry = path.read_bytes()
+        every = "claude,codex,antigravity"
+        self.add(every)
+        for client, name in hooks.CONFIG.items():
+            with self.subTest(client=client):
+                path = self.root / name
+                entry = path.read_bytes()
+                gui.perform("apps", self.root, clients=",".join(c for c in hooks.CONFIG if c != client))
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(entry)  # the program was ended before its store knew of it
+                gui.perform("apps", self.root, clients=every)
+                self.assertEqual((path.read_bytes(), gui.client_flags(self.root)), (entry, every))
         gui.perform("apps", self.root, clients="claude")
-        path.parent.mkdir()
-        path.write_bytes(entry)  # the program was ended before its store knew of it
-        gui.perform("apps", self.root, clients="claude,antigravity")
-        self.assertEqual((path.read_bytes(), gui.client_flags(self.root)), (entry, "claude,antigravity"))
-        gui.perform("apps", self.root, clients="claude")
-        self.assertFalse(path.parent.exists())
+        self.assertFalse((self.root / hooks.CONFIG["antigravity"]).parent.exists())
 
     def test_the_third_app_brings_a_helper_that_knows_it(self):
         self.add("claude")

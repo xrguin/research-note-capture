@@ -91,7 +91,7 @@ class UpgradeTo24(unittest.TestCase):
         return bool(name) and Path(name).is_file()
 
     def test_every_release_that_24_accepts(self):
-        self.assertLessEqual({"de3dc1b", "d310a45", "ace2d53", "41293d7"}, set(RELEASES))
+        self.assertLessEqual({"de3dc1b", "d310a45", "ace2d53", "41293d7", "4c55ae3"}, set(RELEASES))
         for revision in RELEASES:
             with self.subTest(revision=revision):
                 home, runtime, _ = self.login(revision)
@@ -102,7 +102,7 @@ class UpgradeTo24(unittest.TestCase):
                 self.assertIsNotNone(install.verify(runtime))
                 self.assertEqual(self.outside_runtime(home), before)
                 self.assertEqual(install.inspect_install(HERE, self.python)[0], "Already current")
-                self.assertEqual(self.has_icon(), revision in ("ace2d53", "41293d7"))
+                self.assertEqual(self.has_icon(), revision in ("ace2d53", "41293d7", "4c55ae3"))
                 setup.install_launcher(runtime, self.python, self.system, home)
                 self.assertTrue(self.has_icon())
                 self.assertIsNotNone(install.verify(runtime))

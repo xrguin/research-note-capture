@@ -122,10 +122,7 @@ def turns_query(since):
                           "AND chat IN (SELECT chat FROM turns WHERE NOT "
                           "(question IS NULL AND answered IS NOT NULL AND answered='')) ORDER BY seq",
                           (since, since)).fetchall()
-        silent = [client for client in hooks.CONFIG if client in controls and not db.execute(
-            "SELECT 1 FROM turns WHERE client=? AND seq>? AND (question IS NOT NULL OR client='antigravity') AND answered>'' LIMIT 1",
-            (client, int(controls.get("setup-start/" + client) or 0))).fetchone()]
-        return controls, rows, silent
+        return controls, rows, hooks.silent(db, [client for client in hooks.CONFIG if client in controls])
     return query
 
 
@@ -391,7 +388,7 @@ class Feed:
         state = root / sender.STATE
         since = datetime.fromtimestamp(start - 86400, timezone.utc).isoformat()    # the hooks store UTC
         turns = self.sources.read(root / hooks.DB, "turns", turns_query(since))
-        controls, rows, silent = turns or ({}, [], [])
+        controls, rows, silent = turns or ({}, [], {})
         key = os.path.normcase(path)
         try:
             listed = chats(rows, state, sessions.get(key, []), now, start)
@@ -425,12 +422,12 @@ class Feed:
                 problem(f'{count} message{"" if count == 1 else "s"} set aside', "aside")
             if "antigravity" in controls and values.get(relay.REFUSED + "antigravity"):
                 problem("Chats of Antigravity wait for the website")
-        if mode != "off" and silent:
-            asked = " and ".join(APPS[c] for c in silent if c != "antigravity")
-            if asked:
-                problem(f"Approve the hooks in {asked}: /hooks")
-            if "antigravity" in silent:
-                problem("Open and trust the folder in Antigravity")
+        waited_for = hooks.waited_for(root, silent) if mode != "off" else []
+        asked = " and ".join(APPS[c] for c in waited_for if c != "antigravity")
+        if asked:
+            problem(f"Approve the hooks in {asked}: /hooks")
+        if "antigravity" in waited_for:
+            problem("Open and trust the folder in Antigravity")
 
         slow = self.slow.get(path) or {}
         fresh = slow.get("day") == day

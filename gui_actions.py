@@ -239,11 +239,10 @@ def observed_clients(root, clients):
     # Local counts only. Neither old content nor a transcript is needed.
     if not clients:
         return []
+    clients = clients.split(",")
     with hooks.store(root) as db:
-        return [c for c in clients.split(",")
-                if (marker := hooks.configured(db, "setup-start/" + c)) is not None and db.execute(
-            "SELECT 1 FROM turns WHERE client=? AND seq>? AND (question IS NOT NULL OR client='antigravity') AND answered>'' LIMIT 1",
-            (c, int(marker))).fetchone()]
+        waited_for = hooks.waited_for(root, hooks.silent(db, clients))
+    return [c for c in clients if c not in waited_for]
 
 
 def pin_for(db):

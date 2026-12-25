@@ -23,6 +23,7 @@ import desktop_support as desktop
 import github_sender as sender
 import gui_actions as gui
 import lifecycle
+import live_feed
 import relay_sender as relay
 
 
@@ -194,10 +195,6 @@ class DualCapture(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM turns WHERE asked<answered").fetchone(), (3,))
         self.assertEqual(gui.observed_clients(self.root, self.APPS), ["claude", "codex", "antigravity"])
         with hooks.store(self.root) as db:
-            db.execute("DELETE FROM controls WHERE key GLOB 'setup-start/*'")
-            db.commit()
-        self.assertEqual(gui.observed_clients(self.root, self.APPS), [])
-        with hooks.store(self.root) as db:
             identities = db.execute("SELECT chat,turn FROM turns ORDER BY seq").fetchall()
             self.assertRegex(identities[0][0], r"^codex-[0-9a-f]{16}$")
             self.assertRegex(identities[0][1], r"^[0-9a-f]{64}$")
@@ -217,6 +214,69 @@ class DualCapture(unittest.TestCase):
             self.emit(client, hooks.STOP, 2, "Final answer from " + client)
         self.assertEqual(self.rows()[3:], [(client, "Question for " + client, "Final answer from " + client)
                                            for client in ("codex", "claude", "antigravity")])
+
+    def test_only_an_app_whose_hook_is_new_or_changed_is_waited_for(self):
+        """An app can ask for its approval again where its hook changes. The window waits for a sign of that app only."""
+        def waited_for(clients=None):
+            """What both pages say, after this choice of the recording apps."""
+            if clients:
+                gui.perform("apps", self.root, clients=clients)
+            with hooks.store(self.root) as db:
+                waiting = hooks.waited_for(self.root, live_feed.turns_query("2026-01-01")(db)[2])
+            row, = gui.list_folders()
+            self.assertEqual(row["observed"], [c for c in row["clients"].split(",") if c not in waiting])
+            return waiting
+
+        def marks(sql):
+            with hooks.store(self.root) as db, db:
+                db.execute(sql + " WHERE key GLOB 'setup-start/*'")
+
+        numbers = iter(range(1, 100))
+
+        def turn(client):
+            self.turn(client, next(numbers), "A question", "An answer")
+
+        files = {client: self.root / name for client, name in hooks.CONFIG.items()}
+        self.assertEqual(waited_for(), [*files])  # none has run so far
+        for client in files:
+            turn(client)
+        self.assertEqual(waited_for(self.APPS), [])
+        self.assertEqual(waited_for("claude,codex"), [])
+        self.assertEqual(waited_for(self.APPS), ["antigravity"])
+        turn("antigravity")
+        # Others write into the same files, in their own layout. Ours stays in its place.
+        for client, path in files.items():
+            config = json.loads(path.read_bytes())
+            if client == "antigravity":
+                config = {"first": {"Stop": self.other_hook["hooks"]}, **config}
+            else:
+                config["hooks"][hooks.STOP].append(self.other_hook)
+            path.write_text(json.dumps(config), encoding="utf-8")
+        before = {client: path.read_bytes() for client, path in files.items()}
+        self.assertEqual(waited_for(self.APPS), [])
+        self.assertEqual({client: path.read_bytes() for client, path in files.items()}, before)
+        for client, encoding in (("claude", "utf-8-sig"), ("codex", "utf-16"), ("antigravity", "utf-16")):
+            with self.subTest(client=client, encoding=encoding):  # not every app can read these
+                files[client].write_text(before[client].decode(), encoding=encoding)
+                self.assertEqual(waited_for(self.APPS), [client])
+                self.assertEqual(json.loads(files[client].read_bytes().decode()), json.loads(before[client]))
+                turn(client)
+        self.assertEqual(waited_for(), [])
+        files["codex"].write_text(json.dumps(self.original_config["codex"]), encoding="utf-8")
+        self.assertEqual(waited_for(self.APPS), ["codex"])  # somebody had taken ours out
+        turn("codex")
+        ours = files["codex"].read_bytes()
+        self.assertEqual(waited_for("claude,antigravity"), [])
+        files["codex"].write_bytes(ours)
+        self.assertEqual(waited_for(self.APPS), ["codex"])  # it is in the file, but that change was ended halfway
+        turn("codex")
+        # Up to 4c55ae3 every choice of the apps set the marks anew. The first version had none.
+        for sql in ("UPDATE controls SET value=(SELECT max(seq) FROM turns)", "DELETE FROM controls"):
+            with self.subTest(sql=sql):
+                marks(sql)
+                self.assertEqual(waited_for(), [])
+        os.utime(files["claude"])
+        self.assertEqual(waited_for(), ["claude"])
 
     def test_wrong_root_and_subagent_payloads_never_capture(self):
         # Subfolders of the project are recorded since version 23. See test_chat_rules.

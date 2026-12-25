@@ -47,6 +47,11 @@ def ours(command):
     return json.dumps({NAME: entry(command)}, indent=2, ensure_ascii=False)[1:-2].encode()
 
 
+def unchanged(old, content):
+    """Does the file say this already, in bytes that every app can read? Then it also keeps its layout."""
+    return old is not None and json.detect_encoding(old) == "utf-8" and json.loads(old) == content
+
+
 def settings(path, new, previous):
     """The file before and after our entry goes in (new) or out. None stands for no file.
 
@@ -76,6 +81,8 @@ def settings(path, new, previous):
         text = text[:inside] + ours(new) + comma + text[inside:]
         hooks[NAME] = entry(new)
     require(json.loads(text) == hooks)
+    if unchanged(old, hooks):
+        text = old
     return old, None if text == NEW else text
 
 

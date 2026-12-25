@@ -163,22 +163,23 @@ def settings(root, client, enable, previous):
     for event in (PROMPT, STOP):
         groups = hooks.get(event, [])
         require(isinstance(groups, list))
-        kept = []
+        kept, ours = [], [handler(new)] if new else []
         for group in groups:
             require(isinstance(group, dict) and isinstance(group.get("hooks"), list))
-            if previous and group == handler(previous):
+            if group == handler(previous or new):  # also without a record, if a change was ended halfway
+                kept, ours = kept + ours, []       # in its place, because an approval can depend on it
                 continue
             require("--receive-hook" not in json.dumps(group))
             kept.append(group)
-        if new:
-            kept.append(handler(new))
+        kept += ours
         if kept:
             hooks[event] = kept
         else:
             hooks.pop(event, None)
     if not hooks:
         cfg.pop("hooks")
-    return path, old, (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode(), new
+    data = old if agy_hooks.unchanged(old, cfg) else (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode()
+    return path, old, data, new
 
 
 def handler(cmd):
@@ -198,6 +199,28 @@ def installed(root, client, cmd, *, from_timer=False):
     cfg = json.loads(regular(path).read_bytes(), object_pairs_hook=_unique)
     require(isinstance(cfg, dict) and isinstance(cfg.get("hooks", {}), dict))
     return all(handler(cmd) in cfg.get("hooks", {}).get(kind, []) for kind in (PROMPT, STOP))
+
+
+def silent(db, clients):
+    """The apps without an answered message since their mark was set, each with the time of its last one before."""
+    found = {}
+    for client in clients:
+        last, when = db.execute("SELECT max(seq),asked FROM turns WHERE client=? AND answered>'' "
+                                "AND (question IS NOT NULL OR client='antigravity')", (client,)).fetchone()
+        mark = configured(db, "setup-start/" + client)
+        if last is None or mark is None or last <= int(mark):
+            found[client] = when
+    return found
+
+
+def waited_for(root, silent):
+    """Those of them whose file has changed since that message. The others have run with the hook that is there."""
+    def shown(client, when):
+        try:
+            return when and datetime.fromisoformat(when).timestamp() > (root / CONFIG[client]).stat().st_mtime
+        except (OSError, ValueError):
+            return False
+    return [client for client, when in silent.items() if not shown(client, when)]
 
 
 def git_isolation(root, clients, apply, replace):
@@ -330,10 +353,12 @@ def manage(root, mode, selected, replace):
                 with store(root, create=True) as db, db:
                     db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
                                    [(c, plan[3]) for c, plan in plans.items()])
-                    # A previous installation is not evidence that this client approved these hooks.
+                    # A previous installation is not evidence that this client approved these hooks. Where nothing
+                    # changes in its file, the approval stays as well, and the window has nothing to ask for.
                     marker = str(db.execute("SELECT coalesce(max(seq),0) FROM turns").fetchone()[0])
-                    db.executemany("INSERT OR REPLACE INTO controls VALUES (?,?)",
-                                   [("setup-start/" + c, marker) for c in clients])
+                    for c, (_, old, data, cmd) in plans.items():
+                        how = "IGNORE" if old == data and previous[c] == cmd else "REPLACE"
+                        db.execute(f"INSERT OR {how} INTO controls VALUES (?,?)", ("setup-start/" + c, marker))
                     new = [c for c in clients if not previous[c]]
                     begin(db, new)
                     if new:

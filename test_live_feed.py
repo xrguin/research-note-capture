@@ -343,6 +343,20 @@ class Problems(Base):
         del self.choice[root.name]
         self.assertEqual(self.issues(), [])
 
+    def test_an_app_that_has_run_with_its_present_hook_is_not_waited_for(self):
+        root = self.project()
+        self.turn(root, -7200, -7100)  # the clock of this computer was ahead once
+        self.turn(root, 10, 5)
+        with hooks.store(root) as db, db:  # up to 4c55ae3 every choice of the apps did this
+            db.execute("INSERT OR REPLACE INTO controls SELECT 'setup-start/claude',max(seq) FROM turns")
+        settings = root / hooks.CONFIG["claude"]
+        for age, waits in ((60, False), (1, True), (60, False)):
+            with self.subTest(age=age):
+                os.utime(settings, (time.time() - age,) * 2)
+                self.assertEqual("Approve the hooks in Claude Code: /hooks" in json.dumps(self.live()), waits)
+        settings.unlink()
+        self.assertIn("Approve the hooks in Claude Code: /hooks", json.dumps(self.live()))
+
     def test_the_other_problems(self):
         root = self.project()
         folder, = self.live()["folders"]
