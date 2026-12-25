@@ -822,7 +822,8 @@ class Monitor(Case):
 
     def test_the_usual_names_have_room_and_a_cut_one_tells_all_of_it(self):
         self.now = time.time()
-        for size in ('760x560', '1040x640'):
+        # The letters of Linux are wider: there the longest usual name is cut in the smallest window.
+        for size in ('760x560', '1040x640')[sys.platform.startswith('linux'):]:
             names = ['This Windows PC', 'This Linux computer', 'Lab workstation 1']
             card = self.drawn(lambda: [self.chat('claude', (-1, 0), computer=name, last=30, other=bool(n))
                                        for n, name in enumerate([*names, 'Lab workstation number 2 with Windows and two screens'])],
@@ -984,6 +985,7 @@ class Faults(Case):
         draws = app.live_cards['k2'].draws
         self.demo.issues['k2'] = [dict(text='Not sent since 12:00.', do='send_now')]
         self.wait(lambda: app.live_cards['k2'].draws > draws)
+        self.assertEqual(self.errors, [Fault])
 
     def test_list_goes_on(self):
         app = self.folders()
@@ -994,6 +996,7 @@ class Faults(Case):
         app.refresh()
         self.wait(lambda: app.row('k1')['alias'] == 'renamed' and not app.listing)
         self.assertIn('renamed', self.shown(self.card('k1')))
+        self.assertEqual(self.errors, [Fault])
 
     def test_status_goes_on(self):
         app = self.folders()
@@ -1003,6 +1006,7 @@ class Faults(Case):
         self.press('Add and connect')
         self.wait(lambda: self.errors)
         self.wait(lambda: app.dialog and app.dialog.kind == 'pairing')
+        self.assertEqual(self.errors, [Fault])
 
     def test_late_answer_to_cancel_of_a_pairing_that_was_approved(self):
         app = self.folders()

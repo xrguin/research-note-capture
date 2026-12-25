@@ -82,7 +82,15 @@ def settings(path, new, previous):
 def discard(path, old):
     """Remove the file that we made, and its folder if nothing else is in it."""
     require(regular(path).read_bytes() == old)
-    path.unlink()
+    locked = os.name == "nt" and not path.stat().st_mode & stat.S_IWRITE
+    if locked:
+        path.chmod(stat.S_IWRITE)       # Windows does not delete a read-only file
+    try:
+        path.unlink()
+    except OSError:
+        if locked:
+            path.chmod(stat.S_IREAD)
+        raise
     with suppress(OSError):
         path.parent.rmdir()
 

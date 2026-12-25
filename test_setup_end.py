@@ -55,6 +55,13 @@ class Release(unittest.TestCase):
         self.assertEqual(child.stdout.readline().strip(), b"held")
         return child
 
+    def end(self, child):
+        child.kill()
+        child.wait()
+        until = time.monotonic() + 5    # in an environment of Windows the program ends a moment after its launcher
+        while install.setup_running() and time.monotonic() < until:
+            time.sleep(.05)
+
     @unittest.skipIf(os.name == "nt", "Windows ends a process without a signal")
     def test_a_closed_terminal_or_a_time_limit_frees_the_marker(self):
         for name in ("SIGTERM", "SIGHUP"):
@@ -71,8 +78,7 @@ class Release(unittest.TestCase):
         self.assertTrue(install.setup_running())
         with self.assertRaisesRegex(setup_error(), "PM-BUSY"):
             self.run_setup()
-        child.kill()
-        child.wait()
+        self.end(child)
         self.assertTrue(marker.is_dir())
         self.assertFalse(install.setup_running())
         (marker/("a"*48)).unlink()
@@ -93,10 +99,10 @@ class Release(unittest.TestCase):
             self.run_setup()
         self.assertEqual((marker/"mine.txt").read_bytes(), b"not ours")
 
+    @unittest.skipIf(os.name == "nt", "Windows gives up the lock before it deletes the file, after the installation")
     def test_of_two_setups_over_a_left_marker_only_one_goes_on(self):
         child = self.waiting_setup()
-        child.kill()
-        child.wait()
+        self.end(child)
         clear, seen = install.clear_marker, []
 
         def second(lock):
@@ -120,8 +126,7 @@ class Release(unittest.TestCase):
         marker = assets.gui()/".upgrading"
         install.remove_stale_marker()
         self.assertTrue((marker/"owner").is_file())
-        child.kill()
-        child.wait()
+        self.end(child)
         (marker/"mine.txt").write_bytes(b"not ours")
         install.remove_stale_marker()
         self.assertTrue((marker/"owner").is_file())

@@ -56,7 +56,7 @@ class Research(unittest.TestCase):
                         "--install", "--project", name], cwd=root, capture_output=True, check=True)
         state = self.home / ".project-monitor-gui"
         state.mkdir(mode=0o700, exist_ok=True)
-        with sqlite3.connect(state / "selected.sqlite") as db:
+        with closing(sqlite3.connect(state / "selected.sqlite")) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS selected(root TEXT PRIMARY KEY, alias TEXT)")
             db.execute("INSERT INTO selected VALUES (?,?)", (str(root), name))
         return root
@@ -159,7 +159,7 @@ class Research(unittest.TestCase):
 
     def test_entries_stay_after_the_queue_dropped_its_text(self):
         self.note("First", "A finding that was sent.", "None")
-        with sqlite3.connect(self.root / ".project-monitor/.research-notes/publisher.sqlite") as db:
+        with closing(sqlite3.connect(self.root / ".project-monitor/.research-notes/publisher.sqlite")) as db, db:
             db.execute("UPDATE queue SET payload=NULL, accepted=1")
         card, = self.data()["projects"]
         self.assertEqual([entry["text"] for entry in card["entries"]], ["A finding that was sent."])

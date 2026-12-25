@@ -216,13 +216,22 @@ def replace_checked(path, expected, data):
             stream.close()
             temp.unlink(missing_ok=True)
             raise
+    # Windows neither replaces nor deletes a read-only file: the mark is taken off for this moment.
+    locked = os.name == "nt" and not info.st_mode & stat.S_IWRITE
     try:
-        temp.chmod(stat.S_IMODE(info.st_mode) & 0o777)
+        if not locked:
+            temp.chmod(stat.S_IMODE(info.st_mode) & 0o777)
         current = path.lstat()
         if (not os.path.samestat(current, info) or current.st_nlink != 1
                 or path.resolve() != path or path.read_bytes() != expected):
             raise ValueError("Project files changed during update.")
-        os.replace(temp, path)
+        if locked:
+            path.chmod(stat.S_IWRITE)
+        try:
+            os.replace(temp, path)
+        finally:
+            if locked:
+                path.chmod(stat.S_IREAD)
     finally:
         temp.unlink(missing_ok=True)
 

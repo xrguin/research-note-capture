@@ -517,7 +517,8 @@ class Failures(Base):
             self.assertEqual(self.look(), {})   # an old figure must not pass as new
 
     def test_a_folder_without_git_uses_the_file_times(self):
-        shutil.rmtree(self.root / ".git")
+        figure_days.wipe(self.root / ".git")       # Git writes read-only files
+        self.assertFalse((self.root / ".git").exists())
         self.assertEqual(self.paths(7), ["a.png"])
 
     def test_git_only_answers(self):
@@ -662,7 +663,7 @@ class Review(Base):
         return {name: data for name, data in (self.selected(ago) or {}).items()}
 
     def rows(self, table="seen"):
-        with sqlite3.connect(self.store / "figures.sqlite") as db:
+        with closing(sqlite3.connect(self.store / "figures.sqlite")) as db:
             return db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
 
     def test_one_copy_never_takes_the_place_of_another(self):
@@ -721,7 +722,7 @@ class Review(Base):
         head = self.git(self.root, "rev-parse", "HEAD").decode().strip()
         for number, when in enumerate((f"{int(noon(3))} +51800", "99999999999999 +0000", "-100 +0000")):
             body = self.tmp / "commit"
-            body.write_text(f"tree {tree}\nparent {head}\nauthor a <a@b> {when}\ncommitter a <a@b> {when}\n\nx\n")
+            body.write_bytes(f"tree {tree}\nparent {head}\nauthor a <a@b> {when}\ncommitter a <a@b> {when}\n\nx\n".encode())
             made = self.git(self.root, "hash-object", "-t", "commit", "-w", "--literally", str(body)).decode().strip()
             self.git(self.root, "update-ref", f"refs/heads/odd{number}", made)
         self.assertEqual(self.paths(3), ["a.png"])

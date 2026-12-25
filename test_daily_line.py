@@ -437,6 +437,7 @@ class Sentence(Hooked):
             # Write in place, because the folder is bound to the identity of its files.
             for path in [p for p in folder.rglob("*") if p.is_file()]:
                 if path not in before:
+                    path.chmod(0o600)       # Git writes read-only files
                     path.unlink()
             for path, data in before.items():
                 if not path.exists() or path.read_bytes() != data:

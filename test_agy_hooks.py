@@ -201,7 +201,6 @@ class Antigravity(unittest.TestCase):
         self.refused(OURS, None)
         self.assertEqual([path.name for path in away.iterdir()], ["hooks.json"])
 
-    @unittest.skipIf(os.name == "nt", "POSIX permissions")
     def test_read_only(self):
         self.given(b'{"lint": {}}')
         self.file.chmod(0o444)
@@ -211,12 +210,35 @@ class Antigravity(unittest.TestCase):
         self.file.chmod(0o444)  # our own entry can always leave
         self.change(None, OURS)
         self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (b'{"lint": {}}', 0o444))
-        self.file.unlink()
+        self.file.chmod(0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_read_only_folder(self):
+        self.file.parent.mkdir(exist_ok=True)
         self.file.parent.chmod(0o555)
         with self.assertRaises(PermissionError):
             self.change(OURS, None)
         self.file.parent.chmod(0o755)
         self.assertEqual(list(self.file.parent.iterdir()), [])
+
+    def test_a_read_only_file_that_cannot_be_replaced_stays_as_it_was(self):
+        self.given(b'{"lint": {}}')
+        self.file.chmod(0o444)
+        with patch("install_capture.os.replace", side_effect=PermissionError("in use")), \
+                self.assertRaises(PermissionError):
+            replace_checked(self.file, b'{"lint": {}}', b"{}")
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (b'{"lint": {}}', 0o444))
+        self.assertEqual(list(self.file.parent.iterdir()), [self.file])
+        self.file.chmod(0o600)
+
+    def test_our_own_file_leaves_also_when_it_is_read_only(self):
+        self.change(OURS, None)
+        self.file.chmod(0o444)
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use")), self.assertRaises(PermissionError):
+            self.change(None, OURS)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o444)
+        self.change(None, OURS)
+        self.assertFalse(self.file.exists())
 
     def test_a_file_that_changed_in_between_stays(self):
         self.change(OURS, None)
@@ -845,7 +867,7 @@ class Recorded(base.DualCapture):
             env = {key: value for key, value in os.environ.items() if key not in names} | ids
             done = subprocess.run([sys.executable, "-I", "-B", str(self.root / ".project-monitor/codex_note.py"), *args],
                                   cwd=self.root, env=env, input=text.encode(), capture_output=True, timeout=30)
-            return done.returncode, (done.stdout + done.stderr).decode()
+            return done.returncode, (done.stdout + done.stderr).decode().replace("\r\n", "\n")
         text = json.dumps(dict(title="Fictional study", question="What is the outcome?", idea="A small test.", next="Run it."))
         both = dict(ANTIGRAVITY_CONVERSATION_ID=CHAT, ANTIGRAVITY_ROOT_CONVERSATION_ID=CHAT)
         for ids in (both, {"ANTIGRAVITY_CONVERSATION_ID": CHAT}):

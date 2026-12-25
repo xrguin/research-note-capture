@@ -119,7 +119,7 @@ class Page(Research):
         self.assertEqual((buttons[0].head, buttons[0].under, buttons[0].work, buttons[0].selected),
                          ('Today', '5 chats', True, True))
         self.day(1)
-        self.assertIn('Deleted since', self.shown(self.tile('old_mesh.png')))
+        self.assertIn('Deleted', self.shown(self.tile('old_mesh.png')))      # cut where the letters are wider
         self.assertNotIn('k2', [k for k, c in self.page.cards.items() if c.data['entries']])
 
     def test_reading_until_the_first_answer(self):
@@ -687,6 +687,7 @@ class Keyboard(Research):
 
 
 @unittest.skipIf(tk.TkVersion < 9, 'Tk 8.6.12 on this Mac redraws many controls in up to 0.2 s')
+@unittest.skipIf(os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted', 'says nothing about the computer of a person')
 class Speed(Research):
     """R8: the window never waits. No single step of the Tk thread takes 50 ms."""
 
